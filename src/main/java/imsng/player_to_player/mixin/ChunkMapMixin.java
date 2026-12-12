@@ -2,6 +2,8 @@ package imsng.player_to_player.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.ChunkClaimClient;
@@ -9,7 +11,7 @@ import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.LoginAnchorPolicy;
 import imsng.player_to_player.group.LoginLoadGuard;
-import imsng.player_to_player.group.PresyncStore;
+import imsng.player_to_player.group.ChunkLoadMetrics;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.server.IdleSimulation;
 import com.mojang.datafixers.util.Either;
@@ -17,6 +19,8 @@ import net.minecraft.Util;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkLevel;
+import net.minecraft.world.level.chunk.ChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -34,6 +38,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * 只对受管组端替换读盘来源，仍由原版执行数据升级、生成、票据调度和最终卸载。
@@ -69,6 +74,15 @@ public abstract class ChunkMapMixin {
             CompletableFuture<ChunkAccess> save, Consumer<ChunkAccess> callback, Executor executor,
             Operation<CompletableFuture<Void>> original, long pos, ChunkHolder holder) {
         if (!GroupRuntime.isManagedLevel(level) && !IdleSimulation.owns(level)) return original.call(save, callback, executor);
+        // 这里必须早于等待 save。save 本身也在等 EMPTY 的申请结果，若等到回调中才撤销，
+        // 一块已远离、仍被邻组占有的地形能让整个旧 holder 的卸载永远无法开始。
+        if (GroupRuntime.isManagedLevel(level) && !ChunkLevel.isLoaded(holder.getTicketLevel())
+                && ((ChunkMapSplitAccess) this).player_to_player$pendingUnloads().get(pos) == holder) {
+            ChunkClaimClient claims = GroupRuntime.claims();
+            ChunkPos at = holder.getPos();
+            if (claims != null) claims.retirePendingLoad(
+                    new ChunkKey(level.dimension().location().toString(), at.x, at.z));
+        }
         Consumer<ChunkAccess> checked = chunk -> {
             boolean confirmed = chunk != null && holder.getChunkToSave() == save
                     && ((ChunkMapSplitAccess) this).player_to_player$pendingUnloads().get(pos) == holder;
@@ -82,6 +96,58 @@ public abstract class ChunkMapMixin {
     }
 
     // ------------------------------------------------- 注入点二：加载门控
+
+    @Unique private final ChunkLoadMetrics player_to_player$loads = new ChunkLoadMetrics();
+
+    /**
+     * 1.20.4 的 schedule 会先对父阶段做一次 getNow。网络读还没回来时，即使存档已是
+     * FULL，这次探测也会落到 scheduleChunkGeneration，后者立即向四周展开生成依赖。
+     * 只截获原版自己允许无邻居加载的宽范围阶段。LIGHT 保持原版的票据和邻域，
+     * EMPTY、半径为零的阶段及未受管世界完全不经过等待分支。
+     */
+    @WrapOperation(method = "schedule", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkMap;scheduleChunkGeneration(Lnet/minecraft/server/level/ChunkHolder;Lnet/minecraft/world/level/chunk/ChunkStatus;)Ljava/util/concurrent/CompletableFuture;"))
+    private CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> player_to_player$resolveTerrain(
+            ChunkMap map, ChunkHolder holder, ChunkStatus status,
+            Operation<CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>>> generate) {
+        if (status.getRange() <= 0 || status.hasLoadDependencies() || !GroupRuntime.isManagedLevel(level)) {
+            return generate.call(map, holder, status);
+        }
+        // 原版刚刚完成父阶段调度。只取原 future，不新建票据，也不直接读取尚未升级的 NBT。
+        var parent = holder.getFutureIfPresentUnchecked(status.getParent());
+        if (parent.isDone()) return generate.call(map, holder, status);
+        var read = holder.getFutureIfPresentUnchecked(ChunkStatus.EMPTY);
+        return read.thenComposeAsync(loaded -> {
+            if (loaded.left().isEmpty() || !player_to_player$stillNeeded(holder, status, parent)) {
+                return ChunkHolder.UNLOADED_CHUNK_FUTURE;
+            }
+            if (!loaded.left().get().getStatus().isOrAfter(status)) {
+                // 新地形或半成品立即交回原版，让本区块与邻区的后续生成并行。
+                player_to_player$loads.recordGeneration(status);
+                return generate.call(map, holder, status);
+            }
+            // 已有存档也必须走父阶段（结构、光照等有实际的加载回调）。父阶段完成后
+            // 重走原版 schedule 的 load 路径，保留原有回调及进度通知。此时 parent 已完成，
+            // 即使模组降低了 Status，再次落入生成分支也不会递归等待。
+            return parent.thenComposeAsync(result -> {
+                if (result.left().isEmpty() || !player_to_player$stillNeeded(holder, status, parent)) {
+                    return ChunkHolder.UNLOADED_CHUNK_FUTURE;
+                }
+                player_to_player$loads.recordReuse();
+                return map.schedule(holder, status);
+            }, mainThreadExecutor);
+        }, mainThreadExecutor);
+    }
+
+    /** 回调只在服务端主线程读取原版容器，核对同一实例、同一父阶段及当前票据等级。 */
+    @Unique
+    private boolean player_to_player$stillNeeded(ChunkHolder holder, ChunkStatus status, CompletableFuture<?> parent) {
+        return GroupRuntime.isManagedLevel(level)
+                && ((ChunkMapSplitAccess) this).player_to_player$updatingChunks().get(holder.getPos().toLong()) == holder
+                && ChunkLevel.isLoaded(holder.getTicketLevel())
+                && ChunkLevel.generationStatus(holder.getTicketLevel()).isOrAfter(status)
+                && holder.getFutureIfPresentUnchecked(status.getParent()) == parent;
+    }
 
     /**
      * 受管世界的原版异常降级会绕过所有权检查。取消、超时和升级失败都应保持未加载。
@@ -108,7 +174,8 @@ public abstract class ChunkMapMixin {
     @WrapOperation(method = "scheduleChunkLoad", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ChunkMap;readChunk(Lnet/minecraft/world/level/ChunkPos;)Ljava/util/concurrent/CompletableFuture;"))
     private CompletableFuture<Optional<CompoundTag>> player_to_player$gateChunkLoad(
-            ChunkMap map, ChunkPos pos, Operation<CompletableFuture<Optional<CompoundTag>>> original) {
+            ChunkMap map, ChunkPos pos, Operation<CompletableFuture<Optional<CompoundTag>>> original,
+            @Share("holderRead") LocalRef<CompletableFuture<Optional<CompoundTag>>> token) {
         if (IdleSimulation.owns(level)) {
             return IdleSimulation.read(level, pos, mainThreadExecutor);
         }
@@ -122,13 +189,9 @@ public abstract class ChunkMapMixin {
         var releases = GroupRuntime.preUnloads();
         CompletableFuture<Void> ready = releases == null
                 ? CompletableFuture.completedFuture(null) : releases.awaitRelease(key);
-        CompletableFuture<Optional<CompoundTag>> composed = ready
-                .thenCompose(ignored -> claims.claimWithRetry(key))
-                .thenCompose(outcome -> PresyncStore.awaitPublication(key).thenApply(ignored -> outcome))
-                .thenCompose(outcome -> {
-                    if (outcome.hasServerData()) return claims.fetchChunkData(key);
-                    return CompletableFuture.completedFuture(Optional.ofNullable(PresyncStore.take(key)));
-                })
+        var load = claims.loadForHolder(key, ready);
+        token.set(load);
+        CompletableFuture<Optional<CompoundTag>> composed = load
                 .thenApplyAsync(opt -> opt.map(tag -> {
                     // 升级旧存档后再查坐标和 Status，兼容原版将旧版 Level 结构展开。
                     // 原版对缺失 Status 会直接新建空区块，必须在这里拦住损坏的数据。
@@ -141,13 +204,50 @@ public abstract class ChunkMapMixin {
                     return upgraded;
                 }), Util.backgroundExecutor());
         // 看门狗先决定本次授权是否仍有效，迟到的网络包不能污染下一次同坐标加载。
-        return player_to_player$guardLoginWait(claims, key, composed).thenApplyAsync(terrain -> {
-            if (GroupRuntime.claims() != claims || !claims.isClaimed(key)) {
-                throw new IllegalStateException("安装附属状态前区块已移交 " + key);
+        return player_to_player$guardLoginWait(claims, key, composed).whenComplete((ignored, error) -> {
+            // 网络读失败、登录超时及 NBT 校验失败均可能发生在授予之后。按本次令牌回收，
+            // 迟到的失败回调不影响玩家折返后已排队的新一代加载。
+            if (error != null) claims.retirePendingLoad(key, load);
+        });
+    }
+
+    /**
+     * 将附属列安装和原版 ChunkSerializer.read 放入同一主线程回调，解析成功才消费令牌。
+     * 两次注入只通过当前 scheduleChunkLoad 调用栈传递令牌，不能用坐标猜测是哪一代。
+     * 损坏的存档会让原版返回未加载，此时没有可供 scheduleUnload 保存的区块，必须在这里
+     * 可靠归还授权，否则后续同坐标加载会一直被自己的旧申请阻塞。
+     */
+    @WrapOperation(method = "scheduleChunkLoad", at = @At(value = "INVOKE", remap = false,
+            target = "Ljava/util/concurrent/CompletableFuture;thenApplyAsync(Ljava/util/function/Function;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;"))
+    private CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> player_to_player$installAndDecode(
+            CompletableFuture<Optional<CompoundTag>> input,
+            Function<Optional<CompoundTag>, Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> decode,
+            Executor executor, Operation<CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>>> original,
+            ChunkPos pos, @Share("holderRead") LocalRef<CompletableFuture<Optional<CompoundTag>>> token) {
+        var load = token.get();
+        if (load == null) return original.call(input, decode, executor);
+        ChunkClaimClient claims = GroupRuntime.claims();
+        ChunkKey key = new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);
+        Function<Optional<CompoundTag>, Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> checked = terrain -> {
+            if (claims == null || GroupRuntime.claims() != claims || !claims.isCurrentHolderLoad(key, load)) {
+                throw new ChunkClaimClient.ChunkLoadRetiredException("区块已移交 " + key);
             }
-            ChunkState.install(level, pos, terrain);
-            return terrain;
-        }, mainThreadExecutor);
+            boolean delivered = false;
+            try {
+                ChunkState.install(level, pos, terrain);
+                var result = decode.apply(terrain);
+                if (result.left().isEmpty()) return result;
+                delivered = claims.deliverToHolder(key, load);
+                if (!delivered) throw new ChunkClaimClient.ChunkLoadRetiredException("解码期间区块已移交 " + key);
+                player_to_player$loads.recordRead(terrain.isPresent(), key.dimension());
+                return result;
+            } finally {
+                if (!delivered) ChunkState.discardFailedInstall(level, pos);
+            }
+        };
+        return original.call(input, checked, executor).whenComplete((result, error) -> {
+            if (claims != null && (error != null || result.left().isEmpty())) claims.retirePendingLoad(key, load);
+        });
     }
 
     /**

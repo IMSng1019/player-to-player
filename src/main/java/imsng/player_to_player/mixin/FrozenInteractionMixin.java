@@ -2,9 +2,14 @@ package imsng.player_to_player.mixin;
 
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.MovementBoundary;
+import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -15,11 +20,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * 暂停 ServerLevel.tick 并不会暂停原版登录后的网络监听器。后者仍执行玩家 doTick、
  * 背包操作和方块交互，可能在两批最终快照之间把同一物品从箱子移到玩家身上。
- * 只屏蔽受管世界冻结期间的写操作，保活、聊天、断开、区块收包确认等继续由原版处理。
+ * 屏蔽受管世界冻结期间的写操作，平时也需阻止移动包把玩家带入尚未就绪的区块。
+ * 保活、聊天、断开、区块收包确认等继续由原版处理。
  */
 @Mixin(value = ServerGamePacketListenerImpl.class, priority = 1100)
 public abstract class FrozenInteractionMixin {
     @Shadow public ServerPlayer player;
+    @Shadow private static double clampHorizontal(double value) { throw new AssertionError(); }
     @Unique private volatile boolean player_to_player$needsInventorySync;
     @Unique private volatile boolean player_to_player$closeAfterThaw;
 
@@ -58,6 +65,35 @@ public abstract class FrozenInteractionMixin {
             "handlePaddleBoat", "handleTeleportToEntityPacket"}, at = @At("HEAD"), cancellable = true)
     private void player_to_player$blockMovement(CallbackInfo ci) {
         if (player_to_player$frozen()) ci.cancel();
+    }
+
+    /**
+     * 到这里已由原版切回主线程，完成非法坐标、等待传送确认、乘客、睡眠和速度校验，
+     * 但尚未起跳或移动。拒绝时使用原版的位置确认流程，防止客户端继续从预测位置发包。
+     * 不拦截 setPos 或 teleportTo，登录、跨维度、指令传送仍由原版创建和调度票据。
+     */
+    @Inject(method = "handleMovePlayer", at = @At(value = "INVOKE", ordinal = 0,
+            target = "Lnet/minecraft/server/level/ServerPlayer;getBoundingBox()Lnet/minecraft/world/phys/AABB;"),
+            cancellable = true)
+    private void player_to_player$checkPlayerPath(ServerboundMovePlayerPacket packet, CallbackInfo ci) {
+        if (!packet.hasPosition() || !GroupRuntime.isManagedServer(player.server)) return;
+        if (MovementBoundary.allows(player.serverLevel(), player,
+                clampHorizontal(packet.getX(player.getX())), clampHorizontal(packet.getZ(player.getZ())))) return;
+        player.connection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
+        ci.cancel();
+    }
+
+    /** 此时原版已验证驾驶者和上次记录的根载具。按原版载具回退包纠正预测，不拆散乘客。 */
+    @Inject(method = "handleMoveVehicle", at = @At(value = "INVOKE", ordinal = 0,
+            target = "Lnet/minecraft/world/entity/Entity;getBoundingBox()Lnet/minecraft/world/phys/AABB;"),
+            cancellable = true)
+    private void player_to_player$checkVehiclePath(ServerboundMoveVehiclePacket packet, CallbackInfo ci) {
+        if (!GroupRuntime.isManagedServer(player.server)) return;
+        Entity vehicle = player.getRootVehicle();
+        if (MovementBoundary.allows(player.serverLevel(), vehicle,
+                clampHorizontal(packet.getX()), clampHorizontal(packet.getZ()))) return;
+        player.connection.send(new ClientboundMoveVehiclePacket(vehicle));
+        ci.cancel();
     }
 
     @Inject(method = "handleContainerClose", at = @At("HEAD"), cancellable = true)

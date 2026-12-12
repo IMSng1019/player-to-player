@@ -117,6 +117,7 @@ public final class SplitMonitor {
         final Map<UUID, ServerPlayer> departing;
         final Map<UUID, ServerPlayer> participants;
         final boolean reloadSource;
+        final boolean compactDeparture;
         final Map<UUID, ChunkKey> participantLocations;
         final List<SplitRegion> regions;
         final Map<UUID, CompletableFuture<Void>> finalUploads = new HashMap<>();
@@ -138,7 +139,7 @@ public final class SplitMonitor {
 
         SplitOperation(MinecraftServer server, ControlConnection connection, ChunkClaimClient claims,
                        UUID groupId, String signature, Map<UUID, ServerPlayer> departing,
-                       Map<UUID, ServerPlayer> participants, boolean reloadSource,
+                       Map<UUID, ServerPlayer> allPlayers, boolean reloadSource, boolean compactDeparture,
                        List<SplitRegion> regions, MetadataSnapshot metadata) {
             this.server = server;
             this.connection = connection;
@@ -146,10 +147,11 @@ public final class SplitMonitor {
             this.groupId = groupId;
             this.signature = signature;
             this.departing = Map.copyOf(departing);
-            this.participants = Map.copyOf(participants);
+            this.participants = reloadSource ? Map.copyOf(allPlayers) : this.departing;
+            this.compactDeparture = compactDeparture;
             this.reloadSource = reloadSource;
             Map<UUID, ChunkKey> locations = new HashMap<>();
-            participants.forEach((id, player) -> locations.put(id, new ChunkKey(
+            allPlayers.forEach((id, player) -> locations.put(id, new ChunkKey(
                     player.serverLevel().dimension().location().toString(),
                     player.chunkPosition().x, player.chunkPosition().z)));
             this.participantLocations = Map.copyOf(locations);
@@ -369,6 +371,7 @@ public final class SplitMonitor {
             return;
         }
         boolean reloadSource = false;
+        boolean compactDeparture = false;
         if (planned.isEmpty() && SplitRegionPlan.reloadDemandSeparated(departingReloadDemand, remainingReloadDemand)) {
             String notReady = reloadReadinessProblem(server, viewDistance);
             if (notReady != null) {
@@ -376,10 +379,17 @@ public final class SplitMonitor {
                 logDeferred(signature, "等待普通加载范围完整生成后重建源组", notReady);
                 return;
             }
-            List<SplitRegion> allDemand = new ArrayList<>(departingDemand);
-            allDemand.addAll(remainingDemand);
-            planned = SplitRegionPlan.planReload(tracked, allDemand, specialTickets);
-            reloadSource = planned.isPresent();
+            // 离组端的 FULL 及保存链都已就绪，可按重载边缘找岛。仍预约整座实际占用岛，
+            // 并给留组玩家保留全部世代半径：只缩离组一侧，避免留组的 PLAYER 票据继续
+            // 保有离组 holder 而无法完成排空。若真实世代岛相连，仍须走原来的全组重载。
+            planned = SplitRegionPlan.plan(tracked, departingReloadDemand, remainingDemand, specialTickets);
+            compactDeparture = planned.isPresent();
+            if (!compactDeparture) {
+                List<SplitRegion> allDemand = new ArrayList<>(departingDemand);
+                allDemand.addAll(remainingDemand);
+                planned = SplitRegionPlan.planReload(tracked, allDemand, specialTickets);
+                reloadSource = planned.isPresent();
+            }
         }
         if (planned.isEmpty()) {
             inFlight.remove(signature);
@@ -391,12 +401,11 @@ public final class SplitMonitor {
             return;
         }
         SplitOperation operation = new SplitOperation(server, conn, claims, groupId,
-                signature, departing, reloadSource ? allPlayers : departing,
-                reloadSource, planned.get(), metadata);
+                signature, departing, allPlayers, reloadSource, compactDeparture, planned.get(), metadata);
         // 必须在发prepare前登记：离组端收到服务端通知后可能比prepared应答更早断线。
         activeSplit = operation;
-        LOGGER.info("分离开始准备: split={} 离组人数={} 重建源组加载={} 暂离人数={} 完整区域={}",
-                operation.splitId, departing.size(), reloadSource, operation.participants.size(), operation.regions);
+        LOGGER.info("分离开始准备: split={} 离组人数={} 重建源组加载={} 已生成区域单独交接={} 暂离人数={} 完整区域={}",
+                operation.splitId, departing.size(), reloadSource, compactDeparture, operation.participants.size(), operation.regions);
         sendPhase(operation, "prepare");
     }
 
@@ -483,11 +492,12 @@ public final class SplitMonitor {
             ChunkKey location = new ChunkKey(player.serverLevel().dimension().location().toString(),
                     player.chunkPosition().x, player.chunkPosition().z);
             if (!operation.contains(location)) operation.cancelRequested = true;
-            if (operation.reloadSource && !location.equals(operation.participantLocations.get(departing.getKey()))) {
+            if ((operation.reloadSource || operation.compactDeparture)
+                    && !location.equals(operation.participantLocations.get(departing.getKey()))) {
                 // 准备通知在途时仍可能发生传送/跨区块移动；原先验证为FULL的范围此时
                 // 已不覆盖新落点。保留最终玩家状态并回滚重连，不能提交后再制造生成桥。
                 operation.cancelRequested = true;
-                LOGGER.info("重建源组期间玩家已离开准备区块，完成写回后取消分离: split={} player={}",
+                LOGGER.info("分离期间玩家已离开准备区块，完成写回后取消分离: split={} player={}",
                         operation.splitId, departing.getKey());
             }
             try {
@@ -768,6 +778,24 @@ public final class SplitMonitor {
             // 预约请求发出到收到 prepared、冻结并提交尾部之间，红石机器仍可能送出物品，
             // 或有新票据进入待迁移区域。开始排空前最后复核，避免冻结后等待不会过期的票据。
             if (operation != null && !operation.drainStarted) {
+                // 确认期间游戏仍在运行。成员新增、留组人员靠近或视距变化均使之前的
+                // 窄预约失去依据。离组者断开前的位置另由 onPlayerDisconnect 检查。
+                if (operation.compactDeparture) {
+                    int fullRadius = server.getPlayerList().getViewDistance() + ChunkStatus.maxDistance() + 2;
+                    for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                        UUID id = canonicalId(player);
+                        if (id == null || !operation.participantLocations.containsKey(id)) return "分离准备期间出现新玩家";
+                        ChunkPos pos = player.chunkPosition();
+                        if (!operation.participantLocations.get(id).equals(new ChunkKey(
+                                player.serverLevel().dimension().location().toString(), pos.x, pos.z))) {
+                            return "已生成区域准备期间玩家发生跨区块移动";
+                        }
+                        if (!operation.departing.containsKey(id)
+                                && operation.regions.stream().anyMatch(playerDemand(player, fullRadius)::overlaps)) {
+                            return "留组世代范围与预约发生重叠";
+                        }
+                    }
+                }
                 List<SplitRegion> current = specialTicketRegions(server, operation.claims.trackedKeysSnapshot());
                 if (operation.reloadSource ? !current.isEmpty()
                         : current.stream().anyMatch(ticket -> operation.regions.stream().anyMatch(ticket::overlaps))) {

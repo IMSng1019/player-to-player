@@ -1,6 +1,7 @@
 package imsng.player_to_player.group;
 
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,8 +29,8 @@ public final class MergeTriggers {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/merge-trigger");
 
-    /** 触发消费者：(阻塞组 groupId, 被阻塞区块)；null = 未挂接（Phase 2 行为：仅重试）。 */
-    private static volatile BiConsumer<UUID, ChunkKey> consumer;
+    /** 仅传递有效申请的真实冲突，申请格与四邻阻塞格分开，供中心二次核实。 */
+    private static volatile BiConsumer<UUID, MergeContact> consumer;
 
     /** 抑制截止时刻（epoch millis）；之前的触发信号全部忽略。 */
     private static volatile long suppressUntilMillis;
@@ -38,7 +39,7 @@ public final class MergeTriggers {
     }
 
     /** 挂接触发消费者（MergeClient 在世界会话建立时调用；null 清除）。 */
-    public static void setConsumer(BiConsumer<UUID, ChunkKey> c) {
+    public static void setConsumer(BiConsumer<UUID, MergeContact> c) {
         consumer = c;
     }
 
@@ -48,27 +49,28 @@ public final class MergeTriggers {
     }
 
     /** 区块申请被拒时由 {@link ChunkClaimClient} 调用（Netty 线程，不得阻塞）。 */
-    static void onClaimBlocked(UUID blockingGroup, ChunkKey blockedChunk) {
+    static void onClaimBlocked(UUID blockingGroup, ChunkKey requested, ChunkKey blocker) {
+        trigger(blockingGroup, new MergeContact(requested, blocker));
+    }
+
+    /** 父进程收到经过认证的子服阻塞事件后，复用同一抑制/合并请求门控。 */
+    public static void trigger(UUID blockingGroup, MergeContact contact) {
         if (blockingGroup == null) {
             return;
         }
         if (System.currentTimeMillis() < suppressUntilMillis) {
             LOGGER.debug("合并触发被抑制窗口忽略: 阻塞组={} 区块={}",
-                    blockingGroup, blockedChunk.asString());
+                    blockingGroup, contact.requested().asString());
             return;
         }
-        BiConsumer<UUID, ChunkKey> c = consumer;
+        BiConsumer<UUID, MergeContact> c = consumer;
         if (c != null) {
             try {
-                c.accept(blockingGroup, blockedChunk);
+                c.accept(blockingGroup, contact);
             } catch (Exception e) {
                 LOGGER.error("合并触发消费者异常", e);
             }
         }
     }
 
-    /** 父进程收到经过认证的子服阻塞事件后，复用同一抑制/合并请求门控。 */
-    public static void trigger(UUID blockingGroup, ChunkKey blockedChunk) {
-        onClaimBlocked(blockingGroup, blockedChunk);
-    }
 }

@@ -33,9 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * （ChunkKey 含维度），换维度时目的地区块照常走"申请-授予"，被拒则悬置并触发
  * 合并。本类做的是规范要求的"提前"半拍：玩家<b>站进下界传送门</b>（4 秒等待窗口
  * 开始，Entity.handleInsidePortal 驱动）时就用只读探测查询目的维度落点归属，
- * 被其他组占用 → 立刻打给 {@link MergeTriggers}（与区块申请被拒同一入口）——
- * 传送门的等待窗口正好给预连接/预同步当缓冲，玩家穿过门时合并大概率已完成，
- * 目的地不再卡授予。
+ * 预检命中只唤醒已经在等该组的真实申请，不创建申请，也不直接启动预同步。
+ * 玩家中途离开或出口位置变化时，无需回滚任何预测造成的组迁移。
  * <p>
  * <b>为何用探测而非预申请</b>：claimWithRetry 会真的占下区块 —— 玩家若中途退出
  * 传送门，那个永远不会被加载的占用也永远不会随卸载释放（泄漏）。只读探测
@@ -43,7 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 直接探测。物品和方块跨维度成功后再记录真实两端，用于判断分离是否会切断机器。
  * <p>
  * 线程模型：{@link #onEntityInPortal} 在服务器主线程（Entity tick 内），只做
- * 限速查表 + 坐标换算；探测请求异步，回调在 Netty 线程（只打触发信号，不阻塞）。
+ * 限速查表 + 坐标换算；探测请求异步，回调在 Netty 线程，不能等待区块加载。
  */
 public final class PortalPreloader {
 
@@ -112,10 +111,11 @@ public final class PortalPreloader {
             return;
         }
 
-        // 落点区块 + 一圈的只读探测；任何一格被其他组占用 → 提前触发预连接/合并
+        // 同一次探测的九个回复可能都指向同一组，只唤醒一次现有的真实申请。
+        Set<UUID> seen = ConcurrentHashMap.newKeySet();
         for (int dx = -PROBE_RADIUS_CHUNKS; dx <= PROBE_RADIUS_CHUNKS; dx++) {
             for (int dz = -PROBE_RADIUS_CHUNKS; dz <= PROBE_RADIUS_CHUNKS; dz++) {
-                probe(conn, groupId, new ChunkKey(dimension, destChunkX + dx, destChunkZ + dz));
+                probe(conn, groupId, new ChunkKey(dimension, destChunkX + dx, destChunkZ + dz), seen);
             }
         }
         LOGGER.debug("传送门预检: {} 区块({},{})", dimension, destChunkX, destChunkZ);
@@ -182,8 +182,8 @@ public final class PortalPreloader {
         return true;
     }
 
-    /** 单区块只读探测（异步；被其他组阻塞则打合并触发信号）。 */
-    private static void probe(ControlConnection conn, UUID groupId, ChunkKey key) {
+    /** 只读预检结果也可能过期，永远不能充当授权或合并证明。 */
+    private static void probe(ControlConnection conn, UUID groupId, ChunkKey key, Set<UUID> seen) {
         JsonObject json = new JsonObject();
         json.addProperty("dimension", key.dimension());
         json.addProperty("x", key.x());
@@ -200,10 +200,10 @@ public final class PortalPreloader {
                     try {
                         UUID blockingGroup = UUID.fromString(
                                 JsonUtil.getString(resp.json(), "blockingGroup", ""));
-                        if (!blockingGroup.equals(groupId)) {
-                            // 与区块申请被拒同一入口：MergeClient 决定是否发起合并
-                            // （抑制窗口/去重都在下游，此处只管报信）
-                            MergeTriggers.onClaimBlocked(blockingGroup, key);
+                        if (!blockingGroup.equals(groupId) && seen.add(blockingGroup)) {
+                            ChunkClaimClient claims = GroupRuntime.claims();
+                            if (claims != null) claims.wakeBlockedClaims(blockingGroup);
+                            LOGGER.debug("传送门预检命中 {} 组={}，仅唤醒已有请求", key.asString(), blockingGroup);
                         }
                     } catch (IllegalArgumentException ignored) {
                         // blockingGroup 非法（入站不可信）：忽略

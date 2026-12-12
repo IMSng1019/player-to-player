@@ -9,12 +9,15 @@ import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.p2p.*;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import imsng.player_to_player.runtime.WorkerProcess;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -27,7 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MergeClient {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/merge-client");
     private static volatile ActiveMerge active;
-    private static volatile long lastTriggerAt;
+    /** 对同一目标组只留一个未决请求。不同组的首个真实冲突不再相互阻塞 15 秒。 */
+    private static final Set<UUID> requesting = new HashSet<>();
 
     private static final class ActiveMerge {
         final UUID id, target, source;
@@ -35,6 +39,8 @@ public final class MergeClient {
         final boolean yielding, receiving;
         final AtomicBoolean aborted = new AtomicBoolean();
         final AtomicBoolean started = new AtomicBoolean();
+        /** 新中心复核后同时放行双方。旧中心只向 A 发 START，B 保持原有接收时序。 */
+        final CompletableFuture<Void> receiveAllowed = new CompletableFuture<>();
         final CompletableFuture<Void> committed = new CompletableFuture<>();
         final CompletableFuture<Void> drained = new CompletableFuture<>();
         volatile PreparedTunnel tunnel;
@@ -51,6 +57,7 @@ public final class MergeClient {
 
         void cancel() {
             aborted.set(true);
+            receiveAllowed.completeExceptionally(new IllegalStateException("预建传输已撤销"));
             if (tunnel != null) tunnel.close();
             if (sync != null) sync.abort();
             if (!commitReceived && (yielding || receiving)) WorkerProcess.cancelPresync(id);
@@ -63,8 +70,10 @@ public final class MergeClient {
 
     public static void register(ControlClient client, ControlConnection conn) {
         client.on(MessageType.MERGE_PLAN, (c, msg) -> handlePlan(conn, msg));
+        client.on(MessageType.MERGE_PROGRESS, (c, msg) -> checkContact(conn, msg));
         client.on(MessageType.MERGE_START, (c, msg) -> {
             ActiveMerge merge = matching(msg);
+            if (merge != null && merge.receiving) merge.receiveAllowed.complete(null);
             if (merge != null && merge.yielding && merge.sync != null
                     && merge.started.compareAndSet(false, true))
                 ThreadPools.startBlocking("merge-yield", () -> runYield(conn, merge));
@@ -84,22 +93,48 @@ public final class MergeClient {
         if (previous != null) previous.cancel();
         MergeTriggers.setConsumer(null);
         GroupHost.setPresyncHandler(null);
-        lastTriggerAt = 0;
+        requesting.clear();
     }
 
-    private static synchronized void requestMerge(ControlConnection conn, UUID blocking,
-                                                   imsng.player_to_player.registry.ChunkKey key) {
-        if (NodeContext.get().clientRole() != ClientRole.PRIMARY || active != null) return;
-        long now = System.nanoTime();
-        if (lastTriggerAt != 0 && now - lastTriggerAt < 15_000_000_000L) return;
-        lastTriggerAt = now;
-        JsonObject request = new JsonObject();
+    private static synchronized void requestMerge(ControlConnection conn, UUID blocking, MergeContact contact) {
+        if (NodeContext.get().clientRole() != ClientRole.PRIMARY || active != null
+                || !WorldSession.isCurrentConnection(conn) || !requesting.add(blocking)) return;
+        JsonObject request = contact.toJson();
         request.addProperty("targetGroupId", blocking.toString());
         request.addProperty("reason", "chunk_blocked");
-        request.addProperty("blockingChunk", key.asString());
-        conn.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).whenComplete((reply, error) -> {
-            if (error == null && reply != null && reply.type() == MessageType.MERGE_PLAN)
-                handlePlan(conn, reply);
+        request.addProperty("recheckContact", true);
+        try {
+            conn.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).whenComplete((reply, error) -> {
+                synchronized (MergeClient.class) {
+                    if (!WorldSession.isCurrentConnection(conn)) return;
+                    requesting.remove(blocking);
+                    if (error == null && reply != null && reply.type() == MessageType.MERGE_PLAN)
+                        handlePlan(conn, reply);
+                }
+            });
+        } catch (RuntimeException error) {
+            requesting.remove(blocking);
+            throw error;
+        }
+    }
+
+    /** 当所有传输都已准备好时才向子服询问最新需求。请求者也可能是接管方，
+     * 此时接收流已在等首帧，仍不能用“流已打开”推断原版还需要这个区块。 */
+    private static void checkContact(ControlConnection conn, ControlMessage msg) {
+        ActiveMerge merge = matching(msg);
+        if (merge == null || merge.commitReceived || merge.aborted.get()
+                || !"check_contact".equals(JsonUtil.getString(msg.json(), "phase", ""))
+                || !WorldSession.isCurrentConnection(conn) || !(merge.yielding || merge.receiving)) return;
+        UUID other = merge.yielding ? merge.target : merge.source;
+        WorkerProcess.mergeContacts(conn, other).whenComplete((contacts, error) -> {
+            if (active != merge || merge.aborted.get() || merge.commitReceived
+                    || !WorldSession.isCurrentConnection(conn)) return;
+            JsonObject reply = new JsonObject();
+            reply.addProperty("mergeId", merge.id.toString());
+            reply.addProperty("phase", "contact_checked");
+            reply.addProperty("success", error == null && contacts != null);
+            if (contacts != null) reply.add("contacts", contacts);
+            conn.send(ControlMessage.of(MessageType.MERGE_PROGRESS, reply));
         });
     }
 
@@ -111,6 +146,7 @@ public final class MergeClient {
         JsonArray sourceMembers = msg.json().getAsJsonArray("sourceMembers");
         if (sourceMembers == null || sourceMembers.isEmpty()) return;
         ActiveMerge merge = new ActiveMerge(id, target, source, self, sourceMembers);
+        if (!JsonUtil.getBoolean(msg.json(), "startReceiver", false)) merge.receiveAllowed.complete(null);
         active = merge;
         SwitchTelemetry.begin("merge", id.toString());
         if (merge.receiving) {
@@ -237,6 +273,10 @@ public final class MergeClient {
                     ready.addProperty("op", "presync_ready");
                     ready.addProperty("mergeId", merge.id.toString());
                     TcpTunnel.writeHeader(channel, ready.toString());
+                    // 已建立的通道可等待复核。尚未收到 START 时不刷新元数据、不挂起新主的玩家登录。
+                    // 这里是独立接收线程，取消/断开会唤醒它，不能在 Netty 或游戏主线程等待。
+                    merge.receiveAllowed.join();
+                    if (merge.aborted.get() || active != merge || !WorldSession.isCurrentConnection(conn)) return;
                     merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.sourceMembers, phase -> { });
                     if (merge.aborted.get()) return;
                     progress(conn, merge, "caught_up", true);
@@ -248,6 +288,7 @@ public final class MergeClient {
                     PreparedTunnel.accept(channel, tunnelHeader, GroupHost::currentPort, terminated,
                             socket -> WorkerProcess.authorizeGameSocket(socket, merge.source));
                 } catch (Exception error) {
+                    if (merge.aborted.get()) return;
                     LOGGER.error("合并 {} 预同步接收失败", merge.id, error);
                     progress(conn, merge, "failed", false);
                 } finally {
@@ -255,7 +296,9 @@ public final class MergeClient {
                         channel.close();
                         terminated.run();
                     }
-                    if (active == merge) GroupHost.setPresyncHandler(null);
+                    synchronized (MergeClient.class) {
+                        if (active == merge) GroupHost.setPresyncHandler(null);
+                    }
                 }
             });
         });
@@ -265,9 +308,11 @@ public final class MergeClient {
         ActiveMerge merge = matching(msg);
         if (merge == null || merge.commitReceived) return;
         merge.cancel();
-        if (merge.yielding) WorkerProcess.freeze(false);
+        if (merge.yielding && merge.started.get()) WorkerProcess.freeze(false);
         GroupHost.setPresyncHandler(null);
         active = null;
+        if (JsonUtil.getBoolean(msg.json(), "contactEnded", false) && (merge.yielding || merge.receiving))
+            WorkerProcess.wakeBlockedClaims(merge.yielding ? merge.target : merge.source);
         SwitchTelemetry.finish("merge_aborted");
     }
 
@@ -359,6 +404,8 @@ public final class MergeClient {
         report.addProperty("mergeId", merge.id.toString());
         report.addProperty("phase", phase);
         report.addProperty("success", success);
+        if ("transport_ready".equals(phase) && (merge.yielding || merge.receiving))
+            report.addProperty("recheckContact", true);
         if (merge.proof != null) {
             report.addProperty("tailDigest", merge.proof.tailDigest());
             if (merge.yielding) report.addProperty("checkpointChunks", merge.proof.checkpointChunks());

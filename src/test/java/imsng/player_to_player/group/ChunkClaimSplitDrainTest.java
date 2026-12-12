@@ -5,21 +5,291 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import org.junit.jupiter.api.Test;
 
 import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 分离阶段保留旧主合法写权，只有原版卸载与未知网络结果都排空才允许新组接管。 */
+/** 分离与折返共用排空逻辑。保留已交付区块的写权，追踪尚未明确的网络结果。 */
 class ChunkClaimSplitDrainTest {
     private static final UUID GROUP = UUID.randomUUID();
     private static final ChunkKey ISLAND = new ChunkKey("minecraft:overworld", 10, 20);
     private static final ChunkKey OTHER = new ChunkKey("minecraft:overworld", 200, 300);
+    private static final CompletableFuture<Void> READY = CompletableFuture.completedFuture(null);
+
+    @Test
+    void ownershipOnlyCommitCannotResurrectACancelledUnpublishedClaim() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        PresyncStore.Pending publication = new PresyncStore.Pending();
+        publication.prepare();
+        try {
+            var first = client.loadForHolder(ISLAND, READY);
+            connection.reply(0, generate());
+            assertTrue(first.join().isEmpty(), "无快照键仍可读取，不必等待其他区块发布");
+            client.retirePendingLoad(ISLAND, first);
+            assertEquals(1, connection.requests.size(), "先发释放会让稍后的继承清单复活过期占用");
+            client.adoptInherited(Set.of(ISLAND));
+            publication.publish(Set.of());
+            assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(1).type());
+            connection.reply(1, releaseAck());
+            assertTrue(client.trackedKeysSnapshot().isEmpty());
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    @Test
+    void onlyPublishedIdleTerrainCanBeReclaimedAndReturnWaitsForItsAck() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        PresyncStore.Pending publication = new PresyncStore.Pending();
+        publication.stage(ISLAND, terrain(ISLAND));
+        publication.prepare();
+        try {
+            client.adoptInherited(Set.of(ISLAND, OTHER));
+            publication.publish(Set.of(ISLAND));
+            for (int i = 0; i < 200; i++) client.reclaimUnusedInherited(key -> true);
+            assertTrue(connection.requests.isEmpty(), "刚交接时先等玩家重连与票据恢复");
+            client.reclaimUnusedInherited(OTHER::equals);
+            assertTrue(connection.requests.isEmpty(), "保留缺少耐久快照的占用和仍有 holder 的键");
+            client.reclaimUnusedInherited(key -> true);
+            assertEquals(1, connection.requests.size());
+            assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(0).type());
+            var next = client.loadForHolder(ISLAND, READY);
+            assertEquals(1, connection.requests.size());
+            connection.reply(0, releaseAck());
+            assertEquals(MessageType.CHUNK_CLAIM_REQUEST, connection.requests.get(1).type());
+            connection.reply(1, generate());
+            assertTrue(client.isCurrentHolderLoad(ISLAND, next));
+            assertTrue(client.deliverToHolder(ISLAND, next));
+            assertFalse(client.isCurrentHolderLoad(ISLAND, next));
+            assertNull(PresyncStore.take(ISLAND));
+            assertTrue(client.trackedKeysSnapshot().contains(OTHER));
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    @Test
+    void inheritedSweepPreservesAttachedStateScheduledTicksAndBoundsRequests() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        try {
+            var attached = terrain(ISLAND);
+            attached.getCompound(ChunkState.KEY).putBoolean("forced", true);
+            PresyncStore.put(ISLAND, attached);
+            assertFalse(PresyncStore.canReleaseTerrain(ISLAND));
+            var scheduled = terrain(OTHER);
+            var ticks = new ListTag();
+            ticks.add(new CompoundTag());
+            scheduled.put("block_ticks", ticks);
+            PresyncStore.put(OTHER, scheduled);
+            assertFalse(PresyncStore.canReleaseTerrain(OTHER));
+            var lots = new java.util.LinkedHashSet<ChunkKey>();
+            for (int i = 0; i < 64; i++) {
+                var key = new ChunkKey(ISLAND.dimension(), i, -1);
+                PresyncStore.put(key, terrain(key));
+                lots.add(key);
+            }
+            client.adoptInherited(lots);
+            for (int i = 0; i < 201; i++) client.reclaimUnusedInherited(key -> true);
+            assertEquals(4, connection.requests.size(), "每 tick 限制回收数");
+            for (int i = 0; i < 32; i++) client.reclaimUnusedInherited(key -> true);
+            assertEquals(16, connection.requests.size(), "释放尚未确认时不能无限提交新请求");
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    private static CompoundTag terrain(ChunkKey key) {
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("xPos", key.x());
+        tag.putInt("zPos", key.z());
+        tag.putString("Status", "minecraft:full");
+        tag.put(ChunkState.KEY, ChunkState.columns(null, null));
+        for (String field : List.of("block_entities", "sections", "block_ticks", "fluid_ticks", "PostProcessing")) {
+            tag.put(field, new ListTag());
+        }
+        return tag;
+    }
+
+    @Test
+    void returnWaitsForLateGrantAndReliableReleaseBeforeReclaiming() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        var old = client.loadForHolder(ISLAND, READY);
+        client.retirePendingLoad(ISLAND);
+        assertTrue(old.isCompletedExceptionally());
+        var fresh = client.loadForHolder(ISLAND, READY);
+        assertEquals(1, connection.requests.size(), "折返时尚不清楚第一代是否被授予");
+
+        connection.reply(0, granted());
+        assertEquals(2, connection.requests.size());
+        assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(1).type());
+        assertEquals(0, connection.requests.get(1).binary().length);
+        assertFalse(fresh.isDone());
+        connection.reply(1, releaseAck());
+        assertEquals(MessageType.CHUNK_CLAIM_REQUEST, connection.requests.get(2).type());
+        connection.reply(2, generate());
+        client.retirePendingLoad(ISLAND, old);
+        assertTrue(fresh.join().isEmpty());
+        assertTrue(client.deliverToHolder(ISLAND, fresh));
+        assertFalse(client.deliverToHolder(ISLAND, fresh), "同一代不能交付两次");
+        client.retirePendingLoad(ISLAND);
+        assertTrue(client.isClaimed(ISLAND), "已交付区块必须由原版卸载链完成最终写回");
+        assertEquals(new ChunkClaimClient.LoadStatistics(2, 0, 0, 1, 1, 1), client.loadStatistics());
+    }
+
+    @Test
+    void cancellationDuringPreviousReleaseCannotReviveAfterReadyOrTouchTheOldClaim() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        var first = client.loadForHolder(ISLAND, READY);
+        connection.reply(0, generate());
+        assertTrue(client.deliverToHolder(ISLAND, first));
+        var released = client.releaseWhenConfirmed(ISLAND, new byte[]{7});
+        var waiting = client.loadForHolder(ISLAND, released);
+        client.retirePendingLoad(ISLAND);
+        assertTrue(waiting.isCompletedExceptionally());
+        assertTrue(client.isClaimed(ISLAND));
+        assertArrayEquals(new byte[]{7}, connection.requests.get(1).binary());
+        connection.reply(1, releaseAck());
+        assertEquals(3, connection.requests.size());
+        assertEquals(MessageType.CHUNK_RELEASE_RECEIPT_CONFIRM, connection.requests.get(2).type());
+        assertTrue(client.trackedKeysSnapshot().isEmpty());
+    }
+
+    @Test
+    void cancellationBeforeCommitCannotReleaseAnUnpublishedSnapshot() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        PresyncStore.Pending publication = new PresyncStore.Pending();
+        publication.stage(ISLAND, new CompoundTag());
+        publication.prepare();
+        try {
+            var first = client.loadForHolder(ISLAND, READY);
+            connection.reply(0, granted());
+            client.retirePendingLoad(ISLAND, first);
+            assertTrue(first.isCompletedExceptionally());
+            assertEquals(1, connection.requests.size(), "等待发布时既不能拿走暂存数据也不能提前释放");
+            client.adoptInherited(Set.of(ISLAND));
+            publication.publish(Set.of(ISLAND));
+            assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(1).type());
+            connection.reply(1, releaseAck());
+            assertTrue(client.trackedKeysSnapshot().isEmpty());
+            assertNull(PresyncStore.take(ISLAND));
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    @Test
+    void timeoutAndMalformedReplyDoNotProveAClaimWasDenied() {
+        Connection connection = new Connection();
+        List<Runnable> timers = new ArrayList<>();
+        ChunkClaimClient client = client(connection, timers);
+        client.loadForHolder(ISLAND, READY);
+        connection.responses.get(0).completeExceptionally(new IllegalStateException("timeout"));
+        client.retirePendingLoad(ISLAND);
+        var returning = client.loadForHolder(ISLAND, READY);
+        timers.get(0).run();
+        connection.reply(1, ControlMessage.of(MessageType.CHUNK_CLAIM_RESPONSE, new JsonObject()));
+        assertEquals(2, connection.requests.size(), "缺少 granted 字段不能越过围栏");
+        timers.get(1).run();
+        connection.reply(2, denied());
+        assertEquals(4, connection.requests.size(), "权威拒绝到达后立即为新 holder 发起申请");
+        connection.reply(3, generate());
+        assertTrue(client.deliverToHolder(ISLAND, returning));
+    }
+
+    @Test
+    void revokedFetchAndDataWaitingForUpgradeCannotBeInstalled() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        var first = client.loadForHolder(ISLAND, READY);
+        connection.reply(0, granted());
+        assertEquals(MessageType.CHUNK_DATA_REQUEST, connection.requests.get(1).type());
+        client.retirePendingLoad(ISLAND);
+        assertTrue(first.isCompletedExceptionally());
+        assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(2).type());
+        connection.reply(2, releaseAck());
+        var next = client.loadForHolder(ISLAND, READY);
+        connection.reply(4, generate());
+        assertTrue(next.isDone(), "已取回权威结果，但还未执行主线程交接");
+        client.retirePendingLoad(ISLAND, next);
+        assertFalse(client.deliverToHolder(ISLAND, next));
+        assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(5).type());
+        connection.reply(5, releaseAck());
+        assertTrue(client.trackedKeysSnapshot().isEmpty());
+    }
+
+    @Test
+    void onlyCurrentAdjacentConflictCanTriggerAndSurviveMergeReview() {
+        Connection connection = new Connection();
+        List<Runnable> timers = new ArrayList<>();
+        ChunkClaimClient client = client(connection, timers);
+        List<MergeContact> contacts = new ArrayList<>();
+        UUID blocker = UUID.randomUUID();
+        ChunkKey adjacent = ISLAND.neighbors4().get(0);
+        MergeTriggers.setConsumer((group, contact) -> contacts.add(contact));
+        try {
+            var load = client.loadForHolder(ISLAND, READY);
+            connection.reply(0, blocked(blocker, adjacent, false));
+            assertTrue(client.blockedBy(blocker, 1).isEmpty(), "预约拒绝仅提供定向唤醒");
+            client.wakeBlockedClaims(blocker);
+            connection.reply(1, blocked(GROUP, ISLAND, true));
+            client.wakeBlockedClaims(null);
+            connection.reply(2, blocked(blocker, OTHER, true));
+            client.wakeBlockedClaims(null);
+            connection.reply(3, blocked(blocker, new ChunkKey("minecraft:the_end", 10, 20), true));
+            assertTrue(contacts.isEmpty());
+            client.wakeBlockedClaims(null);
+            connection.reply(4, blocked(blocker, adjacent, true));
+            assertEquals(List.of(new MergeContact(ISLAND, adjacent)), contacts);
+            assertEquals(Map.of(ISLAND, adjacent), client.blockedBy(blocker, 1));
+            assertTrue(client.blockedBy(blocker, 0).isEmpty());
+            client.wakeBlockedClaims(blocker);
+            assertTrue(client.blockedBy(blocker, 1).isEmpty(), "已在重试时不能复用上一代拒绝");
+            connection.reply(5, blocked(blocker, ISLAND, true));
+            client.retirePendingLoad(ISLAND);
+            assertTrue(load.isCompletedExceptionally());
+            assertTrue(client.blockedBy(blocker, 1).isEmpty());
+            assertTrue(client.trackedKeysSnapshot().isEmpty());
+            timers.forEach(Runnable::run);
+            assertEquals(6, connection.requests.size(), "已过期的定时器不得复活请求");
+            assertEquals(new ChunkClaimClient.LoadStatistics(6, 2, 4, 1, 0, 0), client.loadStatistics());
+        } finally {
+            MergeTriggers.setConsumer(null);
+        }
+    }
+
+    @Test
+    void exitingAndSplittingCancelWaitersThatHaveNotSentAnyRequest() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        var ready = new CompletableFuture<Void>();
+        var first = client.loadForHolder(ISLAND, ready);
+        var second = client.loadForHolder(OTHER, ready);
+        client.beginSplitDrain(ISLAND::equals);
+        assertTrue(first.isCompletedExceptionally());
+        assertFalse(second.isDone());
+        assertTrue(client.isSplitDrained());
+        client.stopPendingLoads();
+        ready.complete(null);
+        assertTrue(second.isCompletedExceptionally());
+        assertTrue(connection.requests.isEmpty());
+    }
 
     @Test
     void loadedClaimsRemainOwnedUntilTheirNormalFinalReleaseAck() {
@@ -141,6 +411,20 @@ class ChunkClaimSplitDrainTest {
         JsonObject json = new JsonObject();
         json.addProperty("granted", false);
         return ControlMessage.of(MessageType.CHUNK_CLAIM_RESPONSE, json);
+    }
+
+    private static ControlMessage generate() {
+        ControlMessage message = granted();
+        message.json().addProperty("hasServerData", false);
+        return message;
+    }
+
+    private static ControlMessage blocked(UUID owner, ChunkKey blocker, boolean mergeable) {
+        ControlMessage message = denied();
+        message.json().addProperty("blockingGroup", owner.toString());
+        message.json().addProperty("blockingChunk", blocker.asString());
+        message.json().addProperty("mergeable", mergeable);
+        return message;
     }
 
     private static ControlMessage releaseAck() {

@@ -207,9 +207,9 @@ public enum MessageType {
 
     // ---------------------------------------------------- 合并与分离 80-89（Phase 3）
     /**
-     * C→S 合并申请（json: initiatorGroupId, targetGroupId, reason, blockingChunk）。
-     * 主客户端的区块申请被拒（blockingGroup）或角色指派要求迁移时发出；
-     * 服务端 {@code MergeCoordinator} 校验双方在线后开始撮合，
+     * C→S 合并申请（json: targetGroupId, reason, requestedChunk, blockingChunk, recheckContact）。
+     * 仅真实区块申请被拒时发出，服务端核实申请格、阻塞格与持有者。
+     * 旧 v11 只有 blockingChunk，代表申请格，不开启反向复查请求。
      * 以 {@link #MERGE_PLAN}（携带 _rid）应答。
      */
     MERGE_REQUEST(80),
@@ -217,12 +217,14 @@ public enum MessageType {
      * S→C 合并计划（json: mergeId, newPrimaryClientId, oldPrimaryClientId,
      * groupAId, groupBId, members[]）：服务端按算力表选出新主客户端
      * （规范"算力分配"：单核分最高且剩余内存达标者），双方主客户端各收一份。
-     * 收到后 A（让出方）与 B（接管方）开始预同步。
+     * 收到后 A（让出方）与 B（接管方）预建传输，等 MERGE_START 后开始预同步。
      */
     MERGE_PLAN(81),
     /**
      * C→S 合并阶段回报（json: mergeId, phase, success, detail）。
-     * phase ∈ presync_started / snapshot_done / caught_up / switched / failed；
+     * 新版申请组以及在 transport_ready 声明 recheckContact 的对端主客户端，
+     * 可接收 S→C check_contact，用 C→S contact_checked 回复仍被对方阻塞的真实请求。
+     * 其余 phase 包括 transport_ready / presync_started / snapshot_done / caught_up / switched / failed。
      * 服务端据此推进/回滚合并状态机（失败 → MERGE_ABORT 双方，各自恢复原状）。
      */
     MERGE_PROGRESS(82),
@@ -313,7 +315,7 @@ public enum MessageType {
     EXIT_CHUNK_BATCH(105),
     /** C→S 断线重连查询退出事务状态（json: shutdownId）。 */
     EXIT_STATUS(106),
-    /** S→C 迁移成员隧道及接收器全部准备完成，允许原主开始预同步。v6。 */
+    /** S→C 真实接触复核通过，允许原主开始预同步。计划带 startReceiver 时接管端也等此消息。 */
     MERGE_START(107),
     /** S→C 权威归属已变化；仅提示重试，绝不代表区块已经授予。v6。 */
     CHUNK_OWNERSHIP_CHANGED(109),

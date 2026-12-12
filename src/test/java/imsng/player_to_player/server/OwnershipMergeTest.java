@@ -1,6 +1,7 @@
 package imsng.player_to_player.server;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.compute.ComputeScore;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
@@ -29,10 +30,13 @@ import static org.junit.jupiter.api.Assertions.*;
 class OwnershipMergeTest {
     @TempDir Path temporary;
     private final GroupTable groups = new GroupTable();
+    private final ComputeTable election = new ComputeTable();
     private final Peer source = new Peer();
     private final Peer target = new Peer();
     private final Map<MessageType, MessageHandler> handlers = new EnumMap<>(MessageType.class);
     private final ChunkKey key = new ChunkKey("minecraft:the_nether", -10, 2);
+    private final ChunkKey blocker = new ChunkKey("minecraft:the_nether", -7, 2);
+    private final ChunkKey requested = new ChunkKey("minecraft:the_nether", -8, 2);
     private Path wal;
     private ChunkRegistry registry;
     private MergeCoordinator coordinator;
@@ -66,7 +70,7 @@ class OwnershipMergeTest {
         }
         ChunkDataHandlers data = ChunkDataHandlers.register(handlers::put, null, registry);
         coordinator = MergeCoordinator.register(handlers::put, config, registry, groups,
-                new ComputeTable(), players, new PermissionRelay(null, groups), data, payload -> {
+                election, players, new PermissionRelay(null, groups), data, payload -> {
                     if (failSave) throw new IllegalStateException("模拟世界 WAL 写入失败");
                     assertEquals(source.id, groups.primaryOf(source.id));
                     for (ChunkKey written : payload.writtenChunks()) {
@@ -75,15 +79,45 @@ class OwnershipMergeTest {
                     saved.add(payload);
                 });
         assertTrue(registry.tryClaim(key, source.id).granted());
-        JsonObject request = new JsonObject();
+        assertTrue(registry.tryClaim(blocker, target.id).granted());
+    }
+
+    private void requestMerge(JsonObject request) {
         request.addProperty("targetGroupId", target.id.toString());
         handlers.get(MessageType.MERGE_REQUEST).handle(source,
                 ControlMessage.of(MessageType.MERGE_REQUEST, request));
+    }
+
+    private void prepareContact() {
+        assertTrue(registry.tryClaim(requested, source.id, groups.primaryAuthority(source.id)).mergeable());
+        JsonObject request = new MergeContact(requested, blocker).toJson();
+        request.addProperty("recheckContact", true);
+        requestMerge(request);
         plan = source.message(MessageType.MERGE_PLAN);
+        assertTrue(plan.get("startReceiver").getAsBoolean());
         assertEquals(source.id.toString(), plan.getAsJsonArray("sourceMembers").get(0).getAsString());
         assertEquals(1, plan.getAsJsonArray("sourceMembers").size());
         progress(source, "transport_ready");
         progress(target, "transport_ready");
+        assertEquals("check_contact", source.message(MessageType.MERGE_PROGRESS).get("phase").getAsString());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+        assertFalse(target.messages.containsKey(MessageType.MERGE_START));
+    }
+
+    private void confirm(Peer peer, Map<ChunkKey, ChunkKey> contacts) {
+        JsonObject reply = new JsonObject();
+        reply.add("mergeId", plan.get("mergeId"));
+        reply.addProperty("phase", "contact_checked");
+        reply.addProperty("success", true);
+        reply.add("contacts", MergeContact.encode(contacts));
+        handlers.get(MessageType.MERGE_PROGRESS).handle(peer, ControlMessage.of(MessageType.MERGE_PROGRESS, reply));
+    }
+
+    private void startTransfer() throws Exception {
+        prepareContact();
+        confirm(source, Map.of(requested, blocker));
+        assertNotNull(source.message(MessageType.MERGE_START));
+        assertNotNull(target.message(MessageType.MERGE_START));
         fragment("player", source.id.toString(), new byte[]{1, 2, 3});
         progress(target, "caught_up");
     }
@@ -120,7 +154,127 @@ class OwnershipMergeTest {
     }
 
     @Test
+    void reverseDemandReusesPreparedTransportWhenInitiatorTurnsAround() {
+        assertTrue(registry.tryClaim(requested, source.id, groups.primaryAuthority(source.id)).mergeable());
+        assertTrue(registry.tryClaim(key, target.id, groups.primaryAuthority(target.id)).mergeable());
+        JsonObject request = new MergeContact(requested, blocker).toJson();
+        request.addProperty("recheckContact", true);
+        requestMerge(request);
+        plan = source.message(MessageType.MERGE_PLAN);
+        progress(source, "transport_ready");
+        JsonObject ready = new JsonObject();
+        ready.add("mergeId", plan.get("mergeId"));
+        ready.addProperty("phase", "transport_ready");
+        ready.addProperty("success", true);
+        ready.addProperty("recheckContact", true);
+        handlers.get(MessageType.MERGE_PROGRESS).handle(target, ControlMessage.of(MessageType.MERGE_PROGRESS, ready));
+        assertEquals("check_contact", target.message(MessageType.MERGE_PROGRESS).get("phase").getAsString());
+        confirm(source, Map.of());
+        confirm(source, Map.of()); // 同一方重复空答复不能替对方撤销计划。
+        assertFalse(source.messages.containsKey(MessageType.MERGE_ABORT));
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+        confirm(target, Map.of(key, key));
+        assertNotNull(source.message(MessageType.MERGE_START));
+        assertEquals(1, coordinator.contactStats().presyncStarts());
+    }
+
+    @Test
+    void strongerNewcomerCanTriggerAndConfirmAsReceiverWithoutAnyExistingClaims() {
+        assertTrue(registry.release(key, source.id));
+        election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 2L << 30, 4L << 30));
+        election.report(target.id, new ComputeScore("weak", 1000, 0, "unknown", 2L << 30, 4L << 30));
+        assertTrue(registry.tryClaim(blocker, source.id, groups.primaryAuthority(source.id)).mergeable());
+        JsonObject request = new MergeContact(blocker, blocker).toJson();
+        request.addProperty("recheckContact", true);
+        requestMerge(request);
+        plan = source.message(MessageType.MERGE_PLAN);
+        assertEquals(source.id.toString(), plan.get("newPrimaryClientId").getAsString());
+        progress(target, "transport_ready");
+        progress(source, "transport_ready");
+        assertEquals("check_contact", source.message(MessageType.MERGE_PROGRESS).get("phase").getAsString());
+        assertFalse(target.messages.containsKey(MessageType.MERGE_START));
+        confirm(source, Map.of(blocker, blocker));
+        assertNotNull(target.message(MessageType.MERGE_START));
+        assertEquals(1, coordinator.contactStats().directPlans());
+    }
+
+    @Test
+    void probeAloneCannotPlanEvenForAnOlderV11Peer() {
+        assertFalse(registry.probe(requested, source.id).granted());
+        JsonObject legacy = new JsonObject();
+        legacy.addProperty("blockingChunk", requested.asString());
+        requestMerge(legacy);
+        assertEquals("contact_ended", source.message(MessageType.ERROR).get("code").getAsString());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_PLAN));
+        assertFalse(coordinator.isTransitioning(source.id));
+        assertEquals(1, coordinator.contactStats().staleRequests());
+
+        // 旧版仅发送申请格，中心按真实拒绝还原四邻阻塞格，不要求旧客户端支持反向复查。
+        assertFalse(registry.tryClaim(requested, source.id).granted());
+        requestMerge(legacy);
+        plan = source.message(MessageType.MERGE_PLAN);
+        progress(source, "transport_ready");
+        progress(target, "transport_ready");
+        assertNotNull(source.message(MessageType.MERGE_START));
+        assertEquals(1, coordinator.contactStats().neighborPlans());
+    }
+
+    @Test
+    void canceledDemandAbortsBeforeFreezeAndNewDemandHasNoCooldown() {
+        prepareContact();
+        String firstId = plan.get("mergeId").getAsString();
+        confirm(target, Map.of()); // 只有申请组有资格回答复查。
+        assertFalse(source.messages.containsKey(MessageType.MERGE_ABORT));
+        confirm(source, Map.of());
+        assertTrue(target.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertEquals(MergeDecision.State.ABORTED, registry.mergeDecision(UUID.fromString(firstId)).state());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+        assertFalse(coordinator.isTransitioning(source.id));
+        assertEquals(1, coordinator.contactStats().endedBeforeStart());
+        assertEquals(0, coordinator.contactStats().presyncStarts());
+        prepareContact();
+        assertNotEquals(firstId, plan.get("mergeId").getAsString());
+        confirm(source, Map.of(requested, blocker));
+        assertEquals(1, coordinator.contactStats().presyncStarts());
+    }
+
+    @Test
+    void releaseAndReacquisitionInvalidateContactBeforeStart() {
+        prepareContact();
+        assertTrue(registry.release(blocker, target.id));
+        assertTrue(registry.tryClaim(blocker, target.id).granted());
+        confirm(source, Map.of(requested, blocker));
+        assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+    }
+
+    @Test
+    void anotherRealConflictCanKeepThePlanAliveAndLateWithdrawalCannotCancelIt() {
+        prepareContact();
+        ChunkKey other = new ChunkKey("minecraft:overworld", 23, -54);
+        assertTrue(registry.tryClaim(other, target.id).granted());
+        assertTrue(registry.tryClaim(other, source.id).mergeable());
+        assertTrue(registry.release(blocker, target.id));
+        confirm(source, Map.of(other, other, requested, blocker));
+        assertNotNull(source.message(MessageType.MERGE_START));
+        confirm(source, Map.of());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_ABORT));
+        assertEquals(1, coordinator.contactStats().presyncStarts());
+    }
+
+    @Test
+    void actualTransportFailureStillBacksOffForThisPair() {
+        prepareContact();
+        progress(source, "failed");
+        assertFalse(target.message(MessageType.MERGE_ABORT).has("contactEnded"));
+        requestMerge(new MergeContact(requested, blocker).toJson());
+        assertEquals("cooldown", source.message(MessageType.ERROR).get("code").getAsString());
+        assertEquals(0, coordinator.contactStats().endedBeforeStart());
+    }
+
+    @Test
     void commitMovesOnlyRemainingClaimsAndRejectsDelayedOldPrimaryRequests() throws Exception {
+        startTransfer();
         stageChunk();
         var oldAuthority = groups.primaryAuthority(source.id);
         var continuingAuthority = groups.primaryAuthority(target.id);
@@ -157,7 +311,8 @@ class OwnershipMergeTest {
     }
 
     @Test
-    void targetReconnectingAfterCaughtUpCannotUseTheOldProcessAck() {
+    void targetReconnectingAfterCaughtUpCannotUseTheOldProcessAck() throws Exception {
+        startTransfer();
         HelloHandler.unregister(target.id, target);
         Peer replacement = new Peer(target.id);
         HelloHandler hello = new HelloHandler(new GlobalConfig(), new ComputeTable(),
@@ -178,6 +333,7 @@ class OwnershipMergeTest {
 
     @Test
     void staleCheckpointCannotCrossReleaseAndReacquisitionByTheSameOwner() throws Exception {
+        startTransfer();
         stageChunk();
         assertTrue(registry.release(key, source.id));
         assertTrue(registry.tryClaim(key, source.id).granted());
@@ -186,28 +342,32 @@ class OwnershipMergeTest {
     }
 
     @Test
-    void incompleteCheckpointOrDifferentTailCannotMoveClaims() {
+    void incompleteCheckpointOrDifferentTailCannotMoveClaims() throws Exception {
+        startTransfer();
         checkpointChunks = 1;
         assertAborted();
         assertTrue(saved.isEmpty());
     }
 
     @Test
-    void mismatchedTailCannotMoveClaims() {
+    void mismatchedTailCannotMoveClaims() throws Exception {
+        startTransfer();
         digest = "b".repeat(64);
         assertAborted();
         assertTrue(saved.isEmpty());
     }
 
     @Test
-    void failedWorldCheckpointRetainsTheSource() {
+    void failedWorldCheckpointRetainsTheSource() throws Exception {
+        startTransfer();
         failSave = true;
         assertAborted();
         assertTrue(saved.isEmpty());
     }
 
     @Test
-    void emptySourceIsAValidMerge() {
+    void emptySourceIsAValidMerge() throws Exception {
+        startTransfer();
         assertTrue(registry.release(key, source.id));
         progress(source, "switched");
         assertEquals(target.id, groups.groupOf(source.id));
@@ -215,25 +375,29 @@ class OwnershipMergeTest {
     }
 
     @Test
-    void sourceFreezeBeforeFinalAckAbortsWithoutPublishing() {
+    void sourceFreezeBeforeFinalAckAbortsWithoutPublishing() throws Exception {
+        startTransfer();
         registry.freezeForExit(source.id);
         assertAborted();
     }
 
     @Test
-    void targetExitReservationBeforeFinalAckAbortsWithoutPublishing() {
+    void targetExitReservationBeforeFinalAckAbortsWithoutPublishing() throws Exception {
+        startTransfer();
         coordinator.setExitHandoffGate(target.id::equals);
         assertAborted();
     }
 
     @Test
-    void changedSourceRosterAbortsWithoutMovingClaims() {
+    void changedSourceRosterAbortsWithoutMovingClaims() throws Exception {
+        startTransfer();
         assertTrue(groups.addSecondary(source.id, UUID.randomUUID()));
         assertAborted();
     }
 
     @Test
     void failedWalAbortsBothPeersWithoutMovingClaims() throws Exception {
+        startTransfer();
         Files.move(wal, temporary.resolve("original.jsonl"));
         Files.createDirectory(wal);
         assertAborted();

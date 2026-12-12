@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.util.JsonUtil;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -82,11 +83,18 @@ public final class WorkerRpc {
             else future.completeExceptionally(new IOException(error));
         } else events.accept(conn, message);
     }
-    public synchronized void disconnected() {
-        connection = null;
+    public void disconnected() {
+        List<CompletableFuture<ControlMessage>> unfinished;
+        synchronized (this) {
+            // 与 request 的登记和 attach 的换代互斥。先摘出旧请求，回调发起的重连不受影响。
+            connection = null;
+            unfinished = List.copyOf(pending.values());
+            pending.clear();
+        }
+        // 完成 future 可能在当前线程同步回调区块申请或释放，并获取区块生命周期锁。
+        // 发送方持有该锁再进入 request，因此断连方必须先释放 RPC 锁，避免两线程互等。
         IOException error = new IOException("计算进程IPC连接已断开，未完成操作不能视为成功");
-        pending.forEach((id, future) -> future.completeExceptionally(error));
-        pending.clear();
+        unfinished.forEach(future -> future.completeExceptionally(error));
     }
     public static ControlMessage ok() { return ControlMessage.of(MessageType.WORKER_EVENT); }
 }

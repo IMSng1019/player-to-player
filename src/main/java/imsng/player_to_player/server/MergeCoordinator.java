@@ -12,6 +12,7 @@ import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkRegistry;
 import imsng.player_to_player.registry.MergeDecision;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.registry.PlayerTable;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
@@ -40,7 +41,8 @@ import java.util.function.Consumer;
  *   发起方主客户端 ──MERGE_REQUEST──→ 服务端
  *     服务端：双方在线校验 + 算力分配（ComputeTable.selectPrimary）→ 生成 mergeId
  *   服务端 ──MERGE_PLAN──→ 双方主客户端（谁是新主 newPrimary 已定）
- *     A（让出方）/B（接管方）在既有 P2P 会话上跑预同步（快照 + 增量追赶）
+ *     A、B 预建传输，通过 MERGE_PROGRESS 复查当前真实加载需求
+ *   服务端 ──MERGE_START──→ A、B，A（让出方）开始向 B（接管方）预同步
  *   双方 ──MERGE_PROGRESS(phase)──→ 服务端（推进状态机；failed → 双方 MERGE_ABORT）
  *   A ──MERGE_PROGRESS(switched)──→ 服务端：
  *     注册表 finishMerge 校验双组、持久化迁移并发布新组（无释放空窗）
@@ -76,11 +78,11 @@ public final class MergeCoordinator {
     /** 合并会话总超时（秒）：预同步快照 + 追赶在家用带宽下的宽裕上界。 */
     private static final long MERGE_TIMEOUT_SECONDS = 300;
 
-    /** 同一组对之间两次合并尝试的最小间隔（毫秒）：失败后防打洞/预同步风暴。 */
+    /** 只有失败才进入组对冷却。真实需求自然消失或已成功合并均不妨碍下一次接触。 */
     private static final long RETRY_COOLDOWN_MILLIS = 30_000;
 
     /** 合并会话状态。 */
-    private enum State { PLANNED, PRESYNCING, CAUGHT_UP, COMMITTED, ABORTED }
+    private enum State { PLANNED, RECHECKING, PRESYNCING, COMMITTED, ABORTED }
 
     /** 一次合并会话（groupA = 发起方组，groupB = 目标组；newPrimary 由算力分配决出）。 */
     private static final class MergeSession {
@@ -95,6 +97,10 @@ public final class MergeCoordinator {
         final Set<UUID> awaitingRedirects;
         final MergeReadiness readiness;
         final MergeDecision plan;
+        MergeContact initialContact;
+        boolean recheckContact;
+        final Set<UUID> awaitingContacts = new HashSet<>();
+        ScheduledFuture<?> contactTimeout;
         volatile MergeCheckpointBuffer checkpoint;
         String sourceDigest;
         String targetDigest;
@@ -147,8 +153,17 @@ public final class MergeCoordinator {
         return false;
     }
 
-    /** 冷却表："小组id|大组id"（有序拼接）→ 上次尝试时刻。惰性清理。 */
+    /** 冷却表："小组id|大组id"（有序拼接）→ 上次失败时刻。惰性清理。 */
     private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
+
+    /** 按中心核验出的真实原因计数，不能采信客户端声明的 reason；由协调器锁保护。 */
+    private long staleRequests, directPlans, neighborPlans, endedBeforeStart, presyncStarts, commits;
+    record ContactStats(long staleRequests, long directPlans, long neighborPlans,
+                        long endedBeforeStart, long presyncStarts, long commits) {}
+
+    synchronized ContactStats contactStats() {
+        return new ContactStats(staleRequests, directPlans, neighborPlans, endedBeforeStart, presyncStarts, commits);
+    }
 
     /**
      * 组分离（多端）的暂存重定向：新组 groupId → 待重定向的副客户端集合（Phase 4）。
@@ -255,6 +270,13 @@ public final class MergeCoordinator {
             conn.send(error(msg, "not_primary", "只有主客户端可发起合并"));
             return;
         }
+        MergeContact request;
+        try {
+            request = MergeContact.fromRequest(msg.json());
+        } catch (IllegalArgumentException invalid) {
+            conn.send(error(msg, "invalid_request", "合并申请缺少有效区块或阻塞坐标不相邻"));
+            return;
+        }
         if (targetGroup.equals(requesterGroup)) {
             conn.send(error(msg, "self_merge", "不能与本组合并"));
             return;
@@ -280,7 +302,7 @@ public final class MergeCoordinator {
             conn.send(error(msg, "environment_version_mismatch", "两组运行环境版本不同，禁止合并，请安全退出旧版本组后重新连接。"));
             return;
         }
-        // 冷却：同组对短期内只允许一次尝试（失败风暴防护）
+        // 重试退避只针对之前失败的同一组对。
         String pairKey = pairKey(requesterGroup, targetGroup);
         long now = System.currentTimeMillis();
         Long last = cooldowns.get(pairKey);
@@ -370,15 +392,22 @@ public final class MergeCoordinator {
             return;
         }
         try {
-            registry.beginMerge(session.plan);
+            session.initialContact = registry.beginMergeIfBlocked(session.plan, requesterGroup, targetGroup, request);
         } catch (RuntimeException failure) {
             LOGGER.error("合并计划未能耐久登记", failure);
             conn.send(error(msg, "merge_unavailable", "合并计划登记失败，保留原组"));
             return;
         }
+        if (session.initialContact == null) {
+            staleRequests++;
+            conn.send(error(msg, "contact_ended", "没有仍有效的真实占用冲突，保留原组"));
+            LOGGER.debug("忽略过期合并申请，累计 {}", contactStats());
+            return;
+        }
+        session.recheckContact = request.blocker() != null && JsonUtil.getBoolean(msg.json(), "recheckContact", false);
+        if (session.initialContact.requested().equals(session.initialContact.blocker())) directPlans++;
+        else neighborPlans++;
         sessions.put(session.mergeId, session);
-        cooldowns.put(pairKey, now);
-        purgeCooldowns(now);
 
         // 超时兜底：到点仍未 switched → 双方 MERGE_ABORT，A 继续运行
         session.timeoutTask = ThreadPools.scheduler().schedule(
@@ -398,15 +427,17 @@ public final class MergeCoordinator {
             recipient.send(ControlMessage.of(MessageType.MERGE_PLAN, plan.deepCopy()));
         }
         LOGGER.info("合并计划已下发: mergeId={} 组 {} + 组 {} → 新主 {}（让出方 {}；"
-                        + "全成员选举胜者 {}，候选 {} 人）",
+                        + "全成员选举胜者 {}，候选 {} 人）申请格={} 阻塞格={} 累计={}",
                 session.mergeId, requesterGroup, targetGroup, newPrimary, oldPrimary,
-                elected, candidates.size());
+                elected, candidates.size(), session.initialContact.requested().asString(),
+                session.initialContact.blocker().asString(), contactStats());
     }
 
     /** 组装 MERGE_PLAN 消息体（双方收到同一份，靠 newPrimaryClientId 识别自己的角色）。 */
     private JsonObject buildPlan(MergeSession session) {
         JsonObject plan = new JsonObject();
         plan.addProperty("mergeId", session.mergeId.toString());
+        plan.addProperty("startReceiver", true); // 复核前只预建传输，B 也须等中心放行。
         plan.addProperty("metadataVersion", session.metadataVersion);
         plan.addProperty("metadataTerm", session.metadataTerm);
         plan.addProperty("newPrimaryClientId", session.newPrimary.toString());
@@ -491,6 +522,9 @@ public final class MergeCoordinator {
             return; // 未知会话 / 非当事方（入站不可信）：忽略
         }
         String phase = JsonUtil.getString(msg.json(), "phase", "");
+        // 仅被询问的本轮主客户端可答复一次。迟到的阴性结果不得中止已进入预同步的世界。
+        if ("contact_checked".equals(phase)
+                && (session.state != State.RECHECKING || !session.awaitingContacts.remove(reporter))) return;
         if (session.state == State.COMMITTED) {
             if ("redirected".equals(phase)) {
                 if (reporter.equals(session.oldPrimary) && session.drainSent) {
@@ -523,15 +557,41 @@ public final class MergeCoordinator {
         }
         switch (phase) {
             case "transport_ready" -> {
+                // 两个方向都可能存在真实需求。如果 A 已转身，但 B 仍需要 A 的区块，
+                // 复用这次已建好的传输，只需任意一方给出有效阻塞即可继续。
+                if (session.state == State.PLANNED && session.recheckContact && reporter.equals(session.groupB)
+                        && JsonUtil.getBoolean(msg.json(), "recheckContact", false))
+                    session.awaitingContacts.add(reporter);
                 if (session.readiness.prepared(reporter)) {
-                    session.state = State.PRESYNCING;
-                    JsonObject start = new JsonObject();
-                    start.addProperty("mergeId", session.mergeId.toString());
-                    ControlConnection source = HelloHandler.connectionOf(session.oldPrimary);
-                    if (source != null && source.isOpen())
-                        source.send(ControlMessage.of(MessageType.MERGE_START, start));
-                    else abort(session, "原主在准备后离线");
+                    if (!session.recheckContact) {
+                        // 旧 v11 无反向查问能力。仍须查真实申请和当前占用，不能只凭预测合并。
+                        startIfNeeded(session, session.groupA, List.of(session.initialContact));
+                        return;
+                    }
+                    session.state = State.RECHECKING;
+                    session.awaitingContacts.add(session.groupA);
+                    session.contactTimeout = ThreadPools.scheduler().schedule(() -> {
+                        synchronized (MergeCoordinator.this) {
+                            if (session.state == State.RECHECKING) abort(session, "复查区块申请超时");
+                        }
+                    }, Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                    JsonObject check = new JsonObject();
+                    check.addProperty("mergeId", session.mergeId.toString());
+                    check.addProperty("phase", "check_contact");
+                    for (UUID primary : Set.copyOf(session.awaitingContacts)) {
+                        session.participants.get(primary).send(ControlMessage.of(MessageType.MERGE_PROGRESS, check.deepCopy()));
+                    }
                 }
+            }
+            case "contact_checked" -> {
+                List<MergeContact> contacts;
+                try {
+                    contacts = MergeContact.decode(msg.json());
+                } catch (IllegalArgumentException invalid) {
+                    abort(session, "复查区块申请应答无效");
+                    return;
+                }
+                startIfNeeded(session, reporter, contacts);
             }
             case "presync_started" -> { /* 诊断事件，不允许倒退状态 */ }
             case "caught_up" -> {
@@ -551,6 +611,28 @@ public final class MergeCoordinator {
                 // snapshot_done 等中间阶段：仅记日志（上面已 info），状态不回退
             }
         }
+    }
+
+    /** 唯一的预同步起点。触发格仍占用但玩家已经离开、或者另一个格仍在等待，
+     * 必须同时核对计算进程和中心的两份证据。进入 PRESYNCING 后沿用既有冻结与提交协议。 */
+    private void startIfNeeded(MergeSession session, UUID reporter, List<MergeContact> candidates) {
+        UUID other = reporter.equals(session.groupA) ? session.groupB : session.groupA;
+        MergeContact current = registry.currentContact(reporter, other, candidates);
+        if (current == null) {
+            if (!session.awaitingContacts.isEmpty()) return;
+            abort(session, "原版加载需求或区块占用冲突已消失", true);
+            return;
+        }
+        if (session.contactTimeout != null) session.contactTimeout.cancel(false);
+        session.awaitingContacts.clear();
+        session.state = State.PRESYNCING;
+        presyncStarts++;
+        JsonObject start = new JsonObject();
+        start.addProperty("mergeId", session.mergeId.toString());
+        session.participants.get(session.newPrimary).send(ControlMessage.of(MessageType.MERGE_START, start.deepCopy()));
+        session.participants.get(session.oldPrimary).send(ControlMessage.of(MessageType.MERGE_START, start));
+        LOGGER.info("合并 {} 启动预同步，申请格={} 阻塞格={} 累计={}", session.mergeId,
+                current.requested().asString(), current.blocker().asString(), contactStats());
     }
 
     /** 提交合并：组表合并 + 注册表整组迁移 + 玩家表刷新 + MERGE_COMMIT 广播。 */
@@ -628,6 +710,7 @@ public final class MergeCoordinator {
             return;
         }
         session.state = State.COMMITTED;
+        commits++;
         session.checkpoint = null;
         // 只有接管端需要迁入清单。排除预同步期间已被 A 正常卸载、释放的区块。
         commit.remove("inheritedChunks");
@@ -646,8 +729,9 @@ public final class MergeCoordinator {
                 c.send(ControlMessage.of(MessageType.MERGE_COMMIT, message));
             }
         }
-        LOGGER.info("合并已提交: mergeId={} 新组 {}（{} 名成员，迁移 {} 个区块占用）",
-                session.mergeId, merged.groupId(), merged.members().size(), inheritedChunks.size() + inheritedClaims.size());
+        LOGGER.info("合并已提交: mergeId={} 新组 {}（{} 名成员，迁移 {} 个区块占用）累计={}",
+                session.mergeId, merged.groupId(), merged.members().size(),
+                inheritedChunks.size() + inheritedClaims.size(), contactStats());
         // 组成员变了：新主拿到合并后的完整名单（旧两组的签名一并作废）
         permissions.push(session.groupA);
         permissions.push(session.groupB);
@@ -675,6 +759,11 @@ public final class MergeCoordinator {
 
     /** 中止合并：双方 MERGE_ABORT，A 继续运行（规范"服务端取消合并"）。幂等。 */
     private synchronized void abort(MergeSession session, String reason) {
+        abort(session, reason, false);
+    }
+
+    /** 需求自然消失时也必须耐久撤销已下发的计划，通知所有参与者释放预建传输。 */
+    private synchronized void abort(MergeSession session, String reason, boolean contactEnded) {
         if (session.state == State.COMMITTED) {
             finishRedirects(session, true);
             return;
@@ -683,6 +772,14 @@ public final class MergeCoordinator {
             return;
         }
         session.state = State.ABORTED;
+        if (session.contactTimeout != null) session.contactTimeout.cancel(false);
+        if (contactEnded) {
+            endedBeforeStart++;
+        } else {
+            long now = System.currentTimeMillis();
+            cooldowns.put(pairKey(session.groupA, session.groupB), now);
+            purgeCooldowns(now);
+        }
         session.checkpoint = null;
         try {
             registry.abortMerge(session.mergeId);
@@ -696,13 +793,15 @@ public final class MergeCoordinator {
         JsonObject json = new JsonObject();
         json.addProperty("mergeId", session.mergeId.toString());
         json.addProperty("reason", reason);
+        if (contactEnded) json.addProperty("contactEnded", true);
         for (UUID party : session.preparingMembers) {
             ControlConnection c = HelloHandler.connectionOf(party);
             if (c != null && c.isOpen()) {
                 c.send(ControlMessage.of(MessageType.MERGE_ABORT, json.deepCopy()));
             }
         }
-        LOGGER.warn("合并已中止: mergeId={} 原因: {}", session.mergeId, reason);
+        if (contactEnded) LOGGER.info("合并 {} 预同步前撤回，累计={}", session.mergeId, contactStats());
+        else LOGGER.warn("合并已中止: mergeId={} 原因: {}", session.mergeId, reason);
     }
 
     /**

@@ -59,8 +59,9 @@ public final class RegistryHandlers {
                                 ExitTransactionHandlers exits, GroupTable groups) {
         ChunkReleaseExecutionTracker releaseTracker =
                 new ChunkReleaseExecutionTracker();
+        ChunkClaimQueue claims = new ChunkClaimQueue();
         reg.on(MessageType.CHUNK_CLAIM_REQUEST,
-                (conn, msg) -> handleClaim(conn, msg, registry, exits, groups));
+                (conn, msg) -> handleClaim(conn, msg, registry, exits, groups, claims));
         reg.on(MessageType.CHUNK_RELEASE,
                 (conn, msg) -> handleRelease(
                         conn, msg, registry, writeback, exits, releaseTracker));
@@ -76,7 +77,8 @@ public final class RegistryHandlers {
 
     private static void handleClaim(ControlConnection conn, ControlMessage msg,
                                     ChunkRegistry registry,
-                                    ExitTransactionHandlers exits, GroupTable groups) {
+                                    ExitTransactionHandlers exits, GroupTable groups,
+                                    ChunkClaimQueue claims) {
         ChunkKey key = parseKey(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         if (key == null || groupId == null || !groupId.equals(conn.peerId())) {
@@ -85,28 +87,42 @@ public final class RegistryHandlers {
         }
         // 请求入队时固定组实例，实际授权时再检查一次，防止合并前排队的旧主请求复活。
         var authority = groups.primaryAuthority(groupId);
-        // tryClaim 授予路径含 region 文件探测（磁盘 IO），整体转 io() 池执行后应答
-        ThreadPools.io().execute(() -> {
-            java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
-                    new java.util.concurrent.atomic.AtomicReference<>();
-            boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
-                resultRef.set(registry.tryClaim(key, groupId, authority));
-                return true;
+        // 接收顺序来自同一控制连接。必须在投递 IO 池前登记，出队顺序可能与接收顺序相反。
+        var attempt = claims.enqueue(conn, key);
+        try {
+            ThreadPools.io().execute(() -> {
+                try {
+                    java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
+                            new java.util.concurrent.atomic.AtomicReference<>();
+                    boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
+                        // 在同会话写锁内摘取最新一代。超时请求若先执行，重试随后幂等确认；
+                        // 若重试抢先，旧任务也不能在 RELEASE 已确认后把区块重新登记回来。
+                        if (!attempt.dequeue()) return false;
+                        resultRef.set(registry.tryClaim(key, groupId, authority));
+                        return true;
+                    });
+                    if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
+                        conn.send(error(msg, "stale_session", "申请已被替换或会话正在退出"));
+                        return;
+                    }
+                    ChunkRegistry.ClaimResult result = resultRef.get();
+                    conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
+                    LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
+                } finally {
+                    attempt.dequeue();
+                }
             });
-            if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
-                conn.send(error(msg, "stale_session", "连接已被新会话替换或正在退出"));
-                return;
-            }
-            ChunkRegistry.ClaimResult result = resultRef.get();
-            conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
-            LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
-        });
+        } catch (RuntimeException failure) {
+            attempt.dequeue();
+            throw failure;
+        }
     }
 
-    /** 正常拒绝可触发合并。中心交还模拟权时不下发阻塞组，现有客户端只定时重试。 */
+    /** 只有真实占用允许触发合并。临时预约仍保留组号供定向唤醒，中心交还模拟权时只重试。 */
     static JsonObject claimResponse(ChunkRegistry.ClaimResult result) {
         JsonObject out = new JsonObject();
         out.addProperty("granted", result.granted());
+        if (!result.granted()) out.addProperty("mergeable", result.mergeable());
         if (result.granted()) {
             out.addProperty("hasServerData", result.hasServerData());
         } else if (!result.retryOnly()) {

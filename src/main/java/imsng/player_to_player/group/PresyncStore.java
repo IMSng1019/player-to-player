@@ -2,6 +2,8 @@ package imsng.player_to_player.group;
 
 import imsng.player_to_player.registry.ChunkKey;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -88,6 +90,44 @@ public final class PresyncStore {
     public static synchronized CompletableFuture<Void> awaitPublication(ChunkKey key) {
         return preparing != null && preparing.chunks.containsKey(key)
                 ? preparing.publication.copy() : CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * ACK_TAIL 后中心可能先回 grant，稍后才发包含“仅占用、无快照”的完整移交清单。
+     * 读取只须等待本键的快照，释放却必须等整笔归属发布，否则晚到的清单会复活已释放的键。
+     * 没有接管窗口时返回 null，正常卸载无需额外的 future 和回调分配。
+     */
+    static synchronized CompletableFuture<Void> ownershipPublication() {
+        return preparing == null ? null : preparing.publication.copy();
+    }
+
+    /**
+     * PUBLISHED 只接收中心已提交到 WAL 的检查点。无检查点的继承占用无法证明有耐久基线，
+     * 不能主动回收。只接受原版已完成生成、无待移交实体、兴趣点、票据、方块事件、计划刻、
+     * 方块实体和后处理的地形。未知附属格式同样保留，交给以后真正的加载和卸载路径判断。
+     */
+    static synchronized boolean canReleaseTerrain(ChunkKey key) {
+        if (preparing != null) return false;
+        CompoundTag terrain = PUBLISHED.get(key);
+        if (terrain == null || !terrain.contains("xPos", Tag.TAG_INT)
+                || !terrain.contains("zPos", Tag.TAG_INT) || terrain.getInt("xPos") != key.x()
+                || terrain.getInt("zPos") != key.z() || !"minecraft:full".equals(terrain.getString("Status"))
+                || !terrain.contains("sections", Tag.TAG_LIST) || terrain.contains("UpgradeData")
+                || terrain.contains("entities") || terrain.contains("below_zero_retrogen")) return false;
+        CompoundTag state = terrain.getCompound(ChunkState.KEY);
+        if (state.size() != 1 || !state.contains("version", Tag.TAG_INT) || state.getInt("version") != 1)
+            return false;
+        if (!emptyList(terrain, "block_ticks") || !emptyList(terrain, "fluid_ticks")
+                || !emptyList(terrain, "block_entities")) return false;
+        if (!(terrain.get("PostProcessing") instanceof ListTag sections)) return false;
+        for (Tag section : sections) {
+            if (!(section instanceof ListTag queue) || !queue.isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private static boolean emptyList(CompoundTag tag, String field) {
+        return tag.get(field) instanceof ListTag list && list.isEmpty();
     }
 
     private static void putBounded(Map<ChunkKey, CompoundTag> table, ChunkKey key, CompoundTag tag) {

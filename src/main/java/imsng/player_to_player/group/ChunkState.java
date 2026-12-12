@@ -245,6 +245,21 @@ public final class ChunkState {
         terrain.ifPresent(tag -> tag.remove(KEY));
     }
 
+    /** 原版解码失败时列从未交给 holder，不能留下可被后续 tick 读取的缓存与方块事件。 */
+    public static void discardFailedInstall(ServerLevel level, ChunkPos pos) {
+        forget(level, pos.toLong());
+        ((LevelStateAccess) level).player_to_player$blockEvents().removeIf(event -> inside(pos, event.pos()));
+        var access = poi(level);
+        ((PoiManagerAccess) level.getPoiManager()).player_to_player$validated().remove(pos.toLong());
+        for (int y = level.getMinSection(); y < level.getMaxSection(); y++) {
+            long section = SectionPos.asLong(pos.x, y, pos.z);
+            access.player_to_player$dirty().remove(section);
+            if (access.player_to_player$storage().remove(section) != null) {
+                access.player_to_player$refreshDistance(section);
+            }
+        }
+    }
+
     public static void forget(ServerLevel level, long key) {
         entityCache(level).player_to_player$forget(key);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.forget(level, key);

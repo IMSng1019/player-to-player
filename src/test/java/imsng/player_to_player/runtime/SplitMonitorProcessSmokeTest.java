@@ -51,7 +51,12 @@ class SplitMonitorProcessSmokeTest {
 
     @Test
     void teleportingMemberCommitsAfterFinalPlayerUploadAndRealChunkUnload() throws Exception {
-        runProbe(true, true);
+        var saved = new java.util.concurrent.ConcurrentHashMap<ChunkKey, byte[]>();
+        runProbe(true, true, new Scenario(2, 2, 0, 0, 400, 0, false, 120, false), saved);
+        assertTrue(saved.containsKey(new ChunkKey("minecraft:overworld", 400, 0)));
+        // 复用刚离组时原版卸载提交的同种子地形。两人相隔 24 格，宽世代矩形相交，
+        // 但 400 一侧是已生成区域。424 一侧仍有冷生成，必须保留其完整世代需求。
+        runProbe(true, true, new Scenario(2, 2, 424, 0, 400, 0, false, 120, false), saved);
     }
 
     @Test
@@ -66,6 +71,12 @@ class SplitMonitorProcessSmokeTest {
     }
 
     private void runProbe(boolean realChunks, boolean completeSplit, Scenario scenario) throws Exception {
+        runProbe(realChunks, completeSplit, scenario, new java.util.concurrent.ConcurrentHashMap<>());
+    }
+
+    private void runProbe(boolean realChunks, boolean completeSplit, Scenario scenario,
+                          Map<ChunkKey, byte[]> chunkData) throws Exception {
+        boolean warmDeparture = !chunkData.isEmpty();
         Path root = Path.of("build", "split-probe", Long.toString(System.currentTimeMillis())).toAbsolutePath();
         Path environment = root.resolve("environment");
         Files.createDirectories(environment.resolve("mods"));
@@ -84,9 +95,22 @@ class SplitMonitorProcessSmokeTest {
         MetadataSnapshot metadata = WorkerProcessSmokeTest.metadataFixture();
         byte[] snapshot = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         UUID sourceGroup = context.groupId();
-        var chunkData = new java.util.concurrent.ConcurrentHashMap<ChunkKey, byte[]>();
         var playerData = new java.util.concurrent.ConcurrentHashMap<String, byte[]>();
         var registry = new ChunkRegistry(null, null);
+        // 仅轻量探针给远处一格注入损坏的附属列，模拟中心修复前后的两次独立加载。
+        ChunkKey invalid = new ChunkKey("minecraft:overworld", 80, 80);
+        var corruptReleases = new java.util.concurrent.atomic.AtomicInteger();
+        if (!realChunks) {
+            var bad = new net.minecraft.nbt.CompoundTag();
+            bad.putInt("DataVersion", 3700);
+            bad.putInt("xPos", invalid.x());
+            bad.putInt("zPos", invalid.z());
+            bad.putString("Status", "minecraft:empty");
+            bad.put(imsng.player_to_player.group.ChunkState.KEY, new net.minecraft.nbt.CompoundTag());
+            var bytes = new java.io.ByteArrayOutputStream();
+            net.minecraft.nbt.NbtIo.writeCompressed(bad, bytes);
+            chunkData.put(invalid, bytes.toByteArray());
+        }
         var collisions = new java.util.concurrent.CopyOnWriteArrayList<String>();
         var sourceReady = new CompletableFuture<JsonObject>();
         var reloadSource = new java.util.concurrent.atomic.AtomicBoolean();
@@ -97,6 +121,10 @@ class SplitMonitorProcessSmokeTest {
         var heldReply = new java.util.concurrent.atomic.AtomicReference<ControlMessage>();
         var prematurePreparation = new java.util.concurrent.atomic.AtomicInteger();
         var prepareAt = new java.util.concurrent.atomic.AtomicLong();
+        // 按实际控制请求计数。恢复源组和重启离组进程分别统计，防止截取脚下区块
+        // 刚就绪时的瞬间占用，把稍后仍会发生的外圈申请漏掉。
+        var loadCounts = new int[3][3];
+        var phaseIndex = new java.util.concurrent.atomic.AtomicInteger();
         CompletableFuture<JsonObject> prepared = new CompletableFuture<>();
         CompletableFuture<JsonObject> committed = new CompletableFuture<>();
         ControlConnection remote = new ControlConnection() {
@@ -116,6 +144,7 @@ class SplitMonitorProcessSmokeTest {
                     }
                     case CHUNK_CLAIM_REQUEST -> {
                         ChunkKey key = key(message);
+                        loadCounts[phaseIndex.get()][0]++;
                         UUID group = UUID.fromString(message.json().get("groupId").getAsString());
                         var result = registry.tryClaim(key, group);
                         type = MessageType.CHUNK_CLAIM_RESPONSE;
@@ -141,6 +170,8 @@ class SplitMonitorProcessSmokeTest {
                     case CHUNK_DATA_REQUEST -> {
                         type = MessageType.CHUNK_DATA;
                         binary = chunkData.get(key(message)); response.addProperty("exists", binary != null);
+                        loadCounts[phaseIndex.get()][1]++;
+                        if (binary != null) loadCounts[phaseIndex.get()][2] += binary.length;
                     }
                     case PLAYER_DATA_UPLOAD -> {
                         playerData.put(message.json().get("playerUuid").getAsString(), message.binary().clone());
@@ -167,6 +198,12 @@ class SplitMonitorProcessSmokeTest {
                         boolean writable = group.equals(registry.ownerOf(key));
                         if (writable && message.binary() != null && message.binary().length > 0) chunkData.put(key, message.binary().clone());
                         boolean released = writable && registry.release(key, group);
+                        if (!realChunks && key.equals(invalid) && released && corruptReleases.get() == 0) {
+                            if (message.binary() != null && message.binary().length > 0)
+                                return CompletableFuture.failedFuture(new AssertionError("损坏数据被写回"));
+                            chunkData.remove(invalid);
+                            corruptReleases.incrementAndGet();
+                        }
                         type = MessageType.CHUNK_RELEASE_ACK;
                         response.addProperty("released", released); response.addProperty("finalDataWritten", released);
                     }
@@ -210,6 +247,7 @@ class SplitMonitorProcessSmokeTest {
                             } else if (phase.equals("commit")) {
                                 committed.complete(message.json().deepCopy());
                             } else if (phase.equals("source_ready")) {
+                                phaseIndex.set(1);
                                 try { writeStoredCoverage(root.resolve("before-source-resume-store.json"), chunkData, scenario, rejectedUploads); }
                                 catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
                                 byte[] saved = playerData.get(sourceGroup.toString());
@@ -262,6 +300,9 @@ class SplitMonitorProcessSmokeTest {
                 fullReadiness = JsonUtil.parseObject(Files.readString(fullReady));
             }
             JsonObject request = prepared.get(scenario.holdBoundaryClaim() ? 15 : scenario.observationSeconds(), TimeUnit.SECONDS);
+            // 穿过父进程和实际独立 Fabric 子服的回环 IPC，孤立组不应返回任何真实等待项。
+            assertTrue(WorkerProcess.mergeContacts(remote, UUID.randomUUID()).get(10, TimeUnit.SECONDS).isEmpty());
+            if (!realChunks) assertEquals(1, corruptReleases.get(), "失败的安装必须归还旧授权");
             request.addProperty("prepareAt", prepareAt.get());
             if (fullReadiness != null) {
                 request.addProperty("fullReadyAt", fullReadiness.get("fullReadyAt").getAsLong());
@@ -273,6 +314,10 @@ class SplitMonitorProcessSmokeTest {
             assertEquals("prepare", request.get("phase").getAsString());
             assertEquals(1, request.getAsJsonArray("departingClientIds").size());
             if (scenario.moveHost()) assertTrue(reloadSource.get(), "现场共享生成依赖岛必须走源组重载交接");
+            if (warmDeparture) {
+                assertFalse(reloadSource.get(), "已存盘的独立加载岛不应迫使留组玩家断开重连");
+                assertTrue(loadCounts[0][1] > 0, "真实读取前一进程已经生成的地形");
+            }
             if (completeSplit) {
                 JsonObject commit = committed.get(75, TimeUnit.SECONDS);
                 assertEquals(request.get("splitId"), commit.get("splitId"));
@@ -302,6 +347,7 @@ class SplitMonitorProcessSmokeTest {
                     var followerManifest = EnvironmentScanner.scan(environment, java.util.List.of());
                     Path followerFolder = root.resolve("follower-session"); Files.createDirectories(followerFolder);
                     checkingFollower.set(true);
+                    phaseIndex.set(2);
                     WorkerProcess.start(followerFolder, environment, "world", followerFolder.resolve("data"), "world",
                             metadata.worldId(), member, remote,
                             Map.of("eula", "true", "view-distance", Integer.toString(scenario.viewDistance()),
@@ -313,6 +359,11 @@ class SplitMonitorProcessSmokeTest {
                         Thread.sleep(20);
                     assertTrue(collisions.isEmpty(), "分离后新组马上与源组占用相撞: " + collisions.stream().limit(12).toList());
                     assertTrue(Files.isRegularFile(followerReady), "离组新worker应从FULL存档独立加载，不能持续等待原组");
+                    // 这份纯原版已生成存档在 FULL 之外仅需要一圈光照邻区。按真实申请
+                    // 而非最终占用断言，避免出现申请整圈后又释放、表面数字不变的回退。
+                    int side = 2 * (scenario.viewDistance() + 3) + 1;
+                    assertEquals(side * side, loadCounts[1][0], "源组重载不应重新扩展世代外圈");
+                    assertEquals(side * side, loadCounts[2][0], "新组重载不应重新扩展世代外圈");
                     request.addProperty("followerLoadedWithoutClaimConflict", true);
                     request.addProperty("retainedClaims", retainedClaims.size());
                     request.addProperty("followerClaims", registry.claimsOf(member).size());
@@ -321,6 +372,15 @@ class SplitMonitorProcessSmokeTest {
             request.addProperty("heldFullBoundaryClaim", boundaryClaimHeld.get());
             request.addProperty("prematurePreparations", prematurePreparation.get());
             request.addProperty("rejectedLateChunkWrites", rejectedUploads.size());
+            int index = 0;
+            for (String phase : java.util.List.of("initial", "resume", "follower")) {
+                int[] counts = loadCounts[index++];
+                JsonObject stats = new JsonObject();
+                stats.addProperty("claimRequests", counts[0]);
+                stats.addProperty("dataRequests", counts[1]);
+                stats.addProperty("dataBytes", counts[2]);
+                request.add(phase, stats);
+            }
             Files.writeString(root.resolve("result.json"), request.toString(), StandardCharsets.UTF_8);
         } catch (Exception failure) {
             Path failedFolder = checkingFollower.get() ? root.resolve("follower-session") : folder;
@@ -493,7 +553,7 @@ class SplitMonitorProcessSmokeTest {
                                 previousClaims = claims;
                                 if (removed && sawFreeze && !imsng.player_to_player.group.GroupRuntime.isTickFrozen()) {
                                     try {
-                                        if (sourceReload && (!sourceResumed || stableClaimTicks < 30
+                                        if (sourceReload && (!sourceResumed || stableClaimTicks < 30 || !ordinaryFullReady(ordinaryFullCoverage(server))
                                                 || server.overworld().getChunkSource().getChunkNow(DESTINATION_X, DESTINATION_Z) == null)) return;
                                         if (server.getPlayerList().getPlayers().size() != 1)
                                             throw new IllegalStateException("留组主客户端丢失");
@@ -516,7 +576,7 @@ class SplitMonitorProcessSmokeTest {
                                         java.nio.file.Files.writeString(working.resolve("split-probe-committed"), "committed");
                                     } catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
                                 }
-                                if (followerOnly && stableClaimTicks >= 40 && claims > 0
+                                if (followerOnly && stableClaimTicks >= 40 && claims > 0 && ordinaryFullReady(ordinaryFullCoverage(server))
                                         && server.overworld().getChunkSource().getChunkNow(INITIAL_X, INITIAL_Z) != null) {
                                     if (!server.overworld().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(JOB).toLong())) return;
                                     try {
@@ -575,6 +635,17 @@ class SplitMonitorProcessSmokeTest {
                                     if (profile.getId().equals(memberId)) departing = player;
                                     else host = player;
                                 }
+                                if (!REAL_CHUNKS) {
+                                    verifyUnloadedBoundary();
+                                    // getChunkFuture 在服务端主线程调用时由原版 managedBlock 等到结果。
+                                    // 读取失败不能创建一个空区块。第二次读取才允许使用中心明确的缺块应答。
+                                    var source = server.overworld().getChunkSource();
+                                    var empty = net.minecraft.world.level.chunk.ChunkStatus.EMPTY;
+                                    if (source.getChunkFuture(80, 80, empty, true).join().left().isPresent()
+                                            || source.getChunkFuture(80, 80, empty, true).join().left().isEmpty())
+                                        throw new IllegalStateException("损坏区块必须拒绝交付，并可在中心修正后重新申请");
+                                    System.out.println("SPLIT_PROBE_RETRY invalidRejected=true nextLoad=true");
+                                }
                                 if (followerOnly) moved = true;
                                 permissions.add("members", members);
                                 imsng.player_to_player.group.LocalPermissions.updateFromJson(permissions);
@@ -582,6 +653,23 @@ class SplitMonitorProcessSmokeTest {
                                 System.out.println("SPLIT_PROBE_READY players=" + server.getPlayerList().getPlayers().size());
                             } catch (Exception error) { throw new IllegalStateException(error); }
                         });
+                    }
+                    private void verifyUnloadedBoundary() {
+                        // 此场景只登记了两个玩家脚下的区块，未向原版挂任何玩家加载票据。
+                        // 位移 9 格低于原版速度阈值，跨过东边界须由受管世界的检查主动纠正。
+                        var claims = imsng.player_to_player.group.GroupRuntime.claims();
+                        var before = claims.trackedKeysSnapshot();
+                        var origin = host.position();
+                        var channel = probeChannels.get(0);
+                        host.connection.handleMovePlayer(new net.minecraft.network.protocol.game.ServerboundMovePlayerPacket.Pos(
+                                origin.x + 9, origin.y, origin.z, false));
+                        channel.runPendingTasks();
+                        if (!host.position().equals(origin) || !before.equals(claims.trackedKeysSnapshot())
+                                || channel.outboundMessages().stream().noneMatch(packet ->
+                                   packet instanceof net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket correction
+                                   && correction.getX() == origin.x && correction.getZ() == origin.z))
+                            throw new IllegalStateException("越界移动未被纠正，或检查额外申请了区块");
+                        System.out.println("SPLIT_PROBE_MOVEMENT corrected=true extraClaims=false");
                     }
                     private net.minecraft.nbt.CompoundTag savedPlayer(java.nio.file.Path marker) throws Exception {
                         var value = imsng.player_to_player.util.JsonUtil.parseObject(java.nio.file.Files.readString(marker));
@@ -660,7 +748,7 @@ class SplitMonitorProcessSmokeTest {
                             participants++;
                             if (!entry.getValue().getAsJsonObject().getAsJsonArray("notReady").isEmpty()) return false;
                         }
-                        return participants == 2;
+                        return participants == (sourceResumed || followerOnly ? 1 : 2);
                     }
                     private void observeFullReady(net.minecraft.server.MinecraftServer server, com.google.gson.JsonObject coverage) {
                         if (fullReadyWritten || followerOnly || !moved || !ordinaryFullReady(coverage)) return;
@@ -668,6 +756,30 @@ class SplitMonitorProcessSmokeTest {
                             var working = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                             var ready = coverage.deepCopy();
                             ready.addProperty("fullReadyAt", System.currentTimeMillis());
+                            if (MOVE_HOST) {
+                                // 冷生成实测：即使将结构引用完全改成只读投影，后面的生物群系阶段仍会
+                                // 取得自己的原版生成邻域。按真实完成阶段算并集，不能把整圈结构起点都算进收益。
+                                var biome = net.minecraft.world.level.chunk.ChunkStatus.BIOMES;
+                                var map = (imsng.player_to_player.mixin.ChunkMapSplitAccess) server.overworld().getChunkSource().chunkMap;
+                                var covered = new java.util.HashSet<Long>();
+                                int anchors = 0;
+                                for (var holder : map.player_to_player$updatingChunks().values()) {
+                                    var status = holder.getLastAvailableStatus();
+                                    if (status == null || !status.isOrAfter(biome)) continue;
+                                    anchors++;
+                                    var pos = holder.getPos();
+                                    int r = biome.getRange();
+                                    for (int x = pos.x - r; x <= pos.x + r; x++)
+                                        for (int z = pos.z - r; z <= pos.z + r; z++)
+                                            covered.add(net.minecraft.world.level.ChunkPos.asLong(x, z));
+                                }
+                                var claims = imsng.player_to_player.group.GroupRuntime.claims().trackedKeysSnapshot();
+                                long outside = claims.stream().filter(key -> !key.dimension().equals("minecraft:overworld")
+                                        || !covered.contains(net.minecraft.world.level.ChunkPos.asLong(key.x(), key.z()))).count();
+                                ready.addProperty("biomeCenters", anchors);
+                                ready.addProperty("biomeFootprint", covered.size());
+                                ready.addProperty("claimedOutsideBiomeFootprint", outside);
+                            }
                             java.nio.file.Files.writeString(working.resolve("split-probe-full-ready.tmp"), ready.toString());
                             java.nio.file.Files.move(working.resolve("split-probe-full-ready.tmp"),
                                     working.resolve("split-probe-full-ready.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);

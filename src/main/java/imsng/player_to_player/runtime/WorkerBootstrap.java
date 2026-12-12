@@ -7,6 +7,7 @@ import imsng.player_to_player.group.*;
 import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import net.fabricmc.loader.api.FabricLoader;
@@ -132,8 +133,9 @@ public final class WorkerBootstrap {
             }, "p2p-worker-lifetime");
             lifetime.setDaemon(false);
             lifetime.start();
-            MergeTriggers.setConsumer((blocking, chunk) -> {
-                JsonObject event = new JsonObject(); event.addProperty("blockingGroup", blocking.toString()); event.addProperty("chunk", chunk.asString());
+            MergeTriggers.setConsumer((blocking, contact) -> {
+                JsonObject event = contact.toJson();
+                event.addProperty("blockingGroup", blocking.toString());
                 rpc.emit("merge_trigger", event, null);
             });
             GroupRuntime.setStopListener(() -> rpc.emit("stopped", new JsonObject(), null));
@@ -226,6 +228,16 @@ public final class WorkerBootstrap {
                 case "retire" -> {
                     GroupRuntime.retireAfterTransfer(UUID.fromString(message.json().get("groupId").getAsString()));
                     retired = true; // 已完成双向字段屏障并提交所有权，停服不能再以旧写者提交。
+                }
+                case "merge_contacts" -> {
+                    // 跨进程只取当前仍需加载的拒绝项，绝不为复核主动加载或在主线程上等待。
+                    ChunkClaimClient claims = GroupRuntime.claims();
+                    if (claims == null || stopping || retired || !remoteConnected)
+                        throw new IllegalStateException("计算世界已停止接收合并请求");
+                    UUID target = UUID.fromString(message.json().get("groupId").getAsString());
+                    JsonObject result = new JsonObject();
+                    result.add("contacts", MergeContact.encode(claims.blockedBy(target, MergeContact.MAX_CONTACTS)));
+                    return CompletableFuture.completedFuture(ControlMessage.of(MessageType.WORKER_EVENT, result));
                 }
                 case "wake" -> { if (GroupRuntime.claims() != null) GroupRuntime.claims().wakeBlockedClaims(UUID.fromString(message.json().get("groupId").getAsString())); }
                 case "split_cancel" -> SplitMonitor.requestCancel(UUID.fromString(message.json().get("splitId").getAsString()));

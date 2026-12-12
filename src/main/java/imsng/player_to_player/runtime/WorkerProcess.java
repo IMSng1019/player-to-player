@@ -9,7 +9,7 @@ import imsng.player_to_player.env.EnvironmentManifest;
 import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.p2p.ReliableChannel;
-import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
@@ -392,8 +392,12 @@ public final class WorkerProcess {
                 if (!session.exiting && !session.retired && !session.closing && callback != null)
                     ThreadPools.io().execute(() -> callback.accept(session.remote));
             }
-            case "merge_trigger" -> MergeTriggers.trigger(UUID.fromString(message.json().get("blockingGroup").getAsString()),
-                    ChunkKey.parse(message.json().get("chunk").getAsString()));
+            case "merge_trigger" -> {
+                if (!session.exiting && !session.closing && !session.retired) {
+                    MergeTriggers.trigger(UUID.fromString(message.json().get("blockingGroup").getAsString()),
+                            MergeContact.fromRequest(message.json()));
+                }
+            }
             case "presync_progress" -> {
                 if (message.json().has("metadataVersion")) {
                     session.metadataVersion = message.json().get("metadataVersion").getAsLong();
@@ -433,6 +437,20 @@ public final class WorkerProcess {
         JsonObject json = new JsonObject(); json.addProperty("groupId", group.toString());
         return session.rpc.request("retire", json).thenAccept(reply -> session.retired = true);
     }
+    /** 只信任本次运行的子服。复查期间进程被替换或退役，旧答复不能继续触发冻结。 */
+    public static CompletableFuture<JsonArray> mergeContacts(ControlConnection conn, UUID group) {
+        Session session = current;
+        if (session == null || session.remote != conn || session.exiting || session.closing || session.retired)
+            return CompletableFuture.failedFuture(new IllegalStateException("原计算进程已失效"));
+        JsonObject json = new JsonObject();
+        json.addProperty("groupId", group.toString());
+        return session.rpc.request("merge_contacts", json).orTimeout(5, TimeUnit.SECONDS).thenApply(reply -> {
+            if (current != session || session.exiting || session.closing || session.retired)
+                throw new IllegalStateException("复核区块需求时计算进程已切换");
+            return reply.json().getAsJsonArray("contacts");
+        });
+    }
+
     public static void wakeBlockedClaims(UUID group) {
         Session session = current; if (session == null) return;
         JsonObject json = new JsonObject(); json.addProperty("groupId", group.toString()); session.rpc.request("wake", json);

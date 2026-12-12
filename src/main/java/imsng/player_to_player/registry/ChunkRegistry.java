@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,20 +57,26 @@ public final class ChunkRegistry {
      * 申请结果。granted=false 时 blockingChunk/blockingGroup 指向阻塞本次申请的组，
      * 两者均为空表示中心正在交还模拟权，客户端只应重试，不能发起预连接；
      * granted=true 时 hasServerData 指示该区块走服务端数据还是种子生成。
+     * mergeable 只标记真实持有者冲突。分离预约、恢复屏障虽有阻塞组用于定向唤醒，
+     * 也不能要求该组迁移。
      */
     public record ClaimResult(boolean granted, ChunkKey blockingChunk, UUID blockingGroup,
-                              boolean hasServerData) {
+                              boolean hasServerData, boolean mergeable) {
 
         static ClaimResult grantedResult(boolean hasServerData) {
-            return new ClaimResult(true, null, null, hasServerData);
+            return new ClaimResult(true, null, null, hasServerData, false);
         }
 
         static ClaimResult rejected(ChunkKey blockingChunk, UUID blockingGroup) {
-            return new ClaimResult(false, blockingChunk, blockingGroup, false);
+            return new ClaimResult(false, blockingChunk, blockingGroup, false, false);
+        }
+
+        static ClaimResult occupied(ChunkKey blockingChunk, UUID blockingGroup) {
+            return new ClaimResult(false, blockingChunk, blockingGroup, false, true);
         }
 
         static ClaimResult retryAfterIdle() {
-            return new ClaimResult(false, null, null, false);
+            return new ClaimResult(false, null, null, false, false);
         }
 
         public boolean retryOnly() {
@@ -79,6 +86,16 @@ public final class ChunkRegistry {
 
     /** 区块 → 占用信息（读无锁；写经 claimLock 串行化）。 */
     private volatile Map<ChunkKey, ClaimInfo> claims = new ConcurrentHashMap<>();
+
+    /** 仅在 claimLock 下使用。只读预检不写此表，旧客户端也不能凭预检发起合并。
+     * 证据不持久化，不占区块，不阻止卸载。过期或被挤出后由正常申请重试刷新。
+     * 记录申请组的资格快照和阻塞格的对象身份，避免同 UUID 重新建组或释放再占用后
+     * 复用之前的冲突。 */
+    private record Demand(UUID requester, ChunkKey requested) {}
+    private record Denial(ChunkKey blocker, ClaimInfo owner, BooleanSupplier authority, long nanos) {}
+    private static final int MAX_DENIALS = 16_384;
+    private static final long DENIAL_TTL_NANOS = TimeUnit.MINUTES.toNanos(2);
+    private final LinkedHashMap<Demand, Denial> deniedClaims = new LinkedHashMap<>();
 
     /** 已取得 EXIT_BEGIN 保护确认、等待最终提交的组。 */
     private final java.util.Set<UUID> exitFrozenGroups = ConcurrentHashMap.newKeySet();
@@ -292,18 +309,16 @@ public final class ChunkRegistry {
                 return ClaimResult.rejected(key, groupId);
             }
             if (requestIdleStopLocked()) return ClaimResult.retryAfterIdle();
-            ClaimInfo currentOwner = claims.get(key);
-            // 旧 grant ACK 可能丢失：源端需要用幂等重试确认仍持有的占用，
-            // 然后才能提交无实体化区块的取消释放。预约只拒绝新增占用。
-            if (currentOwner == null || !groupId.equals(currentOwner.groupId())) {
-                for (SplitReservation reservation : splitReservations.values()) {
-                    if (reservation.regions().stream().anyMatch(region -> region.protects(key))) {
-                        return ClaimResult.rejected(key, reservation.source());
-                    }
-                }
-            }
-            ClaimResult blocked = checkBlockedLocked(key, groupId);
+            if (!deniedClaims.isEmpty()) deniedClaims.remove(new Demand(groupId, key));
+            ClaimResult blocked = checkClaimLocked(key, groupId);
             if (blocked != null) {
+                if (blocked.mergeable() && key.dimension().length() <= MergeContact.MAX_KEY_LENGTH) {
+                    if (deniedClaims.size() >= MAX_DENIALS) {
+                        deniedClaims.remove(deniedClaims.keySet().iterator().next());
+                    }
+                    deniedClaims.put(new Demand(groupId, key), new Denial(blocked.blockingChunk(),
+                            claims.get(blocked.blockingChunk()), authorized, System.nanoTime()));
+                }
                 return blocked;
             }
             // 区块一旦重新分配，上一任的退出快照就不能再覆盖此后的存档。先耐久
@@ -321,6 +336,20 @@ public final class ChunkRegistry {
         }
         // hasServerData 是磁盘探测，放锁外做（不占 claimLock，避免拖慢并发申请）
         return ClaimResult.grantedResult(probe != null && probe.hasServerData(key));
+    }
+
+    /** 旧 grant ACK 可能丢失，源端需幂等确认仍持有的占用后才能提交取消释放。
+     * 预约只拒绝新增占用。合并前复查走同一路径，不能把分离中的保留区误作合并理由。 */
+    private ClaimResult checkClaimLocked(ChunkKey key, UUID groupId) {
+        ClaimInfo currentOwner = claims.get(key);
+        if (currentOwner == null || !groupId.equals(currentOwner.groupId())) {
+            for (SplitReservation reservation : splitReservations.values()) {
+                if (reservation.regions().stream().anyMatch(region -> region.protects(key))) {
+                    return ClaimResult.rejected(key, reservation.source());
+                }
+            }
+        }
+        return checkBlockedLocked(key, groupId);
     }
 
     /**
@@ -342,7 +371,7 @@ public final class ChunkRegistry {
         // 目标区块本身：被其他组占用即拒绝
         ClaimInfo existing = claims.get(key);
         if (existing != null && !existing.groupId().equals(groupId)) {
-            return ClaimResult.rejected(key, existing.groupId());
+            return ClaimResult.occupied(key, existing.groupId());
         }
         // 缓冲层（东西南北四邻）：任何一格被其他组占用即拒绝
         for (ChunkKey neighbor : key.neighbors4()) {
@@ -350,7 +379,7 @@ public final class ChunkRegistry {
             if (recovering != null && !recovering.equals(groupId)) return ClaimResult.rejected(neighbor, recovering);
             ClaimInfo info = claims.get(neighbor);
             if (info != null && !info.groupId().equals(groupId)) {
-                return ClaimResult.rejected(neighbor, info.groupId());
+                return ClaimResult.occupied(neighbor, info.groupId());
             }
         }
         return null;
@@ -857,6 +886,41 @@ public final class ChunkRegistry {
         }
         claims = updated;
         markDirtyLocked();
+    }
+
+    /**
+     * 两道复核使用相同的证据。计划登记与冲突判定在同一把锁内完成，避免二者之间出现释放。
+     * 传输就绪后再取一批还在等待的真实申请复核，只需一处冲突仍存在就应开始预同步。
+     * 这里不执行网络调用，不持锁等待任何客户端回复。
+     */
+    public MergeContact beginMergeIfBlocked(MergeDecision plan, UUID requester, UUID target, MergeContact request) {
+        synchronized (claimLock) {
+            MergeContact verified = currentContact(requester, target, List.of(request));
+            if (verified != null) beginMerge(plan);
+            return verified;
+        }
+    }
+
+    public MergeContact currentContact(UUID requester, UUID target, List<MergeContact> candidates) {
+        synchronized (claimLock) {
+            if (requester.equals(target) || idleState != IdleState.INACTIVE
+                    || exitFrozenGroups.contains(requester) || exitFrozenGroups.contains(target)) return null;
+            long now = System.nanoTime();
+            for (MergeContact candidate : candidates) {
+                ChunkKey key = candidate.requested();
+                Denial denial = deniedClaims.get(new Demand(requester, key));
+                if (denial == null || now - denial.nanos() >= DENIAL_TTL_NANOS
+                        || !target.equals(denial.owner().groupId())
+                        || (candidate.blocker() != null && !candidate.blocker().equals(denial.blocker()))
+                        || claims.get(denial.blocker()) != denial.owner() || !denial.authority().getAsBoolean()) continue;
+                ClaimResult current = checkClaimLocked(key, requester);
+                if (current != null && current.mergeable() && denial.blocker().equals(current.blockingChunk())
+                        && target.equals(current.blockingGroup())) {
+                    return new MergeContact(key, denial.blocker());
+                }
+            }
+            return null;
+        }
     }
 
     /** 发出计划前先登记。重启后没有仍然有效的旧连接，所有未决计划一律撤销。 */

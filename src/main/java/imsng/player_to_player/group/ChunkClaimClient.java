@@ -15,6 +15,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -94,8 +96,34 @@ public final class ChunkClaimClient {
     /** 分离准备的旧玩家区域：仅阻止新增加载，已有区块仍保有写权直到正常卸载 ACK。 */
     private Predicate<ChunkKey> splitDrainRegion;
 
-    /** 分离撤销后仍在确认未知授权/释放的 key，ACK 前不能让新 holder 复用同一份占用。 */
+    /** 撤销后仍在确认未知授权/释放的 key，ACK 前不能让新 holder 复用同一份占用。 */
     private final Set<ChunkKey> retiringLoads = new java.util.HashSet<>();
+
+    /**
+     * 一个坐标最多有一个尚未交付原版的加载。以 result 对象作代次，不用区块坐标或时间戳
+     * 推断“这次超时针对哪一代”。读盘完成后仍保留记录，直到数据升级和主线程安装前的交接点。
+     * 以下字段都由 lifecycleLock 保护。
+     */
+    private static final class HolderLoad {
+        private final CompletableFuture<Optional<CompoundTag>> result = new CompletableFuture<>();
+        private CompletableFuture<Optional<CompoundTag>> fetch;
+        private boolean ready;
+        private boolean started;
+    }
+
+    private final Map<ChunkKey, HolderLoad> holderLoads = new HashMap<>();
+
+    /** 统计值按当前组运行实例累计。已撤销、晚到授权和网络尝试是不同事件，不可相加估算区块数。 */
+    public record LoadStatistics(long requests, long conflicts, long retryOnly, long cancelled,
+                                 long lateGrants, long delivered) { }
+
+    private long requests, conflicts, retryOnly, cancelledLoads, lateGrants, delivered;
+
+    public LoadStatistics loadStatistics() {
+        synchronized (lifecycleLock) {
+            return new LoadStatistics(requests, conflicts, retryOnly, cancelledLoads, lateGrants, delivered);
+        }
+    }
 
     /** 字段全部由 lifecycleLock 保护，不能用 future 是否完成代替网络在途状态。 */
     private static final class ClaimOperation {
@@ -105,6 +133,8 @@ public final class ChunkClaimClient {
         private boolean retryWaiting;
         private boolean wakeRequested;
         private UUID blockingGroup;
+        /** 只有服务端确认可合并且坐标合法的拒绝才有此字段，定向唤醒不依赖它。 */
+        private ChunkKey mergeBlocker;
         /** future 已对 ChunkMap 取消，但网络结果未明；必须追到明确拒绝或授予后可靠释放。 */
         private boolean draining;
         /** 请求发出但尚未得到明确拒绝；包括网络超时后的重试等待，不能遗忘服务端可能的授予。 */
@@ -118,7 +148,13 @@ public final class ChunkClaimClient {
     /** 已授予且尚未释放的区块（上行服务据此过滤"释放后仍触发的存盘上行"）。 */
     private final Set<ChunkKey> claimed = ConcurrentHashMap.newKeySet();
     /** 中心已移交、当前进程尚未申请读取的占用。只参与释放与退出清单，不授予本地写权限。 */
-    private final Set<ChunkKey> inherited = new java.util.HashSet<>();
+    private final Set<ChunkKey> inherited = new LinkedHashSet<>();
+    /** 成员重连和票据恢复留出 200 个正常运行的 tick，再低速扫描未读检查点。 */
+    private static final int INHERITED_GRACE_TICKS = 200;
+    private static final int INHERITED_SCAN_LIMIT = 32;
+    private static final int INHERITED_RELEASE_LIMIT = 4;
+    private static final int RELEASE_BACKLOG_LIMIT = 16;
+    private int inheritedGrace;
 
     /**
      * 最近一次被拒的诊断（只读，不改变状态机）。授予/摘除/关停时清除，
@@ -188,7 +224,7 @@ public final class ChunkClaimClient {
     private volatile boolean transferred;
 
     /**
-     * 只表示已提交合并或已确认分离准备后的旧加载取消，不能使用 IOException 或空 NBT
+     * 表示旧加载因票据失效、已提交合并或分离准备而取消，不能使用 IOException 或空 NBT
      * 表示：原版会把它们解释为可生成区块。ChunkMapMixin 将此信号转为 UNLOADED_CHUNK。
      */
     public static final class ChunkLoadRetiredException extends IllegalStateException {
@@ -196,7 +232,7 @@ public final class ChunkClaimClient {
             super("组区块所有权已提交转交，旧运行时停止加载");
         }
 
-        private ChunkLoadRetiredException(String reason) {
+        public ChunkLoadRetiredException(String reason) {
             super(reason);
         }
     }
@@ -237,6 +273,160 @@ public final class ChunkClaimClient {
     }
 
     // ------------------------------------------------------------ 区块申请
+
+    /**
+     * 从原版真正调度 EMPTY 读取时登记，早于等待同坐标上一代的预卸载。玩家可能先远离再折返，
+     * 新一代不能借用仍在等待 ACK 的旧占用，也不能因为等待 ACK 就直接交付 UNLOADED。
+     */
+    public CompletableFuture<Optional<CompoundTag>> loadForHolder(
+            ChunkKey key, CompletableFuture<Void> ready) {
+        HolderLoad load = new HolderLoad();
+        synchronized (lifecycleLock) {
+            if (shutdown || exitPreparing || exitFrozen || inSplitDrain(key)) {
+                return CompletableFuture.failedFuture(new ChunkLoadRetiredException("当前区域已停止接收加载"));
+            }
+            HolderLoad existing = holderLoads.putIfAbsent(key, load);
+            if (existing != null) return existing.result;
+        }
+        ready.whenComplete((ignored, error) -> {
+            synchronized (lifecycleLock) {
+                if (holderLoads.get(key) != load) return;
+                if (error != null) {
+                    holderLoads.remove(key);
+                    load.result.completeExceptionally(error);
+                    return;
+                }
+                load.ready = true;
+                startReadyLoad(key);
+            }
+        });
+        return load.result;
+    }
+
+    /** 调用方持有 lifecycleLock。旧释放完成和预卸载完成无先后要求，两个条件都满足才发出一次申请。 */
+    private void startReadyLoad(ChunkKey key) {
+        HolderLoad load = holderLoads.get(key);
+        if (load == null || !load.ready || load.started || retiringLoads.contains(key)) return;
+        if (shutdown || exitPreparing || exitFrozen || inSplitDrain(key)
+                || claimed.contains(key) || pending.containsKey(key)) {
+            // 不接管其他调用方的申请或已交付的写权。正常卸载路径已等到上一代释放 ACK。
+            holderLoads.remove(key);
+            load.result.completeExceptionally(new ChunkLoadRetiredException("区块申请代次不再有效"));
+            return;
+        }
+        load.started = true;
+        claimWithRetry(key).thenCompose(outcome -> PresyncStore.awaitPublication(key)
+                .thenCompose(ignored -> readForHolder(key, load, outcome)))
+                .whenComplete((result, error) -> {
+                    if (error == null) load.result.complete(result);
+                    else load.result.completeExceptionally(error);
+                });
+    }
+
+    /** 预同步发布可能晚于玩家折返。必须在消费暂存库或发出读取前重新核对加载身份。 */
+    private CompletableFuture<Optional<CompoundTag>> readForHolder(
+            ChunkKey key, HolderLoad load, ClaimOutcome outcome) {
+        synchronized (lifecycleLock) {
+            if (holderLoads.get(key) != load || !claimed.contains(key)) {
+                return CompletableFuture.failedFuture(new ChunkLoadRetiredException("该次读取已失效"));
+            }
+            load.fetch = outcome.hasServerData() ? fetchChunkData(key)
+                    : CompletableFuture.completedFuture(Optional.ofNullable(PresyncStore.take(key)));
+            return load.fetch;
+        }
+    }
+
+    /** 主线程安装附属状态前验证令牌，仍保留反序列化失败时撤销这次读取的能力。 */
+    public boolean isCurrentHolderLoad(ChunkKey key, CompletableFuture<Optional<CompoundTag>> expected) {
+        synchronized (lifecycleLock) {
+            HolderLoad load = holderLoads.get(key);
+            return load != null && load.result == expected && expected.isDone()
+                    && !expected.isCompletedExceptionally() && claimed.contains(key)
+                    && !retiringLoads.contains(key) && !transferred && !shutdown && !stoppingLoads;
+        }
+    }
+
+    /**
+     * MC 主线程反序列化成功后交接。只有这里消费了同一代令牌后，区块才可能被修改。
+     * 此后卸载只能走正常最终写回，晚到的超时和旧卸载回调都无权发空数据释放。
+     */
+    public boolean deliverToHolder(ChunkKey key, CompletableFuture<Optional<CompoundTag>> expected) {
+        synchronized (lifecycleLock) {
+            if (!isCurrentHolderLoad(key, expected)) return false;
+            holderLoads.remove(key);
+            delivered++;
+            return true;
+        }
+    }
+
+    /** 仅供主线程对已转入 pendingUnloads 且不再有加载票据的当前 holder 调用。 */
+    public void retirePendingLoad(ChunkKey key) {
+        retirePendingLoad(key, null);
+    }
+
+    /**
+     * 在授予、拉取和交接之间撤销某一代尚未交给 MC 的需求。
+     * 未发出请求时只取消等待。拒绝明确时摘掉定时器，授权不明时保留原申请追到明确结果。
+     * 已拿到授权则先关掉读取，再等待可能在途的 COMMIT 发布，最后沿用有回执的释放链。
+     */
+    public void retirePendingLoad(ChunkKey key, CompletableFuture<Optional<CompoundTag>> expected) {
+        ClaimOperation cancelled = null;
+        HolderLoad load;
+        boolean release = false;
+        synchronized (lifecycleLock) {
+            load = holderLoads.get(key);
+            if (load == null || (expected != null && load.result != expected)) return;
+            holderLoads.remove(key);
+            cancelledLoads++;
+            if (load.started && !shutdown && !exitPreparing && !retiringLoads.contains(key)) {
+                cancelled = pending.get(key);
+                if (cancelled != null) {
+                    drainClaim(key, cancelled);
+                } else if (claimed.contains(key)) {
+                    if (load.fetch != null) pendingFetches.remove(load.fetch);
+                    retiringLoads.add(key);
+                    release = true;
+                }
+            }
+        }
+        ChunkLoadRetiredException error = new ChunkLoadRetiredException("本次区块需求已撤销");
+        load.result.completeExceptionally(error);
+        if (cancelled != null) cancelled.future.completeExceptionally(error);
+        if (load.fetch != null) load.fetch.completeExceptionally(error);
+        if (release) releaseUnread(key);
+    }
+
+    /** 与分离排空公用，调用方持有 lifecycleLock。超时只表示未收到答复，不能证明中心没有登记。 */
+    private void drainClaim(ChunkKey key, ClaimOperation operation) {
+        operation.draining = true;
+        denials.remove(key);
+        if (!operation.inFlight && !operation.allocationUncertain) {
+            pending.remove(key, operation);
+        } else {
+            retiringLoads.add(key);
+        }
+    }
+
+    /** 未交给原版时只释放占用，屏障和回执与正常卸载共用。 */
+    private void releaseUnread(ChunkKey key) {
+        synchronized (lifecycleLock) {
+            if (retiringLoads.contains(key) && !shutdown && !exitFrozen) {
+                releaseWhenConfirmed(key, null);
+            }
+        }
+    }
+
+    /**
+     * 调用方持有 lifecycleLock，组退出或迁移时不再允许折返重试。先清索引再通知，
+     * 避免异常传播到读盘链的 whenComplete 时误发释放。所有权由退出或接管事务处理。
+     */
+    private void closeHolderLoads() {
+        var closing = List.copyOf(holderLoads.values());
+        holderLoads.clear();
+        for (HolderLoad load : closing) {
+            load.result.completeExceptionally(new ChunkLoadRetiredException("组已停止接收区块加载"));
+        }
+    }
 
     /**
      * 申请区块占用；被拒时自动按间隔重试，future 直到授予（或 shutdown）才完成。
@@ -314,6 +504,28 @@ public final class ChunkClaimClient {
         return denials.get(key);
     }
 
+    /**
+     * 合并预同步前按当前需求复核。只返回最近一个明确拒绝且仍在等重试的操作。
+     * 已在途的重试可能已被授予，不能根据上一代的诊断信息继续合并。
+     */
+    public Map<ChunkKey, ChunkKey> blockedBy(UUID blockingGroup, int limit) {
+        if (blockingGroup == null || limit <= 0) return Map.of();
+        Map<ChunkKey, ChunkKey> active = new HashMap<>();
+        synchronized (lifecycleLock) {
+            if (shutdown || exitPreparing || exitFrozen) return Map.of();
+            for (var entry : pending.entrySet()) {
+                ClaimOperation op = entry.getValue();
+                if (op.mergeBlocker != null && blockingGroup.equals(op.blockingGroup)
+                        && op.retryWaiting && !op.inFlight && !op.draining && !op.future.isDone()
+                        && !inSplitDrain(entry.getKey())) {
+                    active.put(entry.getKey(), op.mergeBlocker);
+                    if (active.size() == limit) break;
+                }
+            }
+        }
+        return Map.copyOf(active);
+    }
+
     /** 已授予区块的快照（预同步发送端遍历用；防御性拷贝）。 */
     public Set<ChunkKey> claimedSnapshot() {
         return Set.copyOf(claimed);
@@ -324,10 +536,55 @@ public final class ChunkClaimClient {
         synchronized (lifecycleLock) {
             if (shutdown || exitPreparing || exitFrozen || splitDrainRegion != null)
                 throw new IllegalStateException("当前实例已无法接管区块占用");
+            inheritedGrace = INHERITED_GRACE_TICKS;
             for (ChunkKey key : ownership) {
                 // 授予响应可能先于 COMMIT 到达；已经正常登记的区块不能再记一次。
                 if (!claimed.contains(key)) inherited.add(key);
             }
+        }
+    }
+
+    /**
+     * 上一任留下的占用若从未被本机读取，原版不会为它发起卸载。仅在主线程确认没有 holder、
+     * 没有票据且有耐久地形快照时，才可按“未读”处理。坐标选取与关门同锁，避免刚好开始
+     * 读取后被清理。轮转固定数量，不能让大世界的遗留区块每个 tick 都全表扫描。
+     */
+    void reclaimUnusedInherited(Predicate<ChunkKey> unused) {
+        List<ChunkKey> slice;
+        synchronized (lifecycleLock) {
+            if (inherited.isEmpty() || shutdown || exitPreparing || splitDrainRegion != null) return;
+            if (inheritedGrace > 0) {
+                inheritedGrace--;
+                return;
+            }
+            if (releases.size() >= RELEASE_BACKLOG_LIMIT) return;
+            slice = new ArrayList<>(Math.min(inherited.size(), INHERITED_SCAN_LIMIT));
+            for (ChunkKey key : inherited) {
+                slice.add(key);
+                if (slice.size() == INHERITED_SCAN_LIMIT) break;
+            }
+            if (inherited.size() > INHERITED_SCAN_LIMIT) {
+                for (ChunkKey key : slice) {
+                    inherited.remove(key);
+                    inherited.add(key);
+                }
+            }
+        }
+        // 检查上行与预卸载时不持有申请锁。主线程上的原版 holder/票据不会在方法内自行变化，
+        // 网络线程可能改变的归属、申请和交接状态则须在发起释放前再次验证。
+        int sent = 0;
+        for (ChunkKey key : slice) {
+            if (!PresyncStore.canReleaseTerrain(key) || !unused.test(key)) continue;
+            synchronized (lifecycleLock) {
+                if (shutdown || exitPreparing || splitDrainRegion != null || inheritedGrace > 0
+                        || releases.size() >= RELEASE_BACKLOG_LIMIT) break;
+                if (!inherited.contains(key) || claimed.contains(key) || pending.containsKey(key)
+                        || holderLoads.containsKey(key) || retiringLoads.contains(key) || releases.containsKey(key)
+                        || !PresyncStore.canReleaseTerrain(key)) continue;
+                retiringLoads.add(key);
+            }
+            releaseUnread(key);
+            if (++sent == INHERITED_RELEASE_LIMIT) break;
         }
     }
 
@@ -336,6 +593,7 @@ public final class ChunkClaimClient {
         synchronized (lifecycleLock) {
             Set<ChunkKey> keys = new java.util.HashSet<>(claimed);
             keys.addAll(inherited);
+            keys.addAll(holderLoads.keySet());
             keys.addAll(pending.keySet());
             keys.addAll(pendingFetches.values());
             keys.addAll(releases.keySet());
@@ -362,18 +620,14 @@ public final class ChunkClaimClient {
                 throw new IllegalStateException("已有分离区域正在排空");
             }
             splitDrainRegion = region;
+            // 还没申请的预卸载等待、已授予但仍在升级的数据，也必须在本代围栏内结束。
+            for (ChunkKey key : List.copyOf(holderLoads.keySet())) {
+                if (region.test(key)) retirePendingLoad(key);
+            }
             pending.forEach((key, operation) -> {
                 if (!region.test(key)) return;
-                operation.draining = true;
+                drainClaim(key, operation);
                 cancelled.add(operation);
-                denials.remove(key);
-                if (!operation.inFlight && !operation.allocationUncertain) {
-                    // 明确被拒且只剩 timer 的申请没有在途授权，可以直接结束；旧 timer 的
-                    // 身份校验会失败。此前超时结果不明的 draining 重试不能走这个分支。
-                    pending.remove(key, operation);
-                } else {
-                    retiringLoads.add(key);
-                }
             });
             pendingFetches.forEach((future, key) -> {
                 if (region.test(key) && !future.isDone()) {
@@ -391,7 +645,7 @@ public final class ChunkClaimClient {
                 }
             }
         }
-        unread.forEach(key -> releaseWhenConfirmed(key, null));
+        unread.forEach(this::releaseUnread);
         cancelled.forEach(operation -> operation.future.completeExceptionally(splitLoadCancelled()));
         fetches.forEach((future, key) -> {
             future.completeExceptionally(splitLoadCancelled());
@@ -406,6 +660,7 @@ public final class ChunkClaimClient {
         synchronized (lifecycleLock) {
             if (splitDrainRegion == null) return true;
             return claimed.stream().noneMatch(splitDrainRegion)
+                    && holderLoads.keySet().stream().noneMatch(splitDrainRegion)
                     && inherited.stream().noneMatch(splitDrainRegion)
                     && pending.keySet().stream().noneMatch(splitDrainRegion)
                     && pendingFetches.values().stream().noneMatch(splitDrainRegion)
@@ -471,6 +726,7 @@ public final class ChunkClaimClient {
             shutdown = true;
             exitPreparing = true;
             exitFrozen = true;
+            closeHolderLoads();
             pendingClaims = new ArrayList<>(pending.values());
             pending.clear();
             fetches = new ArrayList<>(pendingFetches.keySet());
@@ -526,6 +782,8 @@ public final class ChunkClaimClient {
                 return;
             }
             operation.inFlight = true;
+            operation.mergeBlocker = null;
+            requests++;
             operation.allocationUncertain = true;
             operation.retryWaiting = false;
             operation.wakeRequested = false;
@@ -553,6 +811,7 @@ public final class ChunkClaimClient {
                              ControlMessage reply, Throwable failure) {
         ClaimOutcome outcome = null;
         UUID blocked = null;
+        ChunkKey blocker = null;
         boolean wakeImmediately = false;
         boolean drainGranted = false;
         boolean drainDenied = false;
@@ -564,7 +823,9 @@ public final class ChunkClaimClient {
             }
             operation.inFlight = false;
             boolean validReply = failure == null && reply != null
-                    && reply.type() == MessageType.CHUNK_CLAIM_RESPONSE;
+                    && reply.type() == MessageType.CHUNK_CLAIM_RESPONSE
+                    && reply.json().has("granted") && reply.json().get("granted").isJsonPrimitive()
+                    && reply.json().getAsJsonPrimitive("granted").isBoolean();
             if (validReply && JsonUtil.getBoolean(reply.json(), "granted", false)) {
                 // 缺少探测结果时走实际读取，绝不默认为可重新生成。
                 boolean hasServerData = !reply.json().has("hasServerData")
@@ -577,6 +838,7 @@ public final class ChunkClaimClient {
                 denials.remove(key);
                 pending.remove(key, operation);
                 if (operation.draining || inSplitDrain(key)) {
+                    lateGrants++;
                     drainGranted = true;
                     retiringLoads.add(key);
                 }
@@ -592,6 +854,7 @@ public final class ChunkClaimClient {
                         drainGranted = true;
                     } else {
                         retiringLoads.remove(key);
+                        startReadyLoad(key);
                         drainDenied = true;
                     }
                 } else if (validReply) {
@@ -604,7 +867,22 @@ public final class ChunkClaimClient {
                         // 不可信的阻塞组字段不进入定向唤醒或合并触发链。
                     }
                     operation.blockingGroup = blocked;
-                    LOGGER.info("区块申请被拒（{} 秒后重试）: {} 阻塞组={} 阻塞区块={}",
+                    // v11 早期中心没有 mergeable。新中心会明确标记预约、恢复和交还阶段仅重试。
+                    // 保留 blockingGroup 以便提前唤醒，但不把本组、跨维度或非四邻的拒绝送去合并。
+                    if (blocked != null && !blocked.equals(groupId)
+                            && (!reply.json().has("mergeable")
+                                || JsonUtil.getBoolean(reply.json(), "mergeable", false))) {
+                        try {
+                            ChunkKey candidate = ChunkKey.parse(blockingChunkRaw);
+                            if (candidate.equals(key) || key.neighbors4().contains(candidate)) blocker = candidate;
+                        } catch (IllegalArgumentException ignored) {
+                            // 非法坐标只能等待下一次明确应答。
+                        }
+                    }
+                    operation.mergeBlocker = blocker;
+                    if (blocker != null) conflicts++;
+                    else retryOnly++;
+                    LOGGER.debug("区块申请被拒（{} 秒后重试）: {} 阻塞组={} 阻塞区块={}",
                             retrySeconds, key.asString(), blockingGroupRaw, blockingChunkRaw);
                 } else {
                     LOGGER.debug("区块申请通信失败，{} 秒后重试: {} ({})", retrySeconds,
@@ -620,7 +898,7 @@ public final class ChunkClaimClient {
         }
         if (drainGranted) {
             operation.future.completeExceptionally(splitLoadCancelled());
-            releaseWhenConfirmed(key, null);
+            releaseUnread(key);
             return;
         }
         if (drainDenied) return;
@@ -628,8 +906,9 @@ public final class ChunkClaimClient {
             synchronized (lifecycleLock) {
                 // grant 的本地登记与 future 完成之间可能恰好收到 COMMIT；此时不得把
                 // “允许开始生成”的旧结果交给 ChunkMap，即使该 operation 已从 pending 摘除。
-                if (transferred) operation.future.completeExceptionally(new ChunkLoadRetiredException());
-                else if (inSplitDrain(key)) {
+                if (transferred || retiringLoads.contains(key)) {
+                    operation.future.completeExceptionally(new ChunkLoadRetiredException("该次授权已被撤销"));
+                } else if (inSplitDrain(key)) {
                     retiringLoads.add(key);
                     operation.future.completeExceptionally(splitLoadCancelled());
                     // grant 已登记但还未交付原版，尚无任何生成/修改，可以安全撤销该占用。
@@ -639,12 +918,13 @@ public final class ChunkClaimClient {
             }
             return;
         }
-        if (blocked != null) {
+        if (blocker != null && !wakeImmediately) {
             boolean notifyMerge;
             synchronized (lifecycleLock) {
-                notifyMerge = !operation.draining && !inSplitDrain(key) && !shutdown;
+                notifyMerge = activeClaim(key, operation) && operation.generation == generation
+                        && operation.retryWaiting && !operation.draining && !inSplitDrain(key);
             }
-            if (notifyMerge) MergeTriggers.onClaimBlocked(blocked, key);
+            if (notifyMerge) MergeTriggers.onClaimBlocked(blocked, key, blocker);
         }
         if (wakeImmediately) {
             attemptClaim(key, operation, retryGeneration);
@@ -841,7 +1121,15 @@ public final class ChunkClaimClient {
                 return operation.future();
             }
         }
-        attemptRelease(key, operation);
+        // 整笔归属只有在 COMMIT 到达后才已知，尤其是未附带快照的 inheritedClaims。
+        // 先登记同一 releaseId，再异步等发布。正常读取、退出屏障和其他坐标不会在这里阻塞。
+        ReleaseOperation registered = operation;
+        CompletableFuture<Void> publication = PresyncStore.ownershipPublication();
+        if (publication == null) attemptRelease(key, operation);
+        else publication.whenComplete((ignored, failure) -> {
+            if (failure == null) attemptRelease(key, registered);
+            else failRelease(key, registered, failure);
+        });
         return operation.future();
     }
 
@@ -932,6 +1220,7 @@ public final class ChunkClaimClient {
                 PresyncStore.take(key);
                 retiringLoads.remove(key);
                 serverDataKnown.remove(key);
+                startReadyLoad(key);
             }
         }
         if (completed) {
@@ -1050,6 +1339,7 @@ public final class ChunkClaimClient {
         List<CompletableFuture<Optional<CompoundTag>>> unfinished;
         synchronized (lifecycleLock) {
             stoppingLoads = true;
+            closeHolderLoads();
             unfinished = new ArrayList<>(pendingFetches.keySet());
             pendingFetches.clear();
         }
@@ -1067,6 +1357,7 @@ public final class ChunkClaimClient {
         synchronized (lifecycleLock) {
             exitPreparing = true;
             exitFrozen = true;
+            closeHolderLoads();
             pendingClaims = new java.util.HashMap<>(pending);
             pending.clear();
             denials.clear();
@@ -1088,6 +1379,7 @@ public final class ChunkClaimClient {
             shutdown = true;
             exitPreparing = true;
             exitFrozen = true;
+            closeHolderLoads();
             pendingClaims = new java.util.HashMap<>(pending);
             pending.clear();
             fetches = new ArrayList<>(pendingFetches.keySet());

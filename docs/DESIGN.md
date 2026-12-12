@@ -378,10 +378,16 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
   并从服务端骨架重建，重建/校验通过的结论经 `GroupRuntime.GroupPlan` 镜像到 main 源集，
   仅用于识别存档来源。中心服通过 `WorldIdentityMarker.bind` 核对世界实例标记，
   换档时隔离旧状态。未标记且存在非空运行目录时拒绝继续载入。
-- **加载门控**仅拦截 `scheduleChunkLoad` 的读盘调用。先等同坐标释放确认，再申请区块。
-  被拒时保持未加载并通知预连接。授予后等待涉及该区块的合并发布，优先取已提交的继承数据，
-  其次取中心的真实区块。明确无数据才按种子生成，禁用本地旧缓存回退。
-  `isExistingChunkFull` 为保存而做的本地探测不会再申请占用。
+- **加载门控**在原版 `scheduleChunkLoad` 读取时等待上一代释放确认，再按目标格与四邻申请。
+  授予后等待该键的合并发布，有中心数据就读取中心的权威快照，否则取已提交的继承数据。
+  只有明确缺块才按种子生成。附属列和地形在同一主线程回调内安装，成功后才把占用交给原版。
+  读取失败或 holder 真正转入无票据的待卸载表时，取消尚未交付的那一代，迟到授权按回执释放。
+  已交付的区块仍须最终写回。`isExistingChunkFull` 为保存而做的本地探测不会申请占用。
+- **旧地形重载**仅在原版允许独立读取、生成半径大于零且父阶段未结束时，先等本列的数据。
+  阶段不足直接继续原版生成。阶段足够时保留父阶段并回到原版加载路径。光照票据、
+  实体与方块的模拟距离不变。调试日志 `player_to_player/chunk-load` 按维度每 512 次成功读取汇总。
+- **移动检查**在原版处理玩家和受控载具的移动包时检查水平碰撞箱扫过的区块。
+  前方缺授权或未达到 FULL 时发位置纠正。检查不添加票据，也不改变登录和指令传送入口。
 - **实时上行（ChunkStorageMixin.write @HEAD 旁挂）**：`ChunkStorage.write` 是区块落盘
   实时捕获点。最终写回由释放流程负责，其余正常存盘上行
   CHUNK_DATA_UPLOAD(24)——与原版 unsaved 脏标记语义对齐，天然去抖；
@@ -469,16 +475,15 @@ PLAYER_DATA_UPLOAD(87) / PLAYER_DATA_REQUEST(88) / PLAYER_DATA(89)  玩家数据
 ### 12.2 合并全景（server.MergeCoordinator + client.MergeClient）
 
 ```
-A 组主客户端区块申请被拒（blockingGroup）
-  → MergeTriggers（去抖 + 分离后抑制窗口）→ MERGE_REQUEST
-  → MergeCoordinator：在线校验 + 冷却 + 忙碌互斥 → ComputeTable.selectPrimary
-    （单核分 + 内存门槛 + UUID 决胜 —— 与 RoleAssignHandler 完全同口径）
-  → MERGE_PLAN 下发双方 → 让出方 A（oldPrimary）/接管方 B（newPrimary）分工：
-      A：P2P 预连接（P2P_CONNECT_REQUEST，失败自动中转降级）
-         → 会话头 op=presync → PresyncSender
-      B：GroupHost 按会话头 op=presync 分派 → PresyncReceiver
-  → A 回报 switched → 服务端 GroupTable.mergeGroups + ChunkRegistry.migrateAll
-    （原子改挂，无"释放-再申请"空窗）→ MERGE_COMMIT 广播新组
+主客户端收到真实的区块占用冲突
+  → MERGE_REQUEST 携带申请格和实际阻塞格，同一目标组只保留一个在途请求
+  → 中心校验当次拒绝记录、当前所有权、成员资格、冷却和互斥，再按算力选主
+  → MERGE_PLAN 下发双方，A 为让出端，B 为接管端
+  → 预建 P2P 或中转通道，双方回报 transport_ready
+  → 中心通过 MERGE_PROGRESS 询问仍被对方阻塞的区块，按组最多复核 64 对
+  → 任一方向仍有真实占用冲突，经注册表确认后发 MERGE_START
+  → A 发送快照和增量，B 接收。中心核对尾部摘要和检查点，持久化后切换归属
+  → MERGE_COMMIT 广播新组
   → A 关停集成服务端（suppressNextStopTeardown 保住控制连接）
     → SecondaryJoiner 经隧道加入 B（Phase 2 同一条管线）
   → 原 A 组副客户端收到 MERGE_COMMIT 后主动向 B 发起 P2P 重定向
@@ -486,8 +491,11 @@ A 组主客户端区块申请被拒（blockingGroup）
 
 - **触发面二**：算力更强者加入世界（RoleAssignHandler 指派其为主 → 其区块申请
   必然被占用组挡住 → 走上面同一条链路），规范"加入玩家算力更强则合并"零专用协议。
-- 失败语义（规范）：任何阶段失败/超时（300s）/当事方掉线 → MERGE_ABORT 双方，
-  A 解冻继续运行；组对冷却 30s 防重试风暴。
+- 如果预连接完成时需求已经消失，中心撤销计划，通知双方重试，不消耗失败冷却。
+  真正的传输失败仍保留组对退避。进入提交阶段后，已提交决定不可撤销。
+- 本轮保留 v11 和消息编号。新增 `mergeable`、`requestedChunk`、`recheckContact`、
+  `startReceiver` 等可选字段。旧申请端缺少反向核对能力时，中心仍检查本次真实拒绝和当前归属。
+  建议各端一起更新以启用双向复核。
 
 ### 12.3 预同步（group.PresyncSender / PresyncReceiver / PresyncProtocol）
 
@@ -685,12 +693,10 @@ F3+F4 被客户端 `hasPermissions(2)` 闸门静默拦下、指令补全树按�
 
 ### 13.4 传送门与末影珍珠（mixin.EntityPortalMixin / ThrownEnderpearlMixin）
 
-- **传送门（PortalPreloader）**：跨维度加载的正确性本就由门控保证（ChunkKey 含
-  维度，目的地区块照常走申请-授予；产生加载的组承担演算直到卸载/退出 —— 即
-  规范语义）。Phase 4 补的是"提前"：注入 Entity.handleInsidePortal（下界门 4s
-  等待窗口的起点），按 coordinateScale 换算目的落点，CHUNK_PROBE 探测 3×3 区块，
-  被他组占用 → 直接打 MergeTriggers.onClaimBlocked（与区块被拒同一入口），
-  等待窗口给预连接/预同步当缓冲。末地门无等待窗口，由门控兜底。
+- **传送门预检**按预计落点发出只读探测，同一轮对同一组只唤醒一次已有受阻申请。
+  预测不占用区块，也不直接触发预连接。实际落点需要的原版区块按正常流程申请，跨维度机器
+  的活动和独立票据仍参与分离检查。
+
 - **末影珍珠（PearlHandoff）**：规范四规则的判定 —— 珍珠下一 tick 位置（pos+
   velocity）不属本组 → CHUNK_PROBE（四邻检查天然覆盖"未加载但在他组缓冲层"）：
   被他组占用/缓冲 → 交接（先 PEARL_HANDOFF 得到对方 handedOff=true 确认再

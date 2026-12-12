@@ -1,6 +1,8 @@
 package imsng.player_to_player.group;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.mixin.ChunkMapSplitAccess;
+import imsng.player_to_player.mixin.DistanceManagerAccess;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
@@ -146,6 +148,31 @@ public final class IdleTicketClient {
         client.poll();
         for (ChunkKey key; (key = client.committed.poll()) != null; ) client.assignments.handoff(key);
         client.advance();
+        ChunkClaimClient claims = GroupRuntime.claims();
+        if (claims != null && !LoginLoadGuard.isLoginPhase() && !server.getPlayerList().getPlayers().isEmpty()) {
+            claims.reclaimUnusedInherited(client::unusedTerrain);
+        }
+    }
+
+    /**
+     * 只在维度 tick 结束后读现有表。任一 holder、原版/模组直接票据、交接中的预约或未确认写回
+     * 都意味着该列可能继续被使用。这里绝不能调用 getChunk，否则清理本身会重新制造加载需求。
+     */
+    private boolean unusedTerrain(ChunkKey key) {
+        ServerLevel level = levels.get(key.dimension());
+        if (level == null || assignments.needs(key) || loading.contains(key)
+                || observed.contains(key) || candidates.containsKey(key)) return false;
+        long pos = ChunkPos.asLong(key.x(), key.z());
+        var map = level.getChunkSource().chunkMap;
+        var chunks = (ChunkMapSplitAccess) map;
+        var tickets = (DistanceManagerAccess) map.getDistanceManager();
+        if (chunks.player_to_player$updatingChunks().containsKey(pos)
+                || chunks.player_to_player$pendingUnloads().containsKey(pos)
+                || tickets.player_to_player$tickets().containsKey(pos)
+                || level.getForcedChunks().contains(pos)) return false;
+        var uploads = GroupRuntime.uploads();
+        var unloads = GroupRuntime.preUnloads();
+        return uploads != null && !uploads.hasUnacknowledged(key) && unloads != null && !unloads.isReleasing(key);
     }
 
     record Reply(Set<ChunkKey> chunks, Set<ChunkKey> forced) { }
