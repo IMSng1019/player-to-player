@@ -18,7 +18,9 @@ public abstract class MetadataTraderMixin {
     @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
     private void player_to_player$onlyDispatchedAttempts(ServerLevel level, boolean spawnEnemies,
                                                         boolean spawnFriendlies, CallbackInfoReturnable<Integer> cir) {
-        if (GroupRuntime.isManagedLevel(level)) cir.setReturnValue(0);
+        // 无人接管仍由 MetadataService 推进唯一的商人倒计时。
+        if (GroupRuntime.isManagedLevel(level)
+                || imsng.player_to_player.server.IdleSimulation.advancesMetadata(level)) cir.setReturnValue(0);
     }
 
     @WrapOperation(method = "spawn", at = @At(value = "INVOKE",

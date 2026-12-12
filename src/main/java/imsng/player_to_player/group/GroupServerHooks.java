@@ -13,7 +13,6 @@ import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -113,7 +112,7 @@ public final class GroupServerHooks {
             }
             if (GroupRuntime.isExitDraining()) {
                 try {
-                    GroupRuntime.recordExitChunk(key, ChunkSerializer.write(level, chunk));
+                    GroupRuntime.recordExitChunk(key, ChunkState.snapshot(level, chunk));
                 } catch (Exception error) {
                     LOGGER.error("退出冻结后的卸载区块快照捕获失败: {}", key.asString(), error);
                 }
@@ -128,11 +127,12 @@ public final class GroupServerHooks {
             if (preUnloads.isReleasing(key)) return; // 原版已卸载，等待中心确认
             LOGGER.error("预卸载屏障未覆盖到 CHUNK_UNLOAD，启动防御性可靠提交: {}",
                     key.asString());
-            preUnloads.begin(key, chunk.isUnsaved(),
+            preUnloads.begin(key, true,
                     () -> GroupRuntime.captureChunkSnapshot(level, chunk));
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            IdleTicketClient.tick(server);
             imsng.player_to_player.metadata.MetadataEvents.tickWorker(server);
             LocalPermissions.onServerTick(server);
             reportPositions(server);

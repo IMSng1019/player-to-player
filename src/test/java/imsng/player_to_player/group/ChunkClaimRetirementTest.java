@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -19,6 +20,34 @@ import static org.junit.jupiter.api.Assertions.*;
 class ChunkClaimRetirementTest {
     private static final ChunkKey KEY = new ChunkKey("minecraft:overworld", 3, 4);
     private static final UUID GROUP = UUID.randomUUID();
+
+    @Test
+    void inheritedOwnershipMustSurviveAnExitBeforeFirstReadWithoutGrantingEarlyWrites() {
+        var connection = new Connection();
+        var claims = new ChunkClaimClient(connection, GROUP, 1, task -> { });
+        claims.adoptInherited(Set.of(KEY));
+        assertFalse(claims.isClaimed(KEY));
+        assertTrue(claims.claimedSnapshot().isEmpty());
+        assertEquals(Set.of(KEY), claims.trackedKeysSnapshot());
+        assertTrue(claims.releaseWhenConfirmed(KEY, new byte[]{1}).isCompletedExceptionally());
+        assertEquals(Set.of(KEY), claims.freezeForExit());
+        assertTrue(connection.replies.isEmpty());
+    }
+
+    @Test
+    void splitReleasesUnreadInheritedChunkAndWaitsForItsAck() {
+        var connection = new Connection();
+        var claims = new ChunkClaimClient(connection, GROUP, 1, task -> { });
+        claims.adoptInherited(Set.of(KEY));
+        claims.beginSplitDrain(KEY::equals);
+        assertFalse(claims.isSplitDrained());
+        assertEquals(1, connection.replies.size());
+        JsonObject ack = new JsonObject();
+        ack.addProperty("released", true);
+        connection.replies.get(0).complete(ControlMessage.of(MessageType.CHUNK_RELEASE_ACK, ack));
+        assertTrue(claims.isSplitDrained());
+        assertTrue(claims.freezeForExit().isEmpty());
+    }
 
     @Test
     void transferFinishesPendingLoadAndDisablesTimersLateGrantsAndNewClaims() {
@@ -60,6 +89,26 @@ class ChunkClaimRetirementTest {
         assertFalse(claims.isClaimed(KEY));
         assertTrue(claims.fetchChunkData(KEY).isCompletedExceptionally());
         assertEquals(2, connection.replies.size());
+    }
+
+    @Test
+    void stoppingCancelsOnlyUndeliveredLoadsAndDoesNotRetireExistingOwnership() {
+        Connection connection = new Connection();
+        List<Runnable> timers = new ArrayList<>();
+        ChunkClaimClient claims = new ChunkClaimClient(connection, GROUP, 1, timers::add);
+        claims.claimWithRetry(KEY);
+        connection.replies.get(0).complete(reply(true));
+        var fetch = claims.fetchChunkData(KEY);
+        var waiting = claims.claimWithRetry(new ChunkKey(KEY.dimension(), 8, -4));
+        connection.replies.get(2).complete(reply(false));
+        claims.stopPendingLoads();
+        claims.stopPendingLoads();
+        timers.forEach(Runnable::run);
+        assertTrue(claims.isClaimed(KEY));
+        assertTrue(waiting.isCompletedExceptionally());
+        assertTrue(fetch.isCompletedExceptionally());
+        assertTrue(claims.fetchChunkData(KEY).isCompletedExceptionally());
+        assertEquals(3, connection.replies.size());
     }
 
     @Test

@@ -1,0 +1,286 @@
+package imsng.player_to_player.group;
+
+import imsng.player_to_player.mixin.EntityManagerAccess;
+import imsng.player_to_player.mixin.LevelStateAccess;
+import imsng.player_to_player.mixin.PoiManagerAccess;
+import imsng.player_to_player.mixin.SectionStorageAccess;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ai.village.poi.PoiSection;
+import net.minecraft.world.level.BlockEventData;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.storage.ChunkSerializer;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * 1.20.4 地形、实体和兴趣点分别保存。网络和 WAL 在同一个区块 NBT 内携带三者，
+ * 落到中心存档时仍写三个原版目录。没有扩展标签表示旧存档，扩展标签中的空列表示
+ * 最后一只实体或最后一个工作站也已移除，不能再从上次缓存把它找回来。
+ */
+public final class ChunkState {
+    public static final String KEY = "player_to_player:state";
+    private static final String ENTITIES = "entities";
+    private static final String POI = "poi";
+    private static final String EVENTS = "events";
+
+    private ChunkState() { }
+
+    private static EntityColumnCache entityCache(ServerLevel level) {
+        var manager = ((LevelStateAccess) level).player_to_player$entityManager();
+        return (EntityColumnCache) ((EntityManagerAccess) manager).player_to_player$storage();
+    }
+
+    private static SectionStorageAccess poi(ServerLevel level) {
+        return (SectionStorageAccess) level.getPoiManager();
+    }
+
+    public static CompoundTag snapshot(ServerLevel level, ChunkAccess chunk) {
+        return attach(level, chunk.getPos(), ChunkSerializer.write(level, chunk));
+    }
+
+    /** 调用者传入独立的地形标签，避免将网络扩展写入 Worker 本地原版存档。 */
+    public static CompoundTag attach(ServerLevel level, ChunkPos pos, CompoundTag terrain) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程捕获状态");
+        CompoundTag state = columns(captureEntities(level, pos), capturePoi(level, pos));
+        var events = new ListTag();
+        for (BlockEventData event : ((LevelStateAccess) level).player_to_player$blockEvents()) {
+            if (!inside(pos, event.pos())) continue;
+            CompoundTag encoded = new CompoundTag();
+            encoded.putLong("pos", event.pos().asLong());
+            encoded.putString("block", BuiltInRegistries.BLOCK.getKey(event.block()).toString());
+            encoded.putInt("a", event.paramA());
+            encoded.putInt("b", event.paramB());
+            events.add(encoded);
+        }
+        if (!events.isEmpty()) state.put(EVENTS, events);
+        ChunkTickets.capture(level, pos, state);
+        if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
+        terrain.put(KEY, state);
+        return terrain;
+    }
+
+    static CompoundTag columns(CompoundTag entities, CompoundTag poi) {
+        CompoundTag state = new CompoundTag();
+        state.putInt("version", 1);
+        if (entities != null) state.put(ENTITIES, entities);
+        if (poi != null) state.put(POI, poi);
+        return state;
+    }
+
+    private static boolean inside(ChunkPos pos, BlockPos point) {
+        return (point.getX() >> 4) == pos.x && (point.getZ() >> 4) == pos.z;
+    }
+
+    private static CompoundTag captureEntities(ServerLevel level, ChunkPos pos) {
+        var manager = ((LevelStateAccess) level).player_to_player$entityManager();
+        var sections = ((EntityManagerAccess) manager).player_to_player$sections();
+        // 已经从 loadingInbox 加入世界的实体只认内存。否则还要合并尚未唤醒的列与世界生成
+        // 产生的新实体；直接按 getAllEntities() 枚举会漏掉隐藏分区和未完成加载的实体。
+        CompoundTag sleeping = manager.areEntitiesLoaded(pos.toLong())
+                ? null : entityCache(level).player_to_player$column(pos.toLong());
+        ListTag live = new ListTag();
+        sections.getExistingSectionsInChunk(pos.toLong())
+                .flatMap(section -> section.getEntities()).filter(Entity::shouldBeSaved)
+                .forEach(entity -> {
+                    CompoundTag tag = new CompoundTag();
+                    // 与 EntityStorage 的写入条件一致。乘客跟随根载具，单玩家骑乘的载具跟随玩家。
+                    if (entity.save(tag)) live.add(tag);
+                });
+        return mergeEntities(pos, live, sleeping);
+    }
+
+    static CompoundTag mergeEntities(ChunkPos pos, ListTag live, CompoundTag sleeping) {
+        if (live.isEmpty()) return sleeping;
+        if (sleeping != null) {
+            var known = new HashSet<UUID>();
+            for (Tag raw : live) addIdentities((CompoundTag) raw, known);
+            for (Tag raw : sleeping.getList("Entities", Tag.TAG_COMPOUND)) {
+                var tag = (CompoundTag) raw;
+                if (tag.hasUUID("UUID") && known.contains(tag.getUUID("UUID"))) continue;
+                addIdentities(tag, known);
+                live.add(tag);
+            }
+        }
+        CompoundTag column = NbtUtils.addCurrentDataVersion(new CompoundTag());
+        column.putIntArray("Position", new int[]{pos.x, pos.z});
+        column.put("Entities", live);
+        return column;
+    }
+
+    private static void addIdentities(CompoundTag tag, HashSet<UUID> ids) {
+        if (tag.hasUUID("UUID") && !ids.add(tag.getUUID("UUID"))) {
+            throw new IllegalArgumentException("同一实体在一列内重复出现");
+        }
+        for (Tag child : tag.getList("Passengers", Tag.TAG_COMPOUND)) {
+            addIdentities((CompoundTag) child, ids);
+        }
+    }
+
+    private static CompoundTag capturePoi(ServerLevel level, ChunkPos pos) {
+        // 直接调用 SectionStorage.writeColumn 会移除原版脏标记。只读遍历已驻留分区，
+        // 用原版 PoiSection 编解码器保留 Valid、记录类型以及床位和工作站的剩余票数。
+        var storage = poi(level).player_to_player$storage();
+        CompoundTag sections = new CompoundTag();
+        for (int y = level.getMinSection(); y < level.getMaxSection(); y++) {
+            var value = storage.get(SectionPos.asLong(pos.x, y, pos.z));
+            if (value == null || value.isEmpty()) continue;
+            var ops = RegistryOps.create(NbtOps.INSTANCE, level.registryAccess());
+            var encoded = PoiSection.codec(() -> {}).encodeStart(ops, value.get());
+            sections.put(Integer.toString(y), encoded.result().orElseThrow(
+                    () -> new IllegalStateException("无法序列化兴趣点 " + pos)));
+        }
+        if (sections.isEmpty()) return null;
+        CompoundTag column = NbtUtils.addCurrentDataVersion(new CompoundTag());
+        column.put("Sections", sections);
+        return column;
+    }
+
+    /** 校验发生在覆盖本地状态之前。错误的列、未知的格式不能降级成空列。 */
+    public static void validate(ChunkPos pos, CompoundTag terrain) {
+        if (!terrain.contains(KEY)) return;
+        CompoundTag state = terrain.getCompound(KEY);
+        if (state.getInt("version") != 1) throw new IllegalArgumentException("未知区块附属状态版本");
+        ChunkTickets.read(pos, state);
+        if (state.contains(ENTITIES)) {
+            CompoundTag column = state.getCompound(ENTITIES);
+            int[] coords = column.getIntArray("Position");
+            if (coords.length != 2 || coords[0] != pos.x || coords[1] != pos.z) {
+                throw new IllegalArgumentException("实体列坐标与地形不一致");
+            }
+            var ids = new HashSet<UUID>();
+            for (Tag raw : list(column, "Entities")) {
+                CompoundTag root = (CompoundTag) raw;
+                // 只有根实体按区块存储。骑乘者可能实际坐在相邻块，必须跟随载具整棵恢复。
+                ListTag xyz = root.getList("Pos", Tag.TAG_DOUBLE);
+                if (xyz.size() != 3 || !Double.isFinite(xyz.getDouble(1))
+                        || Math.floor(xyz.getDouble(0) / 16.0) != pos.x
+                        || Math.floor(xyz.getDouble(2) / 16.0) != pos.z
+                        || ResourceLocation.tryParse(root.getString("id")) == null) {
+                    throw new IllegalArgumentException("根实体位置或类型与区块不符");
+                }
+                addIdentities(root, ids);
+            }
+        }
+        if (state.contains(POI)) {
+            CompoundTag column = state.getCompound(POI);
+            if (!column.contains("Sections", Tag.TAG_COMPOUND)) throw new IllegalArgumentException("兴趣点列缺失");
+            var sections = column.getCompound("Sections");
+            for (String y : sections.getAllKeys()) {
+                int section = Integer.parseInt(y);
+                for (Tag raw : list(sections.getCompound(y), "Records")) {
+                    int[] coords = ((CompoundTag) raw).getIntArray("pos");
+                    if (coords.length != 3 || (coords[0] >> 4) != pos.x
+                            || (coords[1] >> 4) != section || (coords[2] >> 4) != pos.z) {
+                        throw new IllegalArgumentException("兴趣点超出所属分区");
+                    }
+                }
+            }
+        }
+        if (state.contains(EVENTS)) for (Tag raw : list(state, EVENTS)) {
+            CompoundTag event = (CompoundTag) raw;
+            if (!event.contains("pos", Tag.TAG_LONG) || !inside(pos, BlockPos.of(event.getLong("pos")))
+                    || ResourceLocation.tryParse(event.getString("block")) == null
+                    || !event.contains("a", Tag.TAG_INT) || !event.contains("b", Tag.TAG_INT)) {
+                throw new IllegalArgumentException("方块事件字段不完整或超出区块");
+            }
+        }
+    }
+
+    private static ListTag list(CompoundTag tag, String key) {
+        if (!(tag.get(key) instanceof ListTag list)
+                || (!list.isEmpty() && list.getElementType() != Tag.TAG_COMPOUND)) {
+            throw new IllegalArgumentException("无效区块列表 " + key);
+        }
+        return list;
+    }
+
+    /** 由 ChunkMap 的主线程执行器调用，在原版扫描兴趣点和加载实体之前安装本次授权的列。 */
+    public static void install(ServerLevel level, ChunkPos pos, Optional<CompoundTag> terrain) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程安装状态");
+        terrain.ifPresent(tag -> validate(pos, tag));
+        CompoundTag state = terrain.map(tag -> tag.getCompound(KEY)).orElseGet(CompoundTag::new);
+        var pending = new ArrayList<BlockEventData>();
+        for (Tag raw : state.getList(EVENTS, Tag.TAG_COMPOUND)) {
+            CompoundTag tag = (CompoundTag) raw;
+            var block = BuiltInRegistries.BLOCK.getOptional(new ResourceLocation(tag.getString("block")))
+                    .orElseThrow(() -> new IllegalStateException("方块事件引用未安装的方块"));
+            pending.add(new BlockEventData(BlockPos.of(tag.getLong("pos")), block,
+                    tag.getInt("a"), tag.getInt("b")));
+        }
+
+        var access = poi(level);
+        ((PoiManagerAccess) level.getPoiManager()).player_to_player$validated().remove(pos.toLong());
+        var previous = new ArrayList<Long>();
+        for (int y = level.getMinSection(); y < level.getMaxSection(); y++) {
+            long section = SectionPos.asLong(pos.x, y, pos.z);
+            var old = access.player_to_player$storage().get(section);
+            if (old != null && old.isPresent()) previous.add(section);
+            access.player_to_player$dirty().remove(section);
+        }
+        access.player_to_player$readColumn(pos, RegistryOps.create(NbtOps.INSTANCE, level.registryAccess()),
+                state.get(POI));
+        // readColumn 只为非空分区触发回调。旧村庄变成空列也要撤掉原有的距离源。
+        previous.forEach(access::player_to_player$refreshDistance);
+        entityCache(level).player_to_player$install(pos.toLong(), (CompoundTag) state.get(ENTITIES));
+        var events = ((LevelStateAccess) level).player_to_player$blockEvents();
+        events.removeIf(event -> inside(pos, event.pos()));
+        events.addAll(pending);
+        if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.install(level, pos, state);
+        terrain.ifPresent(tag -> tag.remove(KEY));
+    }
+
+    public static void forget(ServerLevel level, long key) {
+        entityCache(level).player_to_player$forget(key);
+        if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.forget(level, key);
+    }
+
+    /** 旧版 WAL 或原版世界没有扩展标签，第一次下发时从同一维度的两条 I/O 队列补齐。 */
+    public static CompletableFuture<Optional<CompoundTag>> readColumns(
+            ServerLevel level, ChunkPos pos, Optional<CompoundTag> terrain) {
+        if (terrain.isEmpty() || terrain.get().contains(KEY)) return CompletableFuture.completedFuture(terrain);
+        return entityCache(level).player_to_player$entityWorker().loadAsync(pos)
+                .thenCombine(poi(level).player_to_player$worker().loadAsync(pos), (entities, interests) -> {
+                    var tag = terrain.get().copy();
+                    tag.put(KEY, columns(entities.orElse(null), interests.orElse(null)));
+                    validate(pos, tag);
+                    return Optional.of(tag);
+                });
+    }
+
+    /** 从新提交的 WAL 生成原版可单独打开的 region、poi 和 entities 三份文件。 */
+    public static void writeColumns(ServerLevel level, ChunkPos pos, CompoundTag terrain) {
+        if (!terrain.contains(KEY)) return;
+        CompoundTag state = terrain.getCompound(KEY);
+        CompletableFuture.allOf(
+                entityCache(level).player_to_player$entityWorker().store(pos, (CompoundTag) state.get(ENTITIES)),
+                poi(level).player_to_player$worker().store(pos, (CompoundTag) state.get(POI))
+        ).whenComplete((ignored, failure) -> {
+            if (failure != null) org.slf4j.LoggerFactory.getLogger(ChunkState.class)
+                    .error("实体或兴趣点写入失败，保留中心日志供恢复 {}", pos, failure);
+        });
+        terrain.remove(KEY);
+    }
+
+    /** 只在原有的阻塞刷盘路径中调用。常规上行继续依赖 WAL 与三个原版异步队列。 */
+    public static void flush(ServerLevel level) {
+        CompletableFuture.allOf(
+                entityCache(level).player_to_player$entityWorker().synchronize(true),
+                poi(level).player_to_player$worker().synchronize(true)).join();
+    }
+}

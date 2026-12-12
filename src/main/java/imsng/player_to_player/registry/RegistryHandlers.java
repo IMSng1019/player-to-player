@@ -22,8 +22,8 @@ import java.util.UUID;
  * 协议语义见 {@code netproto/MessageType.java} 20-29 段注释）。
  * <ul>
  *   <li>{@code CHUNK_CLAIM_REQUEST}（json: dimension, x, z, groupId）→
- *       {@code CHUNK_CLAIM_RESPONSE}（granted / 拒绝原因：blockingChunk + blockingGroup；
- *       granted 时附 hasServerData 指示走服务端数据还是种子生成）；</li>
+ *       {@code CHUNK_CLAIM_RESPONSE}（授予时附 hasServerData 指示走服务端数据还是种子生成，
+ *       其他组占用时返回 blockingChunk 和 blockingGroup，中心交还模拟权时仅返回 granted=false）；</li>
  *   <li>{@code CHUNK_RELEASE}（json: dimension, x, z, groupId, releaseId；binary 可携带最终
  *       区块数据）→ {@code CHUNK_RELEASE_ACK}。规范"玩家卸载区块……将最后的区块
  *       数据由主客户端发给服务端"：binary 非空时先经 {@link ChunkWriteback} 写回
@@ -98,18 +98,22 @@ public final class RegistryHandlers {
                 return;
             }
             ChunkRegistry.ClaimResult result = resultRef.get();
-            JsonObject out = new JsonObject();
-            out.addProperty("granted", result.granted());
-            if (result.granted()) {
-                out.addProperty("hasServerData", result.hasServerData());
-            } else {
-                // 拒绝原因：占用组 + 阻塞区块（客户端据此对该组发起预连接）
-                out.addProperty("blockingChunk", result.blockingChunk().asString());
-                out.addProperty("blockingGroup", result.blockingGroup().toString());
-            }
-            conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, out, null));
+            conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
             LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
         });
+    }
+
+    /** 正常拒绝可触发合并。中心交还模拟权时不下发阻塞组，现有客户端只定时重试。 */
+    static JsonObject claimResponse(ChunkRegistry.ClaimResult result) {
+        JsonObject out = new JsonObject();
+        out.addProperty("granted", result.granted());
+        if (result.granted()) {
+            out.addProperty("hasServerData", result.hasServerData());
+        } else if (!result.retryOnly()) {
+            out.addProperty("blockingChunk", result.blockingChunk().asString());
+            out.addProperty("blockingGroup", result.blockingGroup().toString());
+        }
+        return out;
     }
 
     // ------------------------------------------------------------ 区块释放

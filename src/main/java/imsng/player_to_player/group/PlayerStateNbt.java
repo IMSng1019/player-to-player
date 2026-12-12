@@ -1,5 +1,7 @@
 package imsng.player_to_player.group;
 
+import imsng.player_to_player.registry.ChunkKey;
+
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtAccounter;
@@ -9,6 +11,7 @@ import net.minecraft.nbt.Tag;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.UUID;
 
 /**
  * 玩家状态 NBT 的统一编解码与边界校验。
@@ -40,6 +43,20 @@ public final class PlayerStateNbt {
         }
         validate(tag);
         return tag;
+    }
+
+    /** 旧档可能未携带 UUID；有该字段时必须与目标玩家一致，且类型符合原版约定。 */
+    public static void verifyIdentity(CompoundTag tag, UUID player) throws IOException {
+        if (tag.contains("UUID") && (!tag.hasUUID("UUID") || !player.equals(tag.getUUID("UUID"))))
+            throw new IOException("玩家存档 UUID 与目标身份不符: " + player);
+    }
+
+    /** 迁移双方统一按原版向下取整，避免负坐标的玩家出生到未交接的相邻区块。 */
+    public static ChunkKey anchor(CompoundTag tag) throws IOException {
+        validate(tag);
+        ListTag pos = tag.getList("Pos", Tag.TAG_DOUBLE);
+        return new ChunkKey(tag.getString("Dimension"),
+                (int) Math.floor(pos.getDouble(0) / 16.0), (int) Math.floor(pos.getDouble(2) / 16.0));
     }
 
     /** 按原版玩家文件格式编码为 gzip NBT。 */

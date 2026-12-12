@@ -8,9 +8,14 @@ import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.net.SocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -34,11 +39,136 @@ class PearlHandlersTest {
     private final ChunkKey key = new ChunkKey(DIMENSION, -2, 0);
     private final UUID thrower = UUID.randomUUID();
 
-    PearlHandlersTest() {
+    private final UUID world = UUID.randomUUID();
+    @TempDir Path registryDir;
+    private PearlHandlers center;
+
+    @org.junit.jupiter.api.BeforeEach
+    void setUp() {
         groups.addSecondary(a.id, thrower);
         assertTrue(chunks.tryClaim(key, b.id).granted());
         assertTrue(chunks.tryClaim(new ChunkKey(DIMENSION, -4, 0), c.id).granted());
-        PearlHandlers.register(handlers::put, groups, chunks, peers::get, timeouts::add);
+        restart(world);
+    }
+
+    private void restart(UUID worldId) {
+        if (center != null) {
+            center.close();
+        }
+        handlers.clear();
+        center = PearlHandlers.register(handlers::put, groups, chunks, new PearlLedger(registryDir, worldId),
+                peers::get, timeouts::add, Runnable::run);
+    }
+
+    @AfterEach void close() {
+        center.close();
+    }
+
+    @Test void interruptedPrepareRemainsAbortedAfterRestart() {
+        send(a, begin(b, hop, -2));
+        restart(world);
+        prepare(b, hop, true);
+        assertFalse(b.result());
+        send(a, message("status", hop, 13));
+        assertFalse(a.result());
+        send(a, begin(b, hop, -2));
+        assertEquals(2, b.inbox.size(), "旧请求重发不能再次投递");
+        timeouts.get(0).run();
+        assertEquals(2, a.inbox.size(), "重启前的计时器不能回写新状态");
+    }
+
+    @Test void offlineLandingStaysConsumedAcrossReconnectAndRestart() {
+        send(a, begin(b, hop, -2));
+        prepare(b, hop, true);
+        peers.remove(a.id);
+        hit(b, hop, -18);
+        peers.put(a.id, a);
+        restart(world);
+        hit(b, hop, -18);
+        assertEquals(1, a.inbox.size(), "离线时的落点不能补传");
+        send(b, message("status", hop, 76));
+        assertTrue(b.last().json().get("retired").getAsBoolean());
+    }
+
+    @Test void restartPreservesDeliveryAndRejectsReplayedHitsAndClonedEntities() {
+        send(a, begin(b, hop, -2));
+        prepare(b, hop, true);
+        restart(world);
+        send(a, message("status", hop, 43));
+        assertTrue(a.result());
+        hit(b, hop, -18);
+        assertEquals(MessageType.PEARL_LANDED, a.last().type());
+        restart(world);
+        hit(b, hop, -18);
+        assertEquals(3, a.inbox.size());
+        send(a, begin(b, UUID.randomUUID(), -2));
+        assertTrue(a.last().json().get("retired").getAsBoolean());
+        assertEquals(2, b.inbox.size(), "不能通过换交接编号重新生成已落地珍珠");
+    }
+
+    @Test void failedAttemptIsRetiredWhenRetryOrSubsequentHopCommits() {
+        send(a, begin(b, hop, -2));
+        prepare(b, hop, false);
+        UUID retry = UUID.randomUUID();
+        send(a, begin(b, retry, -2));
+        prepare(b, retry, true);
+        restart(world);
+        send(a, message("status", hop, 55));
+        assertFalse(a.result());
+        assertTrue(a.last().json().get("retired").getAsBoolean());
+        UUID next = UUID.randomUUID();
+        JsonObject onward = begin(c, next, -4);
+        onward.addProperty("previousHop", retry.toString());
+        send(b, onward);
+        prepare(c, next, true);
+        restart(world);
+        send(b, message("status", retry, 56));
+        assertTrue(b.result());
+        assertTrue(b.last().json().get("retired").getAsBoolean());
+        hit(c, next, -55);
+        assertEquals(MessageType.PEARL_LANDED, a.last().type());
+    }
+
+    @Test void restoredPearlCanResumeWithNewChunkOwner() {
+        send(a, begin(b, hop, -2));
+        prepare(b, hop, true);
+        restart(world);
+        JsonObject restore = message("status", hop, 43);
+        restore.addProperty("incoming", true);
+        restore.addProperty("dimension", DIMENSION);
+        restore.addProperty("x", -2);
+        restore.addProperty("z", 0);
+        send(c, restore);
+        assertTrue(c.inbox.isEmpty(), "持有原记录不能代替区块所有权");
+        assertTrue(chunks.release(key, b.id));
+        assertTrue(chunks.tryClaim(key, c.id).granted());
+        send(c, restore);
+        assertTrue(c.result());
+        restart(world);
+        hit(b, hop, -18);
+        assertEquals(1, a.inbox.size());
+        hit(c, hop, -18);
+        assertEquals(MessageType.PEARL_LANDED, a.last().type());
+    }
+
+    @Test void worldInstancesStaySeparateAndUnreadableDecisionsFailClosed() throws IOException {
+        send(a, begin(b, hop, -2));
+        prepare(b, hop, true);
+        UUID otherWorld = UUID.randomUUID();
+        restart(otherWorld);
+        hit(b, hop, -18);
+        assertEquals(1, a.inbox.size());
+        send(a, message("status", hop, 14));
+        assertFalse(a.result());
+        restart(world);
+        send(a, message("status", hop, 15));
+        assertTrue(a.result());
+        Path record = registryDir.resolve("pearls").resolve(world.toString())
+                .resolve(pearl.toString().substring(0, 2)).resolve(pearl + ".json");
+        Files.writeString(record, "{}");
+        assertThrows(IOException.class, () -> new PearlLedger(registryDir, world).read(pearl));
+        send(a, message("status", hop, 16));
+        assertEquals(15, a.last().rid(), "损坏不能被静默处理为未提交");
     }
 
     @Test void ackRequiresTheRecipientAndDoesNotLeakTheSourceRequestId() {

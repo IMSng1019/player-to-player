@@ -4,19 +4,20 @@ import imsng.player_to_player.p2p.ReliableChannel;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
 import imsng.player_to_player.util.Sha256;
+import imsng.player_to_player.netproto.ControlMessage;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.security.DigestOutputStream;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -42,8 +43,8 @@ import java.util.function.Consumer;
  *       直至增量队列吃空（B 已接近同步）；</li>
  *   <li><b>切换尾部</b>：{@link GroupRuntime#setTickFrozen 冻结} A 的后续世界演算
  *       → 发送已有存盘增量 → 重新采集完整区块和玩家最终态 → 发送尾部
- *       → TAIL_DONE / ACK_TAIL 握手。<b>冻结窗口只覆盖这一段</b>（采集 + 尾部
- *       传输 + 一次 ACK 往返），实际时长由阶段日志测量；300ms 是目标而非保证。</li>
+ *       → 等待中心收齐检查点 → TAIL_DONE / ACK_TAIL 握手。冻结持续到中心裁决，
+ *       实际时长包括上行与持久化，300ms 是目标而非保证。</li>
  * </ol>
  * 任何失败即抛出（调用方回报 MERGE_PROGRESS failed 并解冻），A 继续运行 ——
  * 规范"若 B 追赶失败或断开，A 继续运行，服务端取消合并"。
@@ -99,14 +100,19 @@ public final class PresyncSender {
         this.progress = progress;
     }
 
-    /**
-     * 执行完整预同步（io 线程，阻塞至切换完成或失败抛出）。
-     * 成功返回后 A 的世界仍处于<b>冻结</b>状态且 B 已确认尾部 —— 调用方应立即
-     * 回报 switched，随后走"让出"流程（关停集成服务端、以副客户端重连 B）。
-     */
-    public void run() throws Exception {
+    /** A、B 分别计算完整流的摘要，A 另报中心应已收齐的最终区块数。 */
+    public record Proof(String tailDigest, int checkpointChunks) {
+        public Proof {
+            if (tailDigest == null || !tailDigest.matches("[a-f0-9]{64}") || checkpointChunks < 0)
+                throw new IllegalArgumentException("预同步尾部证明非法");
+        }
+    }
+
+    /** 在 IO 线程完成预同步。成功后 A 保持冻结，调用方立即回报 switched 并等待中心裁决。 */
+    public Proof run() throws Exception {
         var timing = new imsng.player_to_player.util.WorkflowTrace("presync", label);
-        DataOutputStream out = new DataOutputStream(channel.outputStream());
+        var digest = Sha256.newDigest();
+        DataOutputStream out = new DataOutputStream(new DigestOutputStream(channel.outputStream(), digest));
         DataInputStream in = new DataInputStream(channel.inputStream());
         PresyncTaps.add(tap);
         boolean frozen = false;
@@ -187,6 +193,11 @@ public final class PresyncSender {
             // 在读取任何最终态之前用主线程验证，避免提交后丢失或重复物品。
             CompletableFuture.runAsync(source::validateFrozen, source.executor())
                     .get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            source.pauseUploads().get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            PresyncCheckpoint checkpoint = new PresyncCheckpoint(label, frame -> {
+                if (!channel.isOpen()) return CompletableFuture.failedFuture(new IOException("预同步已中止"));
+                return source.requestCheckpoint(frame);
+            });
             // 不能调用 saveAllChunks(true)：它等待 holder.chunkToSave，其中含等待
             // 他组归属的加载链；只有 COMMIT 才能解开该链，COMMIT 又在尾部之后。
             // 先发送旧存盘事件，再重采集内存最终态，避免旧 NBT 覆盖未保存修改。
@@ -196,16 +207,21 @@ public final class PresyncSender {
                         e.getKey().asString(), e.getValue(), null);
             }
             SnapshotTiming tailTiming = new SnapshotTiming();
-            sendFinalChunks(out, tailTiming);
+            sendFinalChunks(out, tailTiming, checkpoint);
             timing.mark("final_chunks_captured");
-            sendPlayerData(out, null);
+            sendPlayerData(out, checkpoint);
+            // B 能看到 TAIL_DONE 时，中心已收齐全部最终快照，A 的普通上行仍保持暂停。
+            int checkpointChunks = checkpoint.finish();
+            timing.mark("checkpoint_staged");
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_TAIL_DONE);
+            Proof proof = new Proof(Sha256.toHex(digest.digest()), checkpointChunks);
             awaitAck(in, PresyncProtocol.TYPE_ACK_TAIL);
             timing.finish("tail_ack");
             LOGGER.info("预同步 {} 切换完成: 历史增量 {} / 完整区块 {} / 复用已有内容 {}，冻结窗口 {} ms",
                     label, tail.size(), tailTiming.chunks, tailTiming.reused,
                     (System.nanoTime() - freezeStart) / 1_000_000);
             // 成功路径不解冻：A 即将关停集成服务端，冻结状态随 detach 一起清除
+            return proof;
         } catch (Exception e) {
             timing.finish("failed");
             if (frozen) {
@@ -229,7 +245,8 @@ public final class PresyncSender {
     }
 
     /** 冻结后重新取占用集合，覆盖初始快照期间新加载的区块；仍按批次限制内存。 */
-    private void sendFinalChunks(DataOutputStream out, SnapshotTiming timing) throws Exception {
+    private void sendFinalChunks(DataOutputStream out, SnapshotTiming timing, PresyncCheckpoint checkpoint)
+            throws Exception {
         var collector = new SnapshotBatchCollector<>(source.claimedChunks().iterator(),
                 source.executor(), this::captureChunkOnMainThread,
                 SNAPSHOT_BATCH_CHUNKS, SNAPSHOT_BATCH_NANOS, System::nanoTime);
@@ -245,6 +262,8 @@ public final class PresyncSender {
             }
             finished = batch.finished();
             for (var entry : batch.values()) {
+                // 即使与初始快照完全相同，中心此前也可能从未保存过该区块。
+                checkpoint.stageChunk(entry.getKey(), ChunkUploadService.compress(entry.getValue()));
                 compressAndWrite(out, PresyncProtocol.TYPE_CHUNK,
                         entry.getKey().asString(), entry.getValue(), timing);
             }
@@ -255,35 +274,29 @@ public final class PresyncSender {
      * 玩家对象只能在主线程读取；压缩与网络写入回到当前后台线程，避免原实现把 gzip
      * 一并放在主线程，在多人或玩家 NBT 较大时增加游戏暂停。
      */
-    private void sendPlayerData(DataOutputStream out, SnapshotTiming timing) throws Exception {
-        long submitted = System.nanoTime();
-        CompletableFuture<PlayerSnapshot> future = new CompletableFuture<>();
+    private void sendPlayerData(DataOutputStream out, PresyncCheckpoint checkpoint) throws Exception {
+        CompletableFuture<Map<String, CompoundTag>> future = new CompletableFuture<>();
         source.executor().execute(() -> {
             if (future.isCancelled()) {
                 return;
             }
-            long started = System.nanoTime();
             try {
                 if (!channel.isOpen()) throw new IOException("预同步通道已关闭");
-                Map<String, CompoundTag> result = source.capturePlayers();
-                future.complete(new PlayerSnapshot(result, started - submitted, System.nanoTime() - started));
+                future.complete(source.capturePlayers());
             } catch (Exception error) {
                 future.completeExceptionally(error);
             }
         });
-        PlayerSnapshot players;
+        Map<String, CompoundTag> players;
         try {
             players = future.get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
         } catch (Exception error) {
             future.cancel(false);
             throw error;
         }
-        if (timing != null) {
-            timing.queueNanos += players.queueNanos();
-            timing.captureNanos += players.captureNanos();
-        }
-        for (Map.Entry<String, CompoundTag> entry : players.tags().entrySet()) {
-            compressAndWrite(out, PresyncProtocol.TYPE_PLAYER, entry.getKey(), entry.getValue(), timing);
+        for (Map.Entry<String, CompoundTag> entry : players.entrySet()) {
+            byte[] gzip = checkpoint.stagePlayer(entry.getKey(), entry.getValue());
+            PresyncProtocol.writeRecord(out, PresyncProtocol.TYPE_PLAYER, entry.getKey(), gzip);
         }
     }
 
@@ -336,9 +349,6 @@ public final class PresyncSender {
         }
     }
 
-    private record PlayerSnapshot(Map<String, CompoundTag> tags, long queueNanos, long captureNanos) {
-    }
-
     /** 全部由单条预同步后台线程汇总，不需额外原子字段，也不产出逐区块噪声日志。 */
     private static final class SnapshotTiming {
         private int batches;
@@ -388,13 +398,25 @@ public final class PresyncSender {
         Map<String, CompoundTag> capturePlayers();
         void setFrozen(boolean frozen);
         default void validateFrozen() { }
+        CompletableFuture<Void> pauseUploads();
+        CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame);
     }
 
     private record MinecraftSnapshotSource(MinecraftServer server, ChunkClaimClient claims)
             implements SnapshotSource {
         public Executor executor() { return GroupControlTasks.executor(server); }
+        public CompletableFuture<Void> pauseUploads() {
+            return GroupRuntime.pauseUploadsForTransfer(server, claims);
+        }
+        public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
+            var conn = GroupRuntime.conn();
+            if (conn == null || !conn.isOpen() || !GroupRuntime.isTickFrozen()
+                    || GroupRuntime.server() != server || GroupRuntime.claims() != claims)
+                return CompletableFuture.failedFuture(new IOException("合并检查点已失去原计算实例"));
+            return conn.request(frame);
+        }
         public Set<ChunkKey> claimedChunks() {
-            return PresyncStore.includeUnconsumed(claims.claimedSnapshot());
+            return claims.claimedSnapshot();
         }
 
         private void requireCurrent() {
@@ -406,8 +428,6 @@ public final class PresyncSender {
 
         public CompoundTag captureChunk(ChunkKey key) {
             requireCurrent();
-            CompoundTag inherited = PresyncStore.unconsumed(key);
-            if (inherited != null) return inherited;
             if (!claims.isClaimed(key)) return null;
             var releases = GroupRuntime.preUnloads();
             if (releases != null) {
@@ -433,7 +453,7 @@ public final class PresyncSender {
                     }
                 }
                 // 不读取正在 worldgen 线程修改的 ProtoChunk，也不请求加载任何新块。
-                if (chunk != null) return ChunkSerializer.write(level, chunk);
+                if (chunk != null) return ChunkState.snapshot(level, chunk);
                 // 刚交给升级/加载链的继承区块尚无可访问的 FULL holder，此处只取未确认版本。
                 ChunkUploadService uploads = GroupRuntime.uploads();
                 return uploads == null ? null : uploads.latestUnacknowledged(key);
@@ -446,7 +466,7 @@ public final class PresyncSender {
             if (!GroupRuntime.isTickFrozen()) throw new IllegalStateException("预同步冻结已解除");
             for (var player : server.getPlayerList().getPlayers()) {
                 // 任意模组菜单的临时槽语义未知。直接强制关闭可能让满背包中的物品落地，
-                // 而实体尚未纳入区块 NBT，因此保留菜单，等玩家完成交互再重新发起合并。
+                // 因此保留菜单，等玩家完成交互再重新发起合并。
                 if (player.containerMenu != player.inventoryMenu
                         || !player.inventoryMenu.getCarried().isEmpty()
                         || !player.inventoryMenu.getCraftSlots().isEmpty()) {

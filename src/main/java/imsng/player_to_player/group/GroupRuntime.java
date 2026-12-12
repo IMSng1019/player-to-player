@@ -6,7 +6,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.chunk.ChunkAccess;
-import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.nbt.CompoundTag;
 import org.slf4j.Logger;
@@ -182,14 +181,8 @@ public final class GroupRuntime {
                         .schedule(task, 2, TimeUnit.SECONDS));
         serverConn = plan.serverConn();
         groupId = plan.groupId();
-        // 1.20.4 把 /forceload 恢复放在出生点预热的末尾。组端跳过了该方法，
-        // 必须在申请门控已就绪后补做。这里仅恢复本存档的显式强加载票据，
-        // 后续自然进入原版距离管理器，绝不直接生成区块或补发出生点 START 票据。
-        for (ServerLevel level : server.getAllLevels()) {
-            for (long pos : level.getForcedChunks()) {
-                level.getChunkSource().updateChunkForced(new net.minecraft.world.level.ChunkPos(pos), true);
-            }
-        }
+        // 只认中心当前交回的票据。Worker 本地残留的 chunks.dat 不代表本组仍拥有这些列。
+        IdleTicketClient.start(server);
         // Phase 4：主客户端日志上行（规范"主客户端的日志需要发给服务端储存"）
         LogUploader.start(plan.serverConn(), NodeContext.get().playerName());
         LOGGER.info("集成服务端已被组运行时接管: groupId={}", plan.groupId());
@@ -236,14 +229,14 @@ public final class GroupRuntime {
             for (imsng.player_to_player.registry.ChunkKey key : finishingExit.chunks()) {
                 CompoundTag tag = uploads != null
                         ? uploads.latestUnacknowledged(key) : null;
-                // 上一次接管后可能从未加载该块，原版停服 save 不会经过它。
-                // 仅按中心服最终确认的清单补齐未消费的继承快照。
-                if (tag == null) tag = PresyncStore.unconsumed(key);
+                // 未消费的接管区块仍在所有权清单中。中心已持有检查点，未修改时按原路径保留，
+                // 禁止将内存中的旧缓存再次打包成退出时的新写入。
                 if (tag != null) {
                     finalChunks.put(key, tag);
                 }
             }
         }
+        IdleTicketClient.stop(server);
         PresyncStore.clear();
         claimClient = null;
         uploadService = null;
@@ -355,12 +348,24 @@ public final class GroupRuntime {
     private static volatile boolean tickFrozen;
     private static long freezeStartedNanos;
 
+    /** 与解冻互斥，防止 ABORT 已恢复普通上行之后，迟到的尾部任务再次封住队列。 */
+    static synchronized CompletableFuture<Void> pauseUploadsForTransfer(MinecraftServer server, ChunkClaimClient claims) {
+        if (!tickFrozen || server != managedServer || claims != claimClient
+                || uploadService == null || playerUploadService == null)
+            throw new IllegalStateException("预同步冻结已解除或实例已失效");
+        return CompletableFuture.allOf(uploadService.pauseForTransfer(), playerUploadService.pauseForTransfer());
+    }
+
     /** 冻结/解冻被接管集成服务端的世界 tick（任意线程；Mixin 每 tick 一次 volatile 读）。 */
     public static synchronized void setTickFrozen(boolean frozen) {
         if (tickFrozen == frozen) {
             return; // 幂等去噪：失败/中止路径可能重复解冻
         }
         tickFrozen = frozen;
+        if (!frozen) {
+            if (uploadService != null) uploadService.resumeAfterAbort();
+            if (playerUploadService != null) playerUploadService.resumeAfterAbort();
+        }
         if (frozen) freezeStartedNanos = System.nanoTime();
         else if (freezeStartedNanos != 0) {
             LOGGER.info("世界冻结结束: freeze.total_ms={}",
@@ -502,12 +507,16 @@ public final class GroupRuntime {
         }
     }
 
-    /** SERVER_STOPPING：只补抓玩家；区块由停服 save 的 ChunkStorageMixin 增量捕获。 */
+    /** 原版停止时会清理动态加载票据，必须在这里先记录剩余时长。 */
     public static void captureExitStopping(MinecraftServer server) {
+        if (managedServer != server) return;
+        ChunkClaimClient claims = claimClient;
+        if (claims != null) claims.stopPendingLoads();
         ExitManifest manifest = exitManifest;
         if (manifest == null || managedServer != server) {
             return;
         }
+        IdleTicketClient.captureExit(server);
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (manifest.playerIds().contains(player.getUUID())) {
                 exitPlayers.put(player.getUUID(),
@@ -590,7 +599,10 @@ public final class GroupRuntime {
                         new imsng.player_to_player.registry.ChunkKey(
                                 level.dimension().location().toString(),
                                 chunk.getPos().x, chunk.getPos().z);
-                service.begin(key, chunk.isUnsaved(),
+                // 原版地形未变时实体仍会移动、死亡，兴趣点的占用也会发生变化。
+                // FULL 列在最后一次释放时必须提交，不能仅用地形的脏标记决定。
+                service.begin(key, chunk.isUnsaved()
+                                || chunk.getStatus() == net.minecraft.world.level.chunk.ChunkStatus.FULL,
                         () -> captureChunkSnapshot(level, chunk))
                         .whenComplete((ignored, releaseError) -> {
                             if (releaseError != null) {
@@ -633,7 +645,7 @@ public final class GroupRuntime {
                 if (!isManagedLevel(level)) {
                     throw new IllegalStateException("区块所属世界已不再受组运行时接管");
                 }
-                future.complete(ChunkSerializer.write(level, chunk));
+                future.complete(ChunkState.snapshot(level, chunk));
             } catch (Throwable error) {
                 future.completeExceptionally(error);
             }

@@ -55,7 +55,11 @@ public final class RegionFileProbe {
         int index = (key.x() & 31) + (key.z() & 31) * 32;
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
             ByteBuffer location = ByteBuffer.allocate(4);
-            if (channel.size() < 8192 || channel.read(location, index * 4L) != 4) return true;
+            // 1.20.4 第一次读取不存在的区域时也会用 CREATE 打开文件。在首次写入
+            // 或关闭前该文件恰好为零字节，等价于没有任何槽位。非空残缺头仍按损坏处理。
+            long size = channel.size();
+            if (size == 0) return durableDataProbe.test(key);
+            if (size < 8192 || channel.read(location, index * 4L) != 4) return true;
             return location.getInt(0) != 0 || durableDataProbe.test(key);
         } catch (NoSuchFileException missing) {
             return durableDataProbe.test(key);

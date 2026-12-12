@@ -18,6 +18,7 @@ import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlayerDataClientTest {
 
@@ -36,8 +37,22 @@ class PlayerDataClientTest {
 
         assertEquals(-92.0, state.getList("Pos", 6).getDouble(0), 0.0);
         assertEquals(MessageType.PLAYER_DATA_REQUEST, connection.request.type());
+        assertTrue(connection.request.json().get("authoritative").getAsBoolean());
         assertEquals(PLAYER_ID.toString(),
                 connection.request.json().get("playerUuid").getAsString());
+    }
+
+    @Test
+    void rejectsForeignPlayerNbtEvenWithCorrectHeader() throws Exception {
+        JsonObject json = new JsonObject();
+        json.addProperty("exists", true);
+        json.addProperty("playerUuid", PLAYER_ID.toString());
+        CompoundTag state = playerAt(5, 70, 8);
+        state.putUUID("UUID", UUID.randomUUID());
+        var connection = new FakeConnection(CompletableFuture.completedFuture(
+                ControlMessage.of(MessageType.PLAYER_DATA, json, PlayerStateNbt.encode(state))));
+        assertThrows(IOException.class,
+                () -> PlayerDataClient.requestAuthoritative(connection, PLAYER_ID));
     }
 
     @Test

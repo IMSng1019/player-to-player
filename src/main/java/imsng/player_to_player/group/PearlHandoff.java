@@ -8,7 +8,7 @@ import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
-import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -50,6 +50,7 @@ public final class PearlHandoff {
 
     private static final class State {
         boolean busy;
+        boolean verified;
         long retryAt;
         ChunkKey checked;
     }
@@ -69,16 +70,27 @@ public final class PearlHandoff {
         if (state != null && state.busy) {
             return true;
         }
-        UUID incoming = marker(pearl, IN);
-        UUID hop = incoming != null ? incoming : marker(pearl, OUT);
+        UUID outgoing = marker(pearl, OUT);
+        // 原版保存/重载后 IN 可能已经清除，但 HOP 仍在。重载实例首次 tick 必须复核
+        // 路由，避免已消费或已跨入下一组的旧副本再次触发方块碰撞和传送。
+        UUID hop = outgoing != null ? outgoing
+                : state == null || !state.verified ? marker(pearl, HOP) : null;
         if (hop == null) {
             return false;
         }
         ControlConnection conn = GroupRuntime.conn();
         if (conn != null && conn.isOpen() && (state == null || System.nanoTime() - state.retryAt >= 0)) {
             State pending = STATES.computeIfAbsent(pearl, ignored -> new State());
-            requestDecision(pearl, level, conn, pending, hop, incoming != null,
-                    ControlMessage.of(MessageType.PEARL_HANDOFF, envelope("status", pearl.getUUID(), hop)));
+            JsonObject status = envelope("status", pearl.getUUID(), hop);
+            if (outgoing == null) {
+                ChunkKey key = keyOf(pearl, level);
+                status.addProperty("incoming", true);
+                status.addProperty("dimension", key.dimension());
+                status.addProperty("x", key.x());
+                status.addProperty("z", key.z());
+            }
+            requestDecision(pearl, level, conn, pending, hop, outgoing == null,
+                    ControlMessage.of(MessageType.PEARL_HANDOFF, status));
         }
         return true;
     }
@@ -150,16 +162,15 @@ public final class PearlHandoff {
                 return;
             }
             j.addProperty("throwerUuid", member.toString());
-            if (level.getGameRules().getBoolean(GameRules.RULE_ENDER_PEARLS_VANISH_ON_DEATH)) {
-                UUID life = marker(player, LIFE);
-                if (life == null) {
-                    life = UUID.randomUUID();
-                    if (!player.addTag(LIFE + life)) {
-                        return;
-                    }
+            // 飞行期间管理员可能修改死亡消失规则。按死亡时的规则决定是否清除编号。
+            UUID life = marker(player, LIFE);
+            if (life == null) {
+                life = UUID.randomUUID();
+                if (!player.addTag(LIFE + life)) {
+                    return;
                 }
-                j.addProperty("life", life.toString());
             }
+            j.addProperty("life", life.toString());
         } else {
             return;
         }
@@ -203,10 +214,12 @@ public final class PearlHandoff {
                     || !reply.json().getAsJsonPrimitive("handedOff").isBoolean()) {
                 return;
             }
-            if (incoming != reply.json().get("handedOff").getAsBoolean()) {
+            if (JsonUtil.getBoolean(reply.json(), "retired", false)
+                    || incoming != reply.json().get("handedOff").getAsBoolean()) {
                 pearl.discard();
             } else {
                 pearl.removeTag((incoming ? IN : OUT) + hop);
+                state.verified = incoming;
                 state.checked = keyOf(pearl, level);
             }
         }));
@@ -238,12 +251,14 @@ public final class PearlHandoff {
 
     /** 由 WorkerBootstrap 在组服启动时注册，每个 Worker JVM 一次。 */
     public static void register(HandlerRegistry reg) {
-        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
-            // 原版重生会复制命令标签。死亡时清除本次生命编号，防止迟到的落点传送新角色。
-            if (!alive && GroupRuntime.isManagedLevel(newPlayer.serverLevel())) {
-                UUID life = marker(newPlayer, LIFE);
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, damageSource) -> {
+            // 重生会复制命令标签。真正在死亡时清除编号，覆盖死亡画面直接退出再登录。
+            // 允许死亡后保留珍珠时沿用原编号，普通下线及末地返回不改变本次生命。
+            if (entity instanceof ServerPlayer player && GroupRuntime.isManagedLevel(player.serverLevel())
+                    && player.level().getGameRules().getBoolean(GameRules.RULE_ENDER_PEARLS_VANISH_ON_DEATH)) {
+                UUID life = marker(player, LIFE);
                 if (life != null) {
-                    newPlayer.removeTag(LIFE + life);
+                    player.removeTag(LIFE + life);
                 }
             }
         });

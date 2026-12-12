@@ -8,6 +8,9 @@ import imsng.player_to_player.env.EnvironmentScanner;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.runtime.*;
 import imsng.player_to_player.util.JsonUtil;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -37,6 +40,111 @@ import static org.junit.jupiter.api.Assertions.*;
 class MetadataProcessSmokeTest {
     private final Path root = Path.of("build", "metadata-smoke", Long.toString(System.currentTimeMillis())).toAbsolutePath();
     private RuntimeLaunchCommand.DevelopmentSpec development;
+
+    /**
+     * 用原版 chunks.dat 发起无人接管。观察模组只在原版已加载且允许实体 tick 后投放
+     * 掉落物，不能用测试代码先 getChunk 或加票据把接管逻辑的缺陷掩盖掉。
+     */
+    @Test
+    void centerTicksForcedChunkWithoutPlayersAndReturnsItOnRoleRequest() throws Exception {
+        Files.createDirectories(root);
+        development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
+                RuntimeLaunchCommand.DevelopmentSpec.class);
+        Path fixture = createObserverFixture();
+        int controlPort = freePort();
+        Path centerRoot = root.resolve("idle-center");
+        Files.createDirectories(centerRoot.resolve("mods"));
+        Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
+        Files.writeString(centerRoot.resolve("eula.txt"), "eula=true\n");
+        Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=" + freePort()
+                + "\nonline-mode=false\nview-distance=2\nsimulation-distance=2\nmax-tick-time=-1\nlevel-seed=817024\n");
+        Files.createDirectories(centerRoot.resolve("player-to-player"));
+        GlobalConfig config = new GlobalConfig();
+        config.mode = "server";
+        config.controlPort = controlPort;
+        config.serverActsAsRelay = false;
+        config.geekbenchLookupEnabled = false;
+        config.nonEnvironmentPaths.addAll(List.of("metadata-smoke-status.json", "metadata-smoke-status.tmp",
+                "metadata-idle-probe", "console.log"));
+        config.save(centerRoot.resolve("player-to-player/config.json"));
+        Path data = Files.createDirectories(centerRoot.resolve("world/data"));
+        long chunk = ChunkPos.asLong(57, -43);
+        CompoundTag forced = new CompoundTag();
+        forced.putLongArray("Forced", new long[]{chunk});
+        CompoundTag file = new CompoundTag();
+        file.putInt("DataVersion", 3700); // 1.20.4
+        file.put("data", forced);
+        NbtIo.writeCompressed(file, data.resolve("chunks.dat"));
+        Files.writeString(centerRoot.resolve("metadata-idle-probe"), Long.toString(chunk));
+
+        Path log = centerRoot.resolve("console.log");
+        Path status = centerRoot.resolve("metadata-smoke-status.json");
+        Process center = launchCenter(centerRoot);
+        try {
+            waitUntil("中心服接管无人区块并推进原版掉落物", Duration.ofSeconds(150), () -> {
+                if (!center.isAlive()) throw new IllegalStateException("中心提前退出 " + center.exitValue());
+                try {
+                    JsonObject sample = JsonUtil.readFile(status, JsonObject.class);
+                    return sample != null && JsonUtil.getLong(sample, "itemTicks", 0) >= 15
+                            && JsonUtil.getBoolean(sample, "forced", false)
+                            && JsonUtil.getInt(sample, "players", -1) == 0;
+                } catch (IOException busy) {
+                    return false;
+                }
+            });
+            String started = tail(log);
+            assertTrue(started.contains("[idle-start]") || started.contains("中心服已接管无人区块"), started);
+            JsonObject report = JsonUtil.readFile(status, JsonObject.class);
+            EnvironmentPreflightInfo environment = preflight(controlPort);
+            try (WorkerNode joining = new WorkerNode("returning", controlPort, environment, fixture)) {
+                // 建立正式控制会话并请求角色，确认无需游戏客户端也能完成中心交回。
+                joining.reconnect();
+                waitUntil("中心服完成交回", Duration.ofSeconds(90), () -> {
+                    String output = tail(log);
+                    return output.contains("[idle-return]") || output.contains("中心服已交回无人区块");
+                });
+                // 不能仅根据日志判定成功。使用真正的归属、下发路径读回持久化的同一个实体。
+                var query = new JsonObject();
+                query.addProperty("groupId", joining.id.toString());
+                query.addProperty("dimension", "minecraft:overworld");
+                query.addProperty("x", 57);
+                query.addProperty("z", -43);
+                var assigned = joining.remote.request(ControlMessage.of(MessageType.IDLE_TICKETS, query))
+                        .get(15, TimeUnit.SECONDS);
+                assertEquals(MessageType.IDLE_TICKETS, assigned.type());
+                assertFalse(assigned.json().get("retry").getAsBoolean());
+                assertEquals("minecraft:overworld;57;-43", assigned.json().getAsJsonArray("forced").get(0).getAsString());
+                var claim = joining.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, query))
+                        .get(15, TimeUnit.SECONDS);
+                assertTrue(claim.json().get("granted").getAsBoolean());
+                assertTrue(claim.json().get("hasServerData").getAsBoolean());
+                var dataReply = joining.remote.request(ControlMessage.of(MessageType.CHUNK_DATA_REQUEST, query))
+                        .get(15, TimeUnit.SECONDS);
+                assertEquals(MessageType.CHUNK_DATA, dataReply.type());
+                CompoundTag saved = NbtIo.readCompressed(new ByteArrayInputStream(dataReply.binary()),
+                        net.minecraft.nbt.NbtAccounter.create(64L * 1024 * 1024));
+                var state = saved.getCompound("player_to_player:state");
+                assertTrue(state.getCompound("tickets").getBoolean("forced"));
+                var portals = state.getCompound("tickets").getList("portals", 10);
+                assertEquals(1, portals.size());
+                int remaining = portals.getCompound(0).getInt("remaining");
+                assertTrue(remaining > 0 && remaining <= 285);
+                report.addProperty("portalRemaining", remaining);
+                var entities = state.getCompound("entities").getList("Entities", 10);
+                UUID item = UUID.fromString(report.get("itemId").getAsString());
+                assertTrue(entities.stream().map(CompoundTag.class::cast).anyMatch(entity ->
+                        entity.getUUID("UUID").equals(item) && entity.getShort("Age") >= 15));
+                report.addProperty("result", "passed");
+                Files.writeString(root.resolve("idle-result.json"), report.toString(), StandardCharsets.UTF_8);
+            }
+        } catch (Throwable failure) {
+            throw new AssertionError("无人强加载冒烟失败，日志目录 " + root + "\n" + tail(log), failure);
+        } finally {
+            try { center.getOutputStream().write("stop\n".getBytes(StandardCharsets.UTF_8)); center.getOutputStream().flush(); }
+            catch (IOException ignored) { }
+            stopProcess(center);
+        }
+    }
 
     @Test
     void centerAndTwoComputeGroupsConvergeRecoverGapsAndFreezeOnDisconnect() throws Exception {
@@ -474,6 +582,7 @@ class MetadataProcessSmokeTest {
                 package metadatafixture;
                 public final class MetadataObserver implements net.fabricmc.api.ModInitializer {
                     private long samples;
+                    private net.minecraft.world.entity.item.ItemEntity idleItem;
                     public void onInitialize() {
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             try {
@@ -481,6 +590,31 @@ class MetadataProcessSmokeTest {
                                 splitCheckpointProbe(root);
                                 if (server.overworld() == null || ++samples % 5 != 0) return;
                                 var json = new com.google.gson.JsonObject();
+                                var idle = root.resolve("metadata-idle-probe");
+                                if (java.nio.file.Files.isRegularFile(idle)) {
+                                    long key = Long.parseLong(java.nio.file.Files.readString(idle));
+                                    var position = new net.minecraft.world.level.ChunkPos(key);
+                                    var level = server.overworld();
+                                    var block = new net.minecraft.core.BlockPos(position.getMiddleBlockX(), 280,
+                                            position.getMiddleBlockZ());
+                                    json.addProperty("players", server.getPlayerCount());
+                                    json.addProperty("forced", level.getForcedChunks().contains(key));
+                                    if (idleItem == null && level.getChunkSource().getChunkNow(position.x, position.z) != null
+                                            && level.isPositionEntityTicking(block)) {
+                                        var item = new net.minecraft.world.entity.item.ItemEntity(level,
+                                                block.getX() + 0.5, 280, block.getZ() + 0.5,
+                                                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.STONE));
+                                        item.setNoGravity(true);
+                                        if (level.addFreshEntity(item)) {
+                                            idleItem = item;
+                                            // 同一坐标新增原版出口票，确认交回时保留的是运行后的剩余时间。
+                                            level.getChunkSource().addRegionTicket(
+                                                    net.minecraft.server.level.TicketType.PORTAL, position, 3, block);
+                                        }
+                                    }
+                                    if (idleItem != null) json.addProperty("itemId", idleItem.getUUID().toString());
+                                    json.addProperty("itemTicks", idleItem == null ? 0 : idleItem.tickCount);
+                                }
                                 json.addProperty("sample", samples / 5);
                                 json.addProperty("dayTime", server.overworld().getDayTime());
                                 json.addProperty("gameTime", server.overworld().getGameTime());

@@ -143,6 +143,8 @@ public abstract class ServerLevelMixin {
             ci.cancel();
             return;
         }
+        // 独占期间使用原版 ServerLevel.tick，玩家回归时先冻结并交回最后的检查点。
+        if (ctx.isServer() && imsng.player_to_player.server.IdleSimulation.isRunning(self)) return;
         if (ctx.isServer() && (config.suspendWorldTick
                 || imsng.player_to_player.metadata.MetadataService.isAuthorityActive(self.getServer()))) {
             if (!player_to_player$suspendLogged) {

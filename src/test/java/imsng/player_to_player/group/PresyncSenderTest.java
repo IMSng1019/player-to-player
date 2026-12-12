@@ -1,5 +1,8 @@
 package imsng.player_to_player.group;
 
+import com.google.gson.JsonObject;
+import imsng.player_to_player.netproto.ControlMessage;
+import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.p2p.P2PTransport;
 import imsng.player_to_player.p2p.ReliableChannel;
 import imsng.player_to_player.registry.ChunkKey;
@@ -54,8 +57,11 @@ class PresyncSenderTest {
                     PresyncTaps.offer(loaded, tag(loaded, 1));
                 }
             });
-            sender.run();
+            var proof = sender.run();
             var receiver = received.get(5, TimeUnit.SECONDS);
+            assertEquals(proof.tailDigest(), receiver.tailDigest());
+            assertEquals(2, proof.checkpointChunks());
+            assertEquals(Set.of(loaded.asString(), newlyLoaded.asString(), world.playerId), world.checkpoints.keySet());
             var waiting = PresyncStore.awaitPublication(loaded);
             var login = receiver.awaitPlayer(UUID.fromString(world.playerId));
             assertFalse(waiting.isDone());
@@ -63,7 +69,7 @@ class PresyncSenderTest {
             assertTrue(receiver.awaitPlayer(UUID.randomUUID()).isDone());
             assertNull(PresyncStore.take(loaded));
             assertFalse(Files.exists(players.resolve(world.playerId + ".dat")));
-            receiver.commit(Set.of(loaded, newlyLoaded, unknown));
+            receiver.commit(Set.of(loaded, newlyLoaded), proof.tailDigest());
             waiting.join();
             login.join();
 
@@ -76,7 +82,7 @@ class PresyncSenderTest {
     }
 
     @Test
-    void unloadAfterInitialSnapshotStillSendsTheLastSavedRevision() throws Exception {
+    void releasedAfterInitialSnapshotCannotOverwriteNewerCentralVersion() throws Exception {
         ChunkKey key = new ChunkKey("minecraft:overworld", 4, 5);
         ChunkKey occupied = new ChunkKey("minecraft:overworld", -1, -2);
         TestWorld world = new TestWorld();
@@ -91,9 +97,10 @@ class PresyncSenderTest {
                     world.chunks.remove(key);
                 }
             });
-            sender.run();
-            received.get(5, TimeUnit.SECONDS).commit(Set.of(key, occupied));
-            assertEquals(2, PresyncStore.take(key).getInt("revision"));
+            var proof = sender.run();
+            assertFalse(world.checkpoints.containsKey(key.asString()));
+            received.get(5, TimeUnit.SECONDS).commit(Set.of(occupied), proof.tailDigest());
+            assertNull(PresyncStore.take(key));
         }
     }
 
@@ -115,7 +122,7 @@ class PresyncSenderTest {
             var claim = PresyncStore.awaitPublication(key);
             receiver.cancel();
             receiver.cancel();
-            assertThrows(java.io.IOException.class, () -> receiver.commit(Set.of(key)));
+            assertThrows(java.io.IOException.class, () -> receiver.commit(Set.of(key), receiver.tailDigest()));
             assertTrue(login.isCompletedExceptionally());
             claim.join();
             assertEquals("existing", Files.readString(official));
@@ -124,7 +131,6 @@ class PresyncSenderTest {
             }
             assertNull(PresyncStore.take(key));
             assertEquals(Set.of(previous), PresyncStore.includeUnconsumed(Set.of()));
-            PresyncStore.unconsumed(previous).putInt("revision", 99);
             assertEquals(71, PresyncStore.take(previous).getInt("revision"));
         }
     }
@@ -140,7 +146,7 @@ class PresyncSenderTest {
         world.chunks.put(released, tag(released, 7));
         try (Pair pair = new Pair()) {
             var received = receive(pair, world);
-            new PresyncSender(pair.a, world, "time-only", phase -> {
+            var proof = new PresyncSender(pair.a, world, "time-only", phase -> {
                 if ("snapshot_done".equals(phase)) {
                     var after = before.copy();
                     after.putLong("LastUpdate", 712);
@@ -148,11 +154,48 @@ class PresyncSenderTest {
                     world.chunks.remove(released);
                 }
             }).run();
-            received.get(5, TimeUnit.SECONDS).commit(Set.of(key));
+            received.get(5, TimeUnit.SECONDS).commit(Set.of(key), proof.tailDigest());
             assertEquals(700, before.getLong("LastUpdate"), "不能改动原存盘线程的 NBT");
             assertNull(PresyncStore.take(released));
             assertEquals(Set.of(key), PresyncStore.includeUnconsumed(Set.of()));
             assertEquals(712, PresyncStore.take(key).getLong("LastUpdate"));
+        }
+    }
+
+    @Test
+    void checkpointFailureUnfreezesAndCannotAcknowledgeTail() throws Exception {
+        TestWorld world = new TestWorld();
+        ChunkKey key = new ChunkKey("minecraft:overworld", -3, 4);
+        world.chunks.put(key, tag(key, 8));
+        world.rejectCheckpoint = true;
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            var sender = new PresyncSender(pair.a, world, "checkpoint-rejected", phase -> { });
+            assertThrows(Exception.class, sender::run);
+            assertFalse(world.frozen);
+            assertFalse(received.isDone(), "不得在中心拒绝后发送 TAIL_DONE");
+            pair.b.abort();
+            assertThrows(Exception.class, () -> received.get(5, TimeUnit.SECONDS));
+            assertFalse(Files.exists(players.resolve(world.playerId + ".dat")));
+        }
+    }
+
+    @Test
+    void mismatchedDecisionCannotReleaseChunkOrPlayer() throws Exception {
+        var world = new TestWorld();
+        var key = new ChunkKey("minecraft:overworld", 12, 13);
+        world.chunks.put(key, tag(key, 2));
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            new PresyncSender(pair.a, world, "bad-digest", phase -> { }).run();
+            var receiver = received.get(5, TimeUnit.SECONDS);
+            var waiting = PresyncStore.awaitPublication(key);
+            var login = receiver.awaitPlayer(UUID.fromString(world.playerId));
+            assertThrows(java.io.IOException.class, () -> receiver.commit(Set.of(key), "0".repeat(64)));
+            assertTrue(waiting.isCompletedExceptionally());
+            assertTrue(login.isCompletedExceptionally());
+            assertFalse(Files.exists(players.resolve(world.playerId + ".dat")));
+            assertNull(PresyncStore.take(key));
         }
     }
 
@@ -196,9 +239,25 @@ class PresyncSenderTest {
 
     private static final class TestWorld implements PresyncSender.SnapshotSource {
         final Map<ChunkKey, CompoundTag> chunks = new LinkedHashMap<>();
+        final Map<String, byte[]> checkpoints = new LinkedHashMap<>();
         final String playerId = UUID.randomUUID().toString();
         boolean frozen;
+        boolean paused;
+        boolean rejectCheckpoint;
         boolean failFrozenCapture;
+        public CompletableFuture<Void> pauseUploads() {
+            assertTrue(frozen);
+            paused = true;
+            return CompletableFuture.completedFuture(null);
+        }
+        public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
+            assertTrue(paused && frozen);
+            assertEquals(MessageType.MERGE_CHECKPOINT, frame.type());
+            checkpoints.put(frame.json().get("key").getAsString(), frame.binary());
+            JsonObject ack = new JsonObject();
+            ack.addProperty("accepted", !rejectCheckpoint);
+            return CompletableFuture.completedFuture(ControlMessage.of(MessageType.MERGE_CHECKPOINT, ack));
+        }
         public Executor executor() { return Runnable::run; }
         public Set<ChunkKey> claimedChunks() { return Set.copyOf(chunks.keySet()); }
         public CompoundTag captureChunk(ChunkKey key) {

@@ -58,7 +58,11 @@ public final class PresyncStore {
                 for (ChunkKey key : inherited) {
                     CompoundTag latest = chunks.get(key);
                     if (latest == null) PUBLISHED.remove(key);
-                    else PUBLISHED.put(key, latest);
+                    else {
+                        PUBLISHED.put(key, latest);
+                        // 没有玩家靠近的机器也需要继续推进。只有已提交的清单可以主动唤醒。
+                        IdleTicketClient.transferred(key, latest);
+                    }
                 }
                 preparing = null;
                 chunks.clear();
@@ -96,19 +100,9 @@ public final class PresyncStore {
         putBounded(PUBLISHED, key, tag);
     }
 
-    public static CompoundTag take(ChunkKey key) {
-        CompoundTag tag;
-        synchronized (PresyncStore.class) {
-            tag = PUBLISHED.remove(key);
-        }
-        if (tag != null) {
-            // 读取已完成但 FULL holder 还未交付时也可能退出或再次迁移。先登记未确认版本，
-            // 此后主线程新存盘会自然覆盖。上行内部做防御性复制，不能与 DataFixer 共享可变标签。
-            ChunkClaimClient claims = GroupRuntime.claims();
-            ChunkUploadService uploads = GroupRuntime.uploads();
-            if (claims != null && claims.isClaimed(key) && uploads != null) uploads.enqueue(key, tag);
-        }
-        return tag;
+    /** 中心已确认检查点，缓存只读一次。不得将旧接管缓存当成新修改再次上行。 */
+    public static synchronized CompoundTag take(ChunkKey key) {
+        return PUBLISHED.remove(key);
     }
 
     /** 中心服已经移交但 B 尚未实际读取的区块也属于 B，不能在再次迁移或退出时遗漏。 */
@@ -117,12 +111,6 @@ public final class PresyncStore {
         Set<ChunkKey> keys = new HashSet<>(claimed);
         keys.addAll(PUBLISHED.keySet());
         return Set.copyOf(keys);
-    }
-
-    /** 非消费式快照。尾部成功之前仍允许原组恢复，不能提前摘掉其唯一副本。 */
-    static synchronized CompoundTag unconsumed(ChunkKey key) {
-        CompoundTag tag = PUBLISHED.get(key);
-        return tag == null ? null : tag.copy();
     }
 
     public static synchronized int size() {

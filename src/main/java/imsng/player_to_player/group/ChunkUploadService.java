@@ -110,6 +110,9 @@ public final class ChunkUploadService {
      * 由退出事务统一打包。该字段只在 {@link #queue} 锁内读写。
      */
     private boolean exitFrozen;
+    /** 合并尾部建立独立检查点。保留普通队列供 ABORT 恢复，但禁止其穿过冻结边界。 */
+    private boolean transferPaused;
+    private CompletableFuture<ControlMessage> lastRequest;
 
     private volatile boolean shutdown;
 
@@ -183,7 +186,7 @@ public final class ChunkUploadService {
                         oldest.getKey().asString());
                 queue.remove(oldest.getKey());
             }
-            if (!workerRunning && !exitFrozen) {
+            if (!workerRunning && !exitFrozen && !transferPaused) {
                 workerRunning = true;
                 executor.execute(this::drainLoop);
             }
@@ -205,7 +208,7 @@ public final class ChunkUploadService {
             }
             if (candidates.isEmpty()) {
                 synchronized (queue) {
-                    if (queue.isEmpty() || shutdown || exitFrozen) {
+                    if (queue.isEmpty() || shutdown || exitFrozen || transferPaused) {
                         workerRunning = false;
                         return;
                     }
@@ -240,7 +243,7 @@ public final class ChunkUploadService {
     private List<Candidate> collectCandidates() {
         List<Map.Entry<ChunkKey, CompoundTag>> snapshot = new ArrayList<>();
         synchronized (queue) {
-            if (shutdown || exitFrozen || queue.isEmpty()) {
+            if (shutdown || exitFrozen || transferPaused || queue.isEmpty()) {
                 return List.of();
             }
             for (Map.Entry<ChunkKey, CompoundTag> entry : queue.entrySet()) {
@@ -270,7 +273,7 @@ public final class ChunkUploadService {
                     continue;
                 }
                 synchronized (queue) {
-                    if (shutdown || exitFrozen || queue.get(key) != tag) {
+                    if (shutdown || exitFrozen || transferPaused || queue.get(key) != tag) {
                         continue;
                     }
                     result.add(new Candidate(key, tag, gzip,
@@ -297,7 +300,7 @@ public final class ChunkUploadService {
         retryScheduler.accept(() -> {
             synchronized (queue) {
                 if (!workerRunning && !queue.isEmpty()
-                        && !shutdown && !exitFrozen) {
+                        && !shutdown && !exitFrozen && !transferPaused) {
                     workerRunning = true;
                     executor.execute(this::drainLoop);
                 }
@@ -319,11 +322,12 @@ public final class ChunkUploadService {
         json.addProperty("uploadId", uploadId.toString());
         java.util.concurrent.CompletableFuture<ControlMessage> responseFuture;
         synchronized (queue) {
-            if (shutdown || exitFrozen || queue.get(candidate.key()) != candidate.tag()) {
+            if (shutdown || exitFrozen || transferPaused || queue.get(candidate.key()) != candidate.tag()) {
                 return;
             }
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_UPLOAD, json, candidate.gzip()));
+            lastRequest = responseFuture;
         }
         ControlMessage response = responseFuture
                 .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
@@ -385,7 +389,7 @@ public final class ChunkUploadService {
             InFlightBatch pending = new InFlightBatch(
                     outbound, encoded, batchCandidates);
             synchronized (queue) {
-                if (shutdown || exitFrozen) {
+                if (shutdown || exitFrozen || transferPaused) {
                     return;
                 }
                 boolean allCurrent = true;
@@ -413,12 +417,13 @@ public final class ChunkUploadService {
         json.addProperty("sha256", Sha256.hex(pending.encoded()));
         CompletableFuture<ControlMessage> responseFuture;
         synchronized (queue) {
-            if (shutdown || exitFrozen || inFlightBatch != pending) {
+            if (shutdown || exitFrozen || transferPaused || inFlightBatch != pending) {
                 return;
             }
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_BATCH, json, pending.encoded()));
             inFlightBatchRequest = responseFuture;
+            lastRequest = responseFuture;
         }
         ControlMessage response;
         try {
@@ -613,6 +618,27 @@ public final class ChunkUploadService {
     public void freezeForExit() {
         synchronized (queue) {
             exitFrozen = true;
+        }
+    }
+
+    /** 与两条真实 request 入口共用锁。单 worker 至多一个在途请求，等待它结束即可封住旧写者。 */
+    CompletableFuture<Void> pauseForTransfer() {
+        synchronized (queue) {
+            if (shutdown || exitFrozen) throw new IllegalStateException("区块上行已停止，无法开始迁移");
+            transferPaused = true;
+            return lastRequest == null || lastRequest.isDone()
+                    ? CompletableFuture.completedFuture(null) : lastRequest.thenApply(ignored -> null);
+        }
+    }
+
+    void resumeAfterAbort() {
+        synchronized (queue) {
+            if (!transferPaused) return;
+            transferPaused = false;
+            if (!workerRunning && !queue.isEmpty() && !exitFrozen && !shutdown) {
+                workerRunning = true;
+                executor.execute(this::drainLoop);
+            }
         }
     }
 

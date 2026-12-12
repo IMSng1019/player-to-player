@@ -78,6 +78,7 @@ public final class PlayerDataHandlers {
             return;
         }
         byte[] gzipNbt = msg.binary();
+        var authority = groups.primaryAuthority(peer);
         ThreadPools.io().execute(() -> {
             try {
                 if (gzipNbt == null || gzipNbt.length == 0) {
@@ -87,10 +88,13 @@ public final class PlayerDataHandlers {
                 Path dataDir = server.getWorldPath(LevelResource.PLAYER_DATA_DIR);
                 String digest = Sha256.hex(gzipNbt);
                 if (exits == null || !exits.writeRealtimeIfAllowed(conn,
-                        () -> PlayerDataFileStore.withPlayerWriteLock(playerId,
+                        // 合并检查点同样先持组表锁、再写玩家文件。反序会让旧主实时
+                        // 写回和合并各持一把锁等待对方，并可能在接管之后写入旧背包。
+                        () -> groups.withMutationLock(() -> PlayerDataFileStore.withPlayerWriteLock(playerId,
                                 () -> uploadOrder.write(conn, playerId, sequence, digest,
-                                        () -> PlayerUploadOrder.isAuthorized(groups, peer, playerId),
-                                        () -> PlayerDataFileStore.write(dataDir, playerId, gzipNbt))))) {
+                                        () -> authority.getAsBoolean()
+                                                && PlayerUploadOrder.isAuthorized(groups, peer, playerId),
+                                        () -> PlayerDataFileStore.write(dataDir, playerId, gzipNbt)))))) {
                     conn.send(error(msg, "invalid_data",
                             "玩家上行已失去权限、序号冲突、写回失败或退出已冻结"));
                     return;
@@ -121,6 +125,12 @@ public final class PlayerDataHandlers {
             conn.send(error(msg, "not_authorized", "只能请求本人或本组成员的玩家数据"));
             return;
         }
+        if (JsonUtil.getBoolean(msg.json(), "authoritative", false)) {
+            // 正常重连和接管恢复以已发布的存档为准。物理服残留在线实体可能仍是交接
+            // 之前的占位玩家，只有确认从未存盘时才允许以在线初始状态引导首次加入。
+            ThreadPools.io().execute(() -> sendDiskPlayerData(conn, msg, playerId, true));
+            return;
+        }
         // 玩家此刻仍连接物理服时，磁盘文件可能落后于实时位置/背包；必须在
         // 服务器主线程直接序列化在线实体。只有离线时才读取原版 playerdata 文件。
         server.execute(() -> {
@@ -135,16 +145,38 @@ public final class PlayerDataHandlers {
                 }
                 return;
             }
-            ThreadPools.io().execute(() -> sendDiskPlayerData(conn, msg, playerId));
+            ThreadPools.io().execute(() -> sendDiskPlayerData(conn, msg, playerId, false));
         });
     }
 
     private void sendDiskPlayerData(ControlConnection conn, ControlMessage request,
-                                    UUID playerId) {
+                                    UUID playerId, boolean allowFirstJoin) {
         try {
             Path file = server.getWorldPath(LevelResource.PLAYER_DATA_DIR)
                     .resolve(playerId + ".dat");
-            if (!Files.isRegularFile(file)) {
+            if (PlayerDataFileStore.pending(file)) {
+                throw new java.io.IOException("玩家检查点尚未完成，禁止加载旧玩家文件");
+            }
+            if (Files.notExists(file)) {
+                if (allowFirstJoin) {
+                    server.execute(() -> {
+                        try {
+                            ServerPlayer online = server.getPlayerList().getPlayer(playerId);
+                            byte[] initial = online == null ? null : PlayerStateNbt.encode(
+                                    online.saveWithoutId(new CompoundTag()));
+                            ThreadPools.io().execute(() -> {
+                                if (initial != null && Files.notExists(file) && !PlayerDataFileStore.pending(file)) {
+                                    sendPlayerData(conn, request, playerId, initial, "初次加入");
+                                } else {
+                                    sendDiskPlayerData(conn, request, playerId, false);
+                                }
+                            });
+                        } catch (Exception invalid) {
+                            sendReadError(conn, request, playerId, invalid);
+                        }
+                    });
+                    return;
+                }
                 JsonObject out = new JsonObject();
                 out.addProperty("playerUuid", playerId.toString());
                 out.addProperty("exists", false);

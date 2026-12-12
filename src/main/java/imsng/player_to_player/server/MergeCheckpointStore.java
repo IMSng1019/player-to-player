@@ -1,0 +1,91 @@
+package imsng.player_to_player.server;
+
+import imsng.player_to_player.group.PlayerStateNbt;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * 组交接的世界检查点。注册表移交之前，先把源端冻结时的玩家和区块写入同一个 WAL 事务。
+ * 合并最终若取消，这仍是原主在同一时刻的一次有效存盘，不会释放任何区块。
+ * 只有最后的确认标记也写入后才解除玩家写入保护，防止重启不断回放旧玩家背包。
+ */
+public final class MergeCheckpointStore {
+    private final DurableChunkJournal journal;
+    private final Path directory;
+    private final ChunkDataHandlers chunks;
+
+    public MergeCheckpointStore(DurableChunkJournal journal, Path playerDirectory, ChunkDataHandlers chunks) {
+        this.journal = journal;
+        this.directory = playerDirectory;
+        this.chunks = chunks;
+        // 此时尚未接受连接。半写入的 .dat 可以幂等替换，失败则拒绝启动。
+        journal.pendingCheckpointPlayers().forEach((id, players) -> {
+            reserve(id, players);
+            publish(id, players);
+        });
+    }
+
+    /** 上层在持有会话和组归属屏障的情况下调用，区块已走过上行校验。 */
+    public synchronized void apply(ExitCommitPayload payload) {
+        UUID id = payload.manifest().shutdownId();
+        Map<UUID, byte[]> players = payload.playerData();
+        players.forEach((playerId, bytes) -> {
+            try {
+                var player = PlayerStateNbt.decodeValidated(bytes);
+                PlayerStateNbt.verifyIdentity(player, playerId);
+                if (!payload.manifest().chunks().contains(PlayerStateNbt.anchor(player))) {
+                    throw new IllegalArgumentException("玩家所在区块尚未进入检查点");
+                }
+            } catch (IOException e) {
+                throw new IllegalArgumentException("检查点中的玩家存档无效", e);
+            }
+        });
+        // 先重试未成功发布的同一事务。失败期间只封锁这批玩家，其他组仍可存盘。
+        boolean retry = journal.pendingCheckpointPlayers().containsKey(id);
+        if (!retry) reserve(id, players);
+        DurableChunkJournal.AppendResult result;
+        try {
+            result = journal.appendCheckpoint(payload);
+        } catch (RuntimeException e) {
+            if (!retry && !journal.pendingCheckpointPlayers().containsKey(id)) release(id, players);
+            throw e;
+        }
+        if (result.duplicate() && !retry) {
+            release(id, players);
+            return;
+        }
+        publish(id, players);
+        if (chunks != null) chunks.materializeDurableBatch(payload.chunkDeltas());
+    }
+
+    private void reserve(UUID id, Map<UUID, byte[]> players) {
+        HashSet<Path> held = new HashSet<>();
+        for (UUID player : players.keySet()) {
+            Path file = directory.resolve(player + ".dat");
+            if (!PlayerDataFileStore.reserve(file, id)) {
+                held.forEach(acquired -> PlayerDataFileStore.release(acquired, id));
+                throw new IllegalStateException("已有玩家检查点未完成");
+            }
+            held.add(file);
+        }
+    }
+
+    private void publish(UUID id, Map<UUID, byte[]> players) {
+        players.forEach((player, bytes) -> {
+            if (!PlayerDataFileStore.writeCheckpoint(directory, player, bytes, id)) {
+                throw new IllegalStateException("玩家检查点尚未写入，禁止放行合并 " + player);
+            }
+        });
+        journal.markCheckpointApplied(id);
+        release(id, players);
+    }
+
+    private void release(UUID id, Map<UUID, byte[]> players) {
+        players.keySet().forEach(player ->
+                PlayerDataFileStore.release(directory.resolve(player + ".dat"), id));
+    }
+}

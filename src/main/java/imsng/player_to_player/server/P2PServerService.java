@@ -70,6 +70,8 @@ public final class P2PServerService {
 
     private static volatile ControlServer controlServer;
     private static volatile ChunkRegistry chunkRegistry;
+    /** 按世界实例保存的珍珠交接记录，关服时排空写入队列。 */
+    private static volatile PearlHandlers pearlHandlers;
     /** 区块归属变化的批量提示；关闭时清空尚未发送的旧世界事件。 */
     private static volatile OwnershipChangeBroadcaster ownershipChanges;
     private static volatile DurableChunkJournal durableChunkJournal;
@@ -195,13 +197,15 @@ public final class P2PServerService {
         // 返回的写回接口交给 RegistryHandlers 处理 CHUNK_RELEASE 携带的最终数据
         ChunkDataHandlers chunkData = ChunkDataHandlers.register(
                 control, server, registry, durableJournal);
+        MergeCheckpointStore checkpoints = new MergeCheckpointStore(durableJournal,
+                server.getWorldPath(LevelResource.PLAYER_DATA_DIR), chunkData);
         chunkData.materializeRecovered();
         ComputeHandlers.register(control, computes);
         LogCollector.register(control, paths.logsDir());
         P2PBrokerHandlers.register(control, config);
         // 合并/分离协调器（Phase 3）：MERGE_REQUEST/PROGRESS + SPLIT_REQUEST
         MergeCoordinator merges = MergeCoordinator.register(
-                control, config, registry, groups, computes, players, permissions, chunkData);
+                control, config, registry, groups, computes, players, permissions, chunkData, checkpoints::apply);
         PrimaryExitHandoff exitHandoff = new PrimaryExitHandoff(config, groups, computes, players,
                 HelloHandler::connectionOf, permissions::push, merges::queueFollowers);
         merges.setExitHandoffGate(exitHandoff::isExiting);
@@ -397,7 +401,8 @@ public final class P2PServerService {
         // 区块归属预检），再分组广播执行；CHAT_RELAY 全网分发。
         CommandChatHandlers.register(control, server, groups, players, registry, permissions);
         // 末影珍珠交接路由（Phase 4）：PEARL_HANDOFF 转发目标组 / PEARL_LANDED 回程抛出者组
-        PearlHandlers.register(control, groups, registry);
+        PearlHandlers pearls = PearlHandlers.register(control, groups, registry,
+                paths.registryDir(), java.util.UUID.fromString(worldMarker.instanceId));
 
         // e. 断连清理：按 peerId 清玩家表/算力表/组表/在线映射，并释放其组的全部区块占用。
         //    Phase 1/2 约定 groupId == 主客户端 clientId（NodeContext.groupId 注释同款约定），
@@ -481,6 +486,7 @@ public final class P2PServerService {
                 }
             });
         });
+        IdleSimulation.start(server, control, registry, players, groups, durableJournal, chunkData);
         control.start();
 
         // f. 兼任中转：未指定外部中转地址且配置允许时，在本进程再起一个中转端口
@@ -509,6 +515,7 @@ public final class P2PServerService {
 
         // 全部组件就绪后统一发布（volatile 写），stop() 据此收尾
         chunkRegistry = registry;
+        pearlHandlers = pearls;
         ownershipChanges = ownershipBroadcaster;
         durableChunkJournal = durableJournal;
         playerTable = players;
@@ -608,6 +615,12 @@ public final class P2PServerService {
         controlServer = null;
         if (control != null) {
             control.stop();
+        }
+        IdleSimulation.stop();
+        PearlHandlers pearls = pearlHandlers;
+        pearlHandlers = null;
+        if (pearls != null) {
+            pearls.close();
         }
 
         EnvironmentSnapshotManager snapshots = environmentSnapshots;

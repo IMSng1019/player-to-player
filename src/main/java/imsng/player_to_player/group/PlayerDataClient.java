@@ -32,6 +32,8 @@ public final class PlayerDataClient {
 
         JsonObject requestJson = new JsonObject();
         requestJson.addProperty("playerUuid", playerId.toString());
+        // 冷启动、跨组登录均应取得最近已提交的玩家版本。中心登录占位实体可能仍是旧背包。
+        requestJson.addProperty("authoritative", true);
         ControlMessage response;
         try {
             response = conn.request(ControlMessage.of(
@@ -47,12 +49,17 @@ public final class PlayerDataClient {
         if (response.type() != MessageType.PLAYER_DATA) {
             throw new IOException("物理服务器拒绝玩家数据请求: " + response.type());
         }
+        if (response.json().has("playerUuid")
+                && !playerId.toString().equals(JsonUtil.getString(response.json(), "playerUuid", "")))
+            throw new IOException("物理服务器玩家数据响应身份不匹配");
         if (!JsonUtil.getBoolean(response.json(), "exists", false)) {
             throw new IOException("物理服务器没有该玩家的权威数据");
         }
         if (response.binary().length == 0) {
             throw new IOException("物理服务器返回的玩家数据为空");
         }
-        return PlayerStateNbt.decodeValidated(response.binary());
+        CompoundTag tag = PlayerStateNbt.decodeValidated(response.binary());
+        PlayerStateNbt.verifyIdentity(tag, playerId);
+        return tag;
     }
 }

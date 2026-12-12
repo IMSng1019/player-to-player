@@ -56,6 +56,10 @@ public final class DurableChunkJournal implements AutoCloseable {
     private static final int RECORD_EXIT_PART = 3;
     /** 分段退出事务的原子终结标记。 */
     private static final int RECORD_EXIT_MARKER = 4;
+    // 合并只记录冻结时的世界状态，不承担退出或释放 ownership 的语义。数据片沿用同一
+    // 编码，终结标记明确区分。玩家正式文件全部刷盘后再写入独立的完成标记。
+    private static final int RECORD_CHECKPOINT = 5;
+    private static final int RECORD_PLAYERS_APPLIED = 6;
     private static final int EXIT_FRAGMENT_VERSION = 1;
     private static final int DIGEST_BYTES = 32;
     private static final int TYPED_RECORD_HEADER_BYTES =
@@ -250,6 +254,10 @@ public final class DurableChunkJournal implements AutoCloseable {
     private final Object lock = new Object();
     private final Map<BatchKey, SeenBatch> seenBatches = new HashMap<>();
     private final Map<UUID, ExitCommitEntry> exitCommits = new HashMap<>();
+    private record Checkpoint(long epoch, String digest) { }
+    private final Map<UUID, Checkpoint> checkpoints = new HashMap<>();
+    // 只有待物化的玩家需要额外保留。已完成的检查点仅留摘要，避免每轮合并常驻整份快照。
+    private final Map<UUID, Map<UUID, byte[]>> pendingPlayers = new HashMap<>();
     private final Map<ChunkKey, Entry> latest = new HashMap<>();
     private final AtomicLong nextEpoch = new AtomicLong(1);
     private final ForceObserver forceObserver;
@@ -338,6 +346,14 @@ public final class DurableChunkJournal implements AutoCloseable {
      * 相同 shutdownId 只能逐字节重放同一载荷；内容变化代表事务身份误用，必须拒绝。
      */
     public AppendResult appendExitCommit(ExitCommitPayload payload) {
+        return appendComposite(payload, false);
+    }
+
+    AppendResult appendCheckpoint(ExitCommitPayload payload) {
+        return appendComposite(payload, true);
+    }
+
+    private AppendResult appendComposite(ExitCommitPayload payload, boolean checkpoint) {
         Objects.requireNonNull(payload, "payload");
         // playerData() 只做一次深复制；两遍稳定编码（先摘要计数、再分段写入）复用
         // 同一不可变视图，避免玩家数较多时重复复制整张载荷表。
@@ -347,7 +363,17 @@ public final class DurableChunkJournal implements AutoCloseable {
         UUID shutdownId = payload.manifest().shutdownId();
         synchronized (lock) {
             ensureOpen();
-            ExitCommitEntry old = exitCommits.get(shutdownId);
+            if (checkpoint) {
+                Checkpoint existing = checkpoints.get(shutdownId);
+                if (existing != null) {
+                    if (!existing.digest().equals(digest)) {
+                        throw new IllegalArgumentException("合并编号已经绑定不同的世界检查点");
+                    }
+                    return new AppendResult(existing.epoch(), true,
+                            payload.chunkDeltas().size(), descriptor.bytes());
+                }
+            }
+            ExitCommitEntry old = checkpoint ? null : exitCommits.get(shutdownId);
             if (old != null) {
                 if (!old.sha256().equals(digest)) {
                     throw new IllegalArgumentException(
@@ -373,7 +399,8 @@ public final class DurableChunkJournal implements AutoCloseable {
                     byte[] marker = encodeExitMarker(
                             shutdownId, parts.partCount(), descriptor.bytes(), digest);
                     byte[] markerRecord = encodeTypedRecord(
-                            RECORD_EXIT_MARKER, payload.manifest().groupId(), epoch,
+                            checkpoint ? RECORD_CHECKPOINT : RECORD_EXIT_MARKER,
+                            payload.manifest().groupId(), epoch,
                             Sha256.hex(marker), marker);
                     if (markerRecord.length - Integer.BYTES > MAX_RECORD_BYTES) {
                         throw new IOException("退出 WAL 终结标记超过记录上限");
@@ -391,7 +418,8 @@ public final class DurableChunkJournal implements AutoCloseable {
                 // 由重启恢复截断半条尾记录后再接受客户端无限重放。
                 throw new IllegalStateException("追加退出复合耐久记录失败", e);
             }
-            applyExitCommit(epoch, payload, digest);
+            if (checkpoint) applyCheckpoint(epoch, payload, digest);
+            else applyExitCommit(epoch, payload, digest);
             forceObserver.onForced(System.nanoTime() - started, epoch,
                     payload.chunkDeltas().size());
             return new AppendResult(epoch, false,
@@ -576,7 +604,17 @@ public final class DurableChunkJournal implements AutoCloseable {
                 nextEpoch.updateAndGet(value -> Math.max(value, epoch + 1));
                 return true;
             }
-            if (recordType == RECORD_EXIT_MARKER) {
+            if (recordType == RECORD_PLAYERS_APPLIED) {
+                exitRecovery.discardBeforeNonPart();
+                Checkpoint checkpoint = checkpoints.get(owner);
+                if (checkpoint == null || epoch != checkpoint.epoch()
+                        || !MessageDigest.isEqual(payload, hexToBytes(checkpoint.digest()))) {
+                    return false;
+                }
+                pendingPlayers.remove(owner);
+                return true;
+            }
+            if (recordType == RECORD_EXIT_MARKER || recordType == RECORD_CHECKPOINT) {
                 ExitMarker marker = decodeExitMarker(payload);
                 ExitRecoveryKey key = new ExitRecoveryKey(
                         owner, marker.shutdownId(), epoch);
@@ -588,6 +626,12 @@ public final class DurableChunkJournal implements AutoCloseable {
                     return false;
                 }
                 nextEpoch.updateAndGet(value -> Math.max(value, epoch + 1));
+                if (recordType == RECORD_CHECKPOINT) {
+                    Checkpoint old = checkpoints.get(marker.shutdownId());
+                    if (old != null) return old.digest().equals(marker.payloadSha256());
+                    applyCheckpoint(epoch, exitPayload, marker.payloadSha256());
+                    return true;
+                }
                 return recoverExitCommit(
                         epoch, exitPayload, marker.payloadSha256());
             }
@@ -634,26 +678,103 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
+    // 与最新索引一起发布变化。只保留每个坐标最后的不可变 Entry 引用，避免在存盘锁内
+    // 反复解压大型 NBT。原版强加载和传送门索引可由日志恢复，无需再维护第二份持久化文件。
+    private final Map<ChunkKey, Entry> ticketChanges = new HashMap<>();
+
+    Map<ChunkKey, Entry> drainTicketChanges() {
+        synchronized (ticketChanges) {
+            if (ticketChanges.isEmpty()) return Map.of();
+            Map<ChunkKey, Entry> pending = new HashMap<>(ticketChanges);
+            ticketChanges.clear();
+            return pending;
+        }
+    }
+
+    boolean hasTicketChanges() {
+        synchronized (ticketChanges) {
+            return !ticketChanges.isEmpty();
+        }
+    }
+
+    private void publishLatest(Entry entry) {
+        latest.put(entry.key(), entry);
+        synchronized (ticketChanges) {
+            ticketChanges.put(entry.key(), entry);
+        }
+    }
+
     private void applyToIndex(UUID owner, long epoch, ChunkDeltaBatch batch) {
         for (ChunkDelta delta : batch.deltas()) {
             Entry old = latest.get(delta.key());
             if (old == null || epoch >= old.durableEpoch()) {
-                latest.put(delta.key(), new Entry(owner, delta.key(), delta.version(), epoch,
+                publishLatest(new Entry(owner, delta.key(), delta.version(), epoch,
                         delta.payload(), delta.sha256()));
             }
         }
     }
 
-    private void applyExitCommit(long epoch, ExitCommitPayload payload,
-                                 String digest) {
+    private void indexCompositeChunks(long epoch, ExitCommitPayload payload) {
         for (ChunkDelta delta : payload.chunkDeltas()) {
             Entry old = latest.get(delta.key());
             if (old == null || epoch >= old.durableEpoch()) {
-                latest.put(delta.key(), new Entry(
+                publishLatest(new Entry(
                         payload.manifest().groupId(), delta.key(), delta.version(), epoch,
                         delta.payload(), delta.sha256()));
             }
         }
+    }
+
+    private void applyCheckpoint(long epoch, ExitCommitPayload payload, String digest) {
+        UUID id = payload.manifest().shutdownId();
+        indexCompositeChunks(epoch, payload);
+        checkpoints.put(id, new Checkpoint(epoch, digest));
+        pendingPlayers.put(id, payload.playerData());
+    }
+
+    /** 调用者只拿到副本。正常情况下启动时最多只有上次崩溃尚未正式写回的玩家。 */
+    Map<UUID, Map<UUID, byte[]>> pendingCheckpointPlayers() {
+        synchronized (lock) {
+            Map<UUID, Map<UUID, byte[]>> result = new HashMap<>();
+            pendingPlayers.forEach((id, players) -> {
+                Map<UUID, byte[]> copied = new HashMap<>();
+                players.forEach((player, bytes) -> copied.put(player, bytes.clone()));
+                result.put(id, Map.copyOf(copied));
+            });
+            return Map.copyOf(result);
+        }
+    }
+
+    /** 与正式玩家文件共用提交顺序，只有本标记耐久后，才可恢复玩家的常规上行。 */
+    void markCheckpointApplied(UUID id) {
+        synchronized (lock) {
+            ensureOpen();
+            Checkpoint checkpoint = checkpoints.get(id);
+            if (checkpoint == null) throw new IllegalArgumentException("检查点不存在");
+            if (!pendingPlayers.containsKey(id)) return;
+            byte[] payload = hexToBytes(checkpoint.digest());
+            byte[] record = encodeTypedRecord(RECORD_PLAYERS_APPLIED, id, checkpoint.epoch(),
+                    Sha256.hex(payload), payload);
+            try (FileChannel channel = FileChannel.open(wal, StandardOpenOption.WRITE,
+                    StandardOpenOption.APPEND)) {
+                long offset = channel.size();
+                try {
+                    writeFully(channel, record);
+                    channel.force(true);
+                } catch (IOException | RuntimeException failure) {
+                    rollbackUnacknowledged(channel, offset, failure);
+                    throw failure;
+                }
+            } catch (IOException failure) {
+                throw new IllegalStateException("无法确认检查点玩家文件已持久化", failure);
+            }
+            pendingPlayers.remove(id);
+        }
+    }
+
+    private void applyExitCommit(long epoch, ExitCommitPayload payload,
+                                 String digest) {
+        indexCompositeChunks(epoch, payload);
         exitCommits.put(payload.manifest().shutdownId(),
                 new ExitCommitEntry(epoch, payload, digest));
     }

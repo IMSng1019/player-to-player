@@ -395,6 +395,32 @@ class SplitMonitorProcessSmokeTest {
                     private boolean sourceReload;
                     private boolean sourceResumed;
                     private boolean followerOnly;
+                    private static final java.util.UUID CART = java.util.UUID.fromString("705aafc4-74d3-4b7d-bc52-1a3124cb0811");
+                    private static final net.minecraft.core.BlockPos JOB =
+                            new net.minecraft.core.BlockPos(INITIAL_X * 16 + 3, 140, INITIAL_Z * 16 + 3);
+                    private boolean seeded;
+                    private void prepareTransfer(net.minecraft.server.level.ServerLevel level) {
+                        var cart = new net.minecraft.world.entity.vehicle.MinecartChest(level,
+                                JOB.getX() + 1.5, JOB.getY() + 1.0, JOB.getZ() + 0.5);
+                        cart.setUUID(CART);
+                        cart.setNoGravity(true);
+                        cart.setItem(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 7));
+                        if (!level.addFreshEntity(cart)) throw new IllegalStateException("无法生成交接矿车");
+                        level.setBlockAndUpdate(JOB, net.minecraft.world.level.block.Blocks.COMPOSTER.defaultBlockState());
+                        seeded = true;
+                    }
+                    private void verifyTransfer(net.minecraft.server.level.ServerLevel level) {
+                        if (!(level.getEntity(CART) instanceof net.minecraft.world.entity.vehicle.MinecartChest cart)
+                                || !cart.getItem(0).is(net.minecraft.world.item.Items.DIAMOND)
+                                || cart.getItem(0).getCount() != 7)
+                            throw new IllegalStateException("矿车身份或物品不符 follower=" + followerOnly
+                                    + " cart=" + level.getEntity(CART) + " data="
+                                    + (level.getEntity(CART) == null ? "missing" :
+                                    level.getEntity(CART).saveWithoutId(new net.minecraft.nbt.CompoundTag())));
+                        var poi = level.getPoiManager();
+                        if (poi.getType(JOB).isEmpty() || poi.getFreeTickets(JOB) != 0)
+                            throw new IllegalStateException("工作站丢失或已占用的票据被重置");
+                    }
                     private boolean fullReadyWritten;
                     private long created;
                     private long lastDiagnostics;
@@ -492,14 +518,26 @@ class SplitMonitorProcessSmokeTest {
                                 }
                                 if (followerOnly && stableClaimTicks >= 40 && claims > 0
                                         && server.overworld().getChunkSource().getChunkNow(INITIAL_X, INITIAL_Z) != null) {
+                                    if (!server.overworld().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(JOB).toLong())) return;
                                     try {
                                         verifyPlayer(host, INITIAL_X, INITIAL_Z, 23);
+                                        verifyTransfer(server.overworld());
                                         java.nio.file.Files.writeString(working.resolve("split-probe-follower-ready"), "ready");
                                     } catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
                                 }
                                 if (REAL_CHUNKS && !moved && stableClaimTicks >= 10
                                         && server.overworld().getChunkSource().getChunkNow(INITIAL_X, INITIAL_Z) != null
                                         && System.currentTimeMillis() - created >= 3000) {
+                                    if (MOVE_HOST) {
+                                        // FULL holder 可能先于原版实体索引完成。两端都等到该列确已可见。
+                                        if (!server.overworld().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(JOB).toLong())) return;
+                                        if (!seeded) { prepareTransfer(server.overworld()); return; }
+                                        var poi = server.overworld().getPoiManager();
+                                        if (poi.getType(JOB).isEmpty()) return;
+                                        if (poi.take(type -> true, (type, pos) -> pos.equals(JOB), JOB, 1).isEmpty())
+                                            throw new IllegalStateException("工作站票据未被成功占用");
+                                        verifyTransfer(server.overworld());
+                                    }
                                     moved = true;
                                     var mover = MOVE_HOST ? host : departing;
                                     mover.teleportTo(server.overworld(), DESTINATION_X * 16.0 + 8, 100,

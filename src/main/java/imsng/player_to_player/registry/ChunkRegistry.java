@@ -53,8 +53,8 @@ public final class ChunkRegistry {
     }
 
     /**
-     * 申请结果。granted=false 时 blockingChunk/blockingGroup 说明拒绝原因
-     * （哪个区块被哪个组占着 —— 客户端据此决定对该组发起预连接，规范"预连接"入口）；
+     * 申请结果。granted=false 时 blockingChunk/blockingGroup 指向阻塞本次申请的组，
+     * 两者均为空表示中心正在交还模拟权，客户端只应重试，不能发起预连接；
      * granted=true 时 hasServerData 指示该区块走服务端数据还是种子生成。
      */
     public record ClaimResult(boolean granted, ChunkKey blockingChunk, UUID blockingGroup,
@@ -66,6 +66,14 @@ public final class ChunkRegistry {
 
         static ClaimResult rejected(ChunkKey blockingChunk, UUID blockingGroup) {
             return new ClaimResult(false, blockingChunk, blockingGroup, false);
+        }
+
+        static ClaimResult retryAfterIdle() {
+            return new ClaimResult(false, null, null, false);
+        }
+
+        public boolean retryOnly() {
+            return !granted && blockingGroup == null;
         }
     }
 
@@ -80,6 +88,8 @@ public final class ChunkRegistry {
      * 与对应 ownership 删除共用一条 {@link RegistryMutationJournal} 记录。
      */
     private final Map<UUID, ChunkReleaseReceipt> releaseReceipts = new HashMap<>();
+    /** 只保存合并决定，不由查询恢复所有权；实际写者每次都必须重新取得授权。 */
+    private final Map<UUID, MergeDecision> mergeDecisions = new HashMap<>();
 
     /** 普通断连实际释放的完整 ownership 清单；只用于同客户端退出重连恢复。 */
     private final Map<UUID, DisconnectClaimRecovery> disconnectRecoveries =
@@ -91,6 +101,10 @@ public final class ChunkRegistry {
 
     /** 写路径互斥锁：五格检查 + 登记必须是不可分割的整体。 */
     private final Object claimLock = new Object();
+
+    /** 状态迁移一律在 claimLock 内执行；物理服主线程轮询停止请求无需等待注册表刷盘。 */
+    private enum IdleState { INACTIVE, RUNNING, DRAINING }
+    private volatile IdleState idleState = IdleState.INACTIVE;
 
     /** 后端全量快照保存互斥；防旧快照后完成并覆盖更新的退出事务状态。 */
     private final Object persistLock = new Object();
@@ -152,12 +166,67 @@ public final class ChunkRegistry {
 
     // ------------------------------------------------------------ 申请与释放
 
+    /**
+     * 物理服主线程确认无人后申请全世界独占模拟权。即使最后一个区块已经释放，
+     * 待退出清单或分离预约仍可能恢复旧写者，所以必须与申请、退出、分离共用写锁。
+     * 不把物理服伪装成玩家组，避免登记可被其他客户端请求合并的虚假归属。
+     */
+    public boolean beginIdleSimulation() {
+        synchronized (claimLock) {
+            if (idleState != IdleState.INACTIVE || !claims.isEmpty() || !exitFrozenGroups.isEmpty()
+                    || !recoveryReservations.isEmpty() || !splitReservations.isEmpty()) return false;
+            idleState = IdleState.RUNNING;
+            return true;
+        }
+    }
+
+    /** 第一次合法申请即置位，物理服完成停机、刷盘、释放区块前一直保持独占。 */
+    public boolean idleRequestedStop() {
+        return idleState == IdleState.DRAINING;
+    }
+
+    /**
+     * 在物理服首次写入相应区块之前，使涉及它们的旧断连凭证耐久失效。凭证代表一份
+     * 完整退出清单，因此命中任意一格都要作废整份，未触及的其他组仍能恢复退出。
+     * 失败时不得继续写入；已落盘的作废记录可安全重试，排空期间同样允许补做。
+     */
+    public void invalidateIdleClaims(Collection<ChunkKey> keys) {
+        synchronized (claimLock) {
+            if (idleState == IdleState.INACTIVE) {
+                throw new IllegalStateException("中心未取得独占模拟权，不能作废断连凭证");
+            }
+            for (ChunkKey key : keys) {
+                Set<UUID> owners = recoveryGroups.get(key);
+                if (owners == null) continue;
+                for (UUID previous : Set.copyOf(owners)) {
+                    if (!discardDisconnectRecoveryDurably(previous)) {
+                        throw new IllegalStateException("断连凭证仍受退出保护，不能覆盖 " + key.asString());
+                    }
+                }
+            }
+        }
+    }
+
+    /** 仅由取得独占权的物理服主线程在存档可供下一位写者读取后调用。 */
+    public void endIdleSimulation() {
+        synchronized (claimLock) {
+            idleState = IdleState.INACTIVE;
+        }
+    }
+
+    /** 锁内请求交还独占权。排空阶段继续拒绝写者，不能因已收到停止请求而提前放行。 */
+    private boolean requestIdleStopLocked() {
+        if (idleState == IdleState.INACTIVE) return false;
+        idleState = IdleState.DRAINING;
+        return true;
+    }
+
     public boolean reserveSplit(UUID splitId, UUID source, List<SplitRegion> regions) {
         if (splitId == null || source == null || regions == null
                 || regions.isEmpty() || regions.size() > 64) return false;
         List<SplitRegion> immutable = List.copyOf(regions);
         synchronized (claimLock) {
-            if (exitFrozenGroups.contains(source)) return false;
+            if (exitFrozenGroups.contains(source) || requestIdleStopLocked()) return false;
             SplitReservation previous = splitReservations.get(splitId);
             if (previous != null) {
                 return previous.source().equals(source) && previous.regions().equals(immutable);
@@ -222,6 +291,7 @@ public final class ChunkRegistry {
             if (!authorized.getAsBoolean() || exitFrozenGroups.contains(groupId)) {
                 return ClaimResult.rejected(key, groupId);
             }
+            if (requestIdleStopLocked()) return ClaimResult.retryAfterIdle();
             ClaimInfo currentOwner = claims.get(key);
             // 旧 grant ACK 可能丢失：源端需要用幂等重试确认仍持有的占用，
             // 然后才能提交无实体化区块的取消释放。预约只拒绝新增占用。
@@ -528,6 +598,8 @@ public final class ChunkRegistry {
             return Set.of();
         }
         synchronized (claimLock) {
+            // 断连回调需要登记空组的清理屏障，不能因中心正模拟而跳过清理。
+            requestIdleStopLocked();
             exitFrozenGroups.add(groupId);
             return java.util.Set.copyOf(claimsOf(groupId));
         }
@@ -554,6 +626,9 @@ public final class ChunkRegistry {
             throw new IllegalArgumentException("冻结退出清单所需参数不完整");
         }
         synchronized (claimLock) {
+            if (requestIdleStopLocked()) {
+                throw new IllegalStateException("中心正在交还模拟权，请稍后重试退出");
+            }
             if (recoverOrphan) {
                 DisconnectClaimRecovery recovery = disconnectRecoveries.get(groupId);
                 if (recovery == null) {
@@ -611,6 +686,9 @@ public final class ChunkRegistry {
         }
         synchronized (persistLock) {
             synchronized (claimLock) {
+                if (requestIdleStopLocked()) {
+                    throw new IllegalStateException("中心尚未交还模拟权，不能恢复退出占用");
+                }
                 for (ChunkKey key : manifestChunks) {
                     ClaimInfo existing = claims.get(key);
                     if (existing != null && !groupId.equals(existing.groupId())) {
@@ -725,7 +803,7 @@ public final class ChunkRegistry {
                 return 0;
             }
             List<ChunkKey> moving = claimsOf(from);
-            migrateLocked(from, to, moving);
+            migrateLocked(from, to, moving, null);
             migrated = moving.size();
         }
         if (migrated > 0) {
@@ -740,12 +818,17 @@ public final class ChunkRegistry {
      * 断线冻结、退出预约和角色重分配。正常的零区块组也可以合并，冲突则明确返回 null。
      * prepareCommit 只构造并校验报文，绝不能在落盘前把它发给客户端。
      */
-    public GroupTable.GroupInfo finishMerge(UUID source, UUID target, GroupTable groups,
+    public GroupTable.GroupInfo finishMerge(MergeDecision decision, GroupTable groups,
                                             Set<UUID> preparedSource, Predicate<UUID> unavailable,
                                             BiConsumer<Set<UUID>, List<ChunkKey>> prepareCommit) {
+        UUID source = decision.sourceId();
+        UUID target = decision.targetId();
         GroupTable.GroupInfo result;
         List<ChunkKey> moving;
         synchronized (claimLock) {
+            MergeDecision planned = mergeDecisions.get(decision.mergeId());
+            if (decision.state() != MergeDecision.State.COMMITTED || !decision.samePlan(planned)
+                    || planned.state() != MergeDecision.State.PENDING) return null;
             if (source.equals(target) || isExitFrozen(source) || isExitFrozen(target)
                     || splitReservations.values().stream().anyMatch(reservation ->
                             source.equals(reservation.source()) || target.equals(reservation.source()))) {
@@ -754,7 +837,7 @@ public final class ChunkRegistry {
             moving = List.copyOf(claimsOf(source));
             result = groups.mergeIntoPrimary(source, target, preparedSource, unavailable, members -> {
                 prepareCommit.accept(members, moving);
-                migrateLocked(source, target, moving);
+                migrateLocked(source, target, moving, decision);
             });
         }
         if (result != null && !moving.isEmpty()) notifyOwnershipChanged(source);
@@ -762,14 +845,45 @@ public final class ChunkRegistry {
     }
 
     /** 先构造完整新视图，再 force 一条整组迁移日志，最后一次性发布给无锁查询方。 */
-    private void migrateLocked(UUID from, UUID to, List<ChunkKey> moving) {
-        if (moving.isEmpty()) return;
-        Map<ChunkKey, ClaimInfo> updated = new ConcurrentHashMap<>(claims);
+    private void migrateLocked(UUID from, UUID to, List<ChunkKey> moving, MergeDecision decision) {
+        if (moving.isEmpty() && decision == null) return;
+        Map<ChunkKey, ClaimInfo> updated = moving.isEmpty() ? claims : new ConcurrentHashMap<>(claims);
         ClaimInfo next = new ClaimInfo(to, System.currentTimeMillis());
         for (ChunkKey key : moving) updated.put(key, next);
-        journal.appendMigrateGroup(from, to);
+        if (decision == null) journal.appendMigrateGroup(from, to);
+        else {
+            journal.appendMerge(decision);
+            mergeDecisions.put(decision.mergeId(), decision);
+        }
         claims = updated;
         markDirtyLocked();
+    }
+
+    /** 发出计划前先登记。重启后没有仍然有效的旧连接，所有未决计划一律撤销。 */
+    public void beginMerge(MergeDecision plan) {
+        synchronized (claimLock) {
+            if (plan.state() != MergeDecision.State.PENDING || mergeDecisions.containsKey(plan.mergeId())) {
+                throw new IllegalStateException("合并编号无效或重复");
+            }
+            journal.appendMerge(plan);
+            mergeDecisions.put(plan.mergeId(), plan);
+            markDirtyLocked();
+        }
+    }
+
+    public void abortMerge(UUID id) {
+        synchronized (claimLock) {
+            MergeDecision plan = mergeDecisions.get(id);
+            if (plan == null || plan.state() != MergeDecision.State.PENDING) return;
+            MergeDecision aborted = plan.abort();
+            journal.appendMerge(aborted);
+            mergeDecisions.put(id, aborted);
+            markDirtyLocked();
+        }
+    }
+
+    public MergeDecision mergeDecision(UUID id) {
+        synchronized (claimLock) { return mergeDecisions.get(id); }
     }
 
     /**
@@ -832,6 +946,16 @@ public final class ChunkRegistry {
         return info != null ? info.groupId() : null;
     }
 
+    /**
+     * 固定暂存开始时的这一次授权。即使同一主在提交前释放又重新取得同一坐标，
+     * 原快照也已过时；只比较 UUID 会漏掉这一轮重新分配。
+     */
+    public BooleanSupplier claimAuthority(ChunkKey key, UUID group) {
+        ClaimInfo granted = claims.get(key);
+        return () -> granted != null && granted.groupId().equals(group)
+                && claims.get(key) == granted && !isExitFrozen(group);
+    }
+
     /** 该区块在服务端存档中是否已有数据（探测器委托）。 */
     public boolean hasServerData(ChunkKey key) {
         return probe != null && probe.hasServerData(key);
@@ -849,7 +973,7 @@ public final class ChunkRegistry {
                 journal.loadAuxiliaryState();
         RegistryMutationJournal.ReplayState recovered = journal.replayState(
                 store.load(), auxiliary.releaseReceipts(),
-                auxiliary.disconnectRecoveries());
+                auxiliary.disconnectRecoveries(), auxiliary.decisions());
         Map<ChunkKey, UUID> loaded = recovered.claims();
         long now = System.currentTimeMillis();
         synchronized (claimLock) {
@@ -858,6 +982,10 @@ public final class ChunkRegistry {
             }
             releaseReceipts.putAll(recovered.releaseReceipts());
             recovered.disconnectRecoveries().forEach(this::putRecoveryLocked);
+            mergeDecisions.putAll(recovered.decisions());
+            for (MergeDecision decision : recovered.decisions().values()) {
+                if (decision.state() == MergeDecision.State.PENDING) abortMerge(decision.mergeId());
+            }
         }
         if (replayedJournal) {
             changeVersion.incrementAndGet();
@@ -909,7 +1037,7 @@ public final class ChunkRegistry {
                         Map.copyOf(disconnectRecoveries);
                 journal.appendCheckpoint(snapshot);
                 store.save(snapshot);
-                journal.saveAuxiliaryState(receipts, recoveries);
+                journal.saveAuxiliaryState(receipts, recoveries, mergeDecisions);
                 journal.clear();
                 persistedVersion.accumulateAndGet(snapshotVersion, Math::max);
             }

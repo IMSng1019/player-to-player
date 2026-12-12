@@ -23,8 +23,8 @@ public final class Protocol {
     // v7 将分离改为 prepare→旧区域卸载及耐久释放→commit，旧端的直接改挂不再兼容。
     // v8 增加登录前只读环境会话、固定版本安装与独立计算进程；所有节点统一升级。
     // v9 将 level.dat 拆为权威字段快照/版本补丁，旧端无法遵守元数据接管屏障。
-    // v10 的珍珠及预同步确认需要两端共同遵守提交时序，拒绝旧版提前放行。
-    public static final int VERSION = 10;
+    // v11 要求冻结检查点和区块附属状态随所有权共同交接，禁止混用会丢失实体的旧端。
+    public static final int VERSION = 11;
 
     /** 单帧最大长度（16 MB）：超限视为恶意/损坏连接，立即断开。环境文件按块传输不会超过它。 */
     public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;

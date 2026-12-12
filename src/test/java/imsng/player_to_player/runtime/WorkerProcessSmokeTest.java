@@ -82,6 +82,8 @@ class WorkerProcessSmokeTest {
         context.setGroupId(context.clientId());
         context.setPlayerName("WorkerProbe");
         AtomicInteger claims = new AtomicInteger();
+        var returnTickets = new java.util.concurrent.atomic.AtomicBoolean();
+        var attempted = new CompletableFuture<JsonObject>();
         MetadataSnapshot metadata = metadataFixture();
         byte[] metadataBytes = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         AtomicInteger metadataAcks = new AtomicInteger();
@@ -96,7 +98,21 @@ class WorkerProcessSmokeTest {
                     JsonObject ack = new JsonObject(); ack.addProperty("accepted", true);
                     return CompletableFuture.completedFuture(message.reply(MessageType.METADATA_ACK, ack, null));
                 }
-                if (message.type() == MessageType.CHUNK_CLAIM_REQUEST) claims.incrementAndGet();
+                if (message.type() == MessageType.IDLE_TICKETS && returnTickets.get()) {
+                    var chunks = new com.google.gson.JsonArray();
+                    chunks.add("minecraft:overworld;500;-500");
+                    JsonObject body = new JsonObject();
+                    body.add("chunks", chunks);
+                    body.add("forced", chunks.deepCopy());
+                    return CompletableFuture.completedFuture(message.reply(MessageType.IDLE_TICKETS, body, null));
+                }
+                if (message.type() == MessageType.CHUNK_CLAIM_REQUEST) {
+                    claims.incrementAndGet();
+                    attempted.complete(message.json());
+                    JsonObject denied = new JsonObject();
+                    denied.addProperty("granted", false);
+                    return CompletableFuture.completedFuture(message.reply(MessageType.CHUNK_CLAIM_RESPONSE, denied, null));
+                }
                 JsonObject error = new JsonObject(); error.addProperty("code", "SMOKE_NO_WORLD_DEMAND");
                 return CompletableFuture.completedFuture(message.reply(MessageType.ERROR, error, null));
             }
@@ -161,6 +177,13 @@ class WorkerProcessSmokeTest {
                 assertEquals("mojang-signature-fixture", textures.iterator().next().signature());
             }
             assertEquals(0, claims.get(), "没有玩家时子服不得申请原版出生点常加载区块");
+            // 前半段中心不支持票据请求；启用后即使远端无人观看，也应从普通归属申请开始。
+            // 中心始终拒绝所有权，任何依赖区块都不能被错误登记进退出清单。
+            returnTickets.set(true);
+            JsonObject requested = attempted.get(30, TimeUnit.SECONDS);
+            assertEquals("minecraft:overworld", requested.get("dimension").getAsString());
+            assertTrue(Math.abs(requested.get("x").getAsInt() - 500) <= 16);
+            assertTrue(Math.abs(requested.get("z").getAsInt() + 500) <= 16);
             // 用已持久化的权威玩家文件驱动真正的child退出尾部发布，核对stop事件和
             // 最终数据是两个屏障，父进程收到/验证bundle后子服才得到发布确认。
             var player = new net.minecraft.nbt.CompoundTag();
@@ -175,6 +198,7 @@ class WorkerProcessSmokeTest {
             var bundle = new CompletableFuture<imsng.player_to_player.group.ExitBundle>();
             WorkerProcess.setExitBundleListener(bundle::complete);
             var exit = WorkerProcess.beginExitDrain(UUID.randomUUID()).get(15, TimeUnit.SECONDS);
+            assertTrue(exit.chunks().isEmpty(), "交回意向不能在 claim 之前变成占用");
             WorkerProcess.adoptExitManifest(exit);
             WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
             var finalBundle = bundle.get(30, TimeUnit.SECONDS);

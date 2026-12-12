@@ -1,0 +1,278 @@
+package imsng.player_to_player.group;
+
+import com.google.gson.JsonObject;
+import imsng.player_to_player.netproto.ControlMessage;
+import imsng.player_to_player.netproto.MessageType;
+import imsng.player_to_player.netproto.Protocol;
+import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.JsonUtil;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.level.ChunkPos;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 组端接管中心临时演算的强加载列。清单只是对坐标的调度提示，区块仍经 ChunkMap 的
+ * 申请、数据读取、身份校验链。只在本世界、该次移交、新鲜的权威 NBT 三者匹配后才还原票据。
+ * 除了后台发布的已提交合并键，其余状态仅在服务器线程修改，不会跨世界残留。
+ */
+public final class IdleTicketClient {
+    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/idle-tickets");
+    private static final TicketType<ChunkPos> START_LOADING = TicketType.create(
+            "player_to_player:idle_loading", Comparator.comparingLong((ChunkPos p) -> p.toLong()));
+    private static final int MAX_LOADING = 32;
+    private static volatile IdleTicketClient current;
+    private final MinecraftServer server;
+    private final Map<String, ServerLevel> levels = new HashMap<>();
+    private final ConcurrentLinkedQueue<ChunkKey> committed = new ConcurrentLinkedQueue<>();
+    private final Assignments assignments = new Assignments();
+    private final Set<ChunkKey> loading = new HashSet<>();
+    private final Set<ChunkKey> observed = new HashSet<>();
+    private final Map<ChunkKey, ChunkTickets.Snapshot> candidates = new HashMap<>();
+    private final Map<ChunkKey, CompoundTag> closing = new HashMap<>();
+    private CompletableFuture<ControlMessage> request;
+    private int delay;
+    private boolean stopping;
+
+    private IdleTicketClient(MinecraftServer server) {
+        this.server = server;
+        for (ServerLevel level : server.getAllLevels()) {
+            levels.put(level.dimension().location().toString(), level);
+            // 组端跳过 prepareLevels，本机 data/chunks.dat 可能仍是上次退出前的副本。
+            // 仅清理受管计算世界的旧引用，原版单人与中心世界从不进入这个入口。
+            for (long packed : level.getForcedChunks().toLongArray()) {
+                ChunkPos pos = new ChunkPos(packed);
+                level.setChunkForced(pos.x, pos.z, false);
+            }
+        }
+    }
+
+    static void start(MinecraftServer server) {
+        current = new IdleTicketClient(server);
+    }
+
+    static void stop(MinecraftServer server) {
+        if (current != null && current.server == server) current = null;
+    }
+
+    /** 重复轮询不会把传送门的剩余寿命一次次重置。新提交的 P2P 移交有独立的授权。 */
+    static final class Assignments {
+        private final Set<ChunkKey> pending = new LinkedHashSet<>();
+        private final Set<ChunkKey> transferred = new HashSet<>();
+        private final Set<ChunkKey> consumed = new HashSet<>();
+        private Set<ChunkKey> forced = Set.of();
+
+        void receive(Reply reply) {
+            Set<ChunkKey> keys = reply.chunks();
+            forced = reply.forced();
+            consumed.retainAll(keys);
+            pending.retainAll(keys);
+            pending.addAll(transferred);
+            for (ChunkKey key : keys) if (!consumed.contains(key)) pending.add(key);
+        }
+
+        void handoff(ChunkKey key) {
+            transferred.add(key);
+            consumed.remove(key);
+            pending.add(key);
+        }
+
+        void complete(ChunkKey key) {
+            pending.remove(key);
+            transferred.remove(key);
+            consumed.add(key);
+        }
+
+        boolean needs(ChunkKey key) { return pending.contains(key); }
+
+        /** 旧世界的 data/chunks.dat 可能先于地形存在。这时只有中心显式授权的键能补强制票。 */
+        ChunkTickets.Snapshot resolve(ChunkKey key, ChunkTickets.Snapshot snapshot) {
+            if (!needs(key) || !forced.contains(key) || transferred.contains(key)) return snapshot;
+            return new ChunkTickets.Snapshot(true, snapshot == null ? List.of() : snapshot.portals());
+        }
+    }
+
+    private static ChunkKey key(ServerLevel level, ChunkPos pos) {
+        return new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);
+    }
+
+    /** 由已通过摘要校验的 COMMIT 调用。此处不访问维度或原版距离管理器。 */
+    static void transferred(ChunkKey key, CompoundTag terrain) {
+        IdleTicketClient client = current;
+        if (client != null && ChunkTickets.read(new ChunkPos(key.x(), key.z()),
+                terrain.getCompound(ChunkState.KEY)).active()) client.committed.add(key);
+    }
+
+    /** 区块可能先于清单抵达。只保留小型票据值，绝不持有整份地形或无条件重放。 */
+    public static void install(ServerLevel level, ChunkPos pos, CompoundTag state) {
+        IdleTicketClient client = current;
+        if (client == null || client.server != level.getServer() || client.stopping) return;
+        ChunkKey key = key(level, pos);
+        ChunkTickets.Snapshot snapshot = ChunkTickets.read(pos, state);
+        if (snapshot.active()) {
+            client.observed.add(key);
+            client.candidates.put(key, snapshot);
+        } else {
+            client.candidates.remove(key);
+        }
+    }
+
+    public static void forget(ServerLevel level, long packed) {
+        IdleTicketClient client = current;
+        if (client == null || client.server != level.getServer()) return;
+        ChunkKey key = key(level, new ChunkPos(packed));
+        client.candidates.remove(key);
+        client.observed.remove(key);
+    }
+
+    static void tick(MinecraftServer server) {
+        IdleTicketClient client = current;
+        if (client == null || client.server != server || client.stopping
+                || GroupRuntime.isExitDraining() || GroupRuntime.isTickFrozen()) return;
+        client.poll();
+        for (ChunkKey key; (key = client.committed.poll()) != null; ) client.assignments.handoff(key);
+        client.advance();
+    }
+
+    record Reply(Set<ChunkKey> chunks, Set<ChunkKey> forced) { }
+
+    static Reply parse(ControlMessage reply) {
+        if (reply.type() != MessageType.IDLE_TICKETS || JsonUtil.getBoolean(reply.json(), "retry", false))
+            return null;
+        Set<ChunkKey> chunks = keys(reply.json(), "chunks");
+        Set<ChunkKey> forced = reply.json().has("forced") ? keys(reply.json(), "forced") : Set.of();
+        if (!chunks.containsAll(forced)) throw new IllegalArgumentException("强加载票据不属于本次交回清单");
+        return new Reply(chunks, forced);
+    }
+
+    private static Set<ChunkKey> keys(JsonObject json, String field) {
+        Set<ChunkKey> result = new LinkedHashSet<>();
+        for (var value : json.getAsJsonArray(field)) {
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
+                throw new IllegalArgumentException("交回坐标必须为字符串");
+            ChunkKey key = ChunkKey.parse(value.getAsString());
+            if (!key.asString().equals(value.getAsString()) || Math.abs((long) key.x()) > 1_875_000
+                    || Math.abs((long) key.z()) > 1_875_000)
+                throw new IllegalArgumentException("交回坐标越界或格式不正确");
+            result.add(key);
+        }
+        return result;
+    }
+
+    private void poll() {
+        if (delay > 0) { delay--; return; }
+        try {
+            if (request == null) {
+                var conn = GroupRuntime.conn();
+                if (conn == null || !conn.isOpen()) return;
+                JsonObject body = new JsonObject();
+                body.addProperty("groupId", GroupRuntime.activeGroupId().toString());
+                request = conn.request(ControlMessage.of(MessageType.IDLE_TICKETS, body))
+                        .copy().orTimeout(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            }
+            // 包括旧中心未注册该可选请求、网络超时的情况，永远不阻塞启动或世界 tick。
+            if (!request.isDone()) return;
+            ControlMessage reply = request.join();
+            var keys = parse(reply);
+            if (keys != null) assignments.receive(keys);
+            delay = reply.type() != MessageType.IDLE_TICKETS ? 200 : keys == null ? 10 : 40;
+        } catch (RuntimeException error) {
+            delay = 100;
+            LOGGER.debug("中心票据清单暂不可用，稍后重试", error);
+        } finally {
+            if (delay != 0) request = null;
+        }
+    }
+
+    private void advance() {
+        for (var it = loading.iterator(); it.hasNext(); ) {
+            ChunkKey key = it.next();
+            ServerLevel level = levels.get(key.dimension());
+            ChunkPos pos = new ChunkPos(key.x(), key.z());
+            var source = level.getChunkSource();
+            if (assignments.needs(key)) {
+                // 半径 0 只把中心列推进 FULL，不能在归属回复前启动实体演算或同步 getChunk。
+                if (!GroupRuntime.claims().isClaimed(key) || source.getChunkNow(pos.x, pos.z) == null) continue;
+                ChunkTickets.Snapshot snapshot = assignments.resolve(key, candidates.remove(key));
+                if (snapshot != null) {
+                    ChunkTickets.restore(level, pos, snapshot);
+                    observed.add(key);
+                }
+                assignments.complete(key);
+            }
+            source.removeRegionTicket(START_LOADING, pos, 0, pos);
+            it.remove();
+        }
+        for (ChunkKey key : assignments.pending) {
+            if (loading.size() >= MAX_LOADING) break;
+            ServerLevel level = levels.get(key.dimension());
+            if (level == null || !loading.add(key)) continue;
+            ChunkPos pos = new ChunkPos(key.x(), key.z());
+            level.getChunkSource().addRegionTicket(START_LOADING, pos, 0, pos);
+        }
+    }
+
+    /**
+     * 必须早于原版 removeTicketsOnClosing。同一列的地形可能从未变脏，也要保存票据变动；
+     * 已移除的 /forceload 和已到期的 PORTAL 也要送空状态，以清掉中心上一次存盘的标记。
+     */
+    static void captureExit(MinecraftServer server) {
+        IdleTicketClient client = current;
+        if (client == null || client.server != server || client.stopping) return;
+        client.stopping = true;
+        for (ServerLevel level : server.getAllLevels()) {
+            for (ChunkPos pos : ChunkTickets.activePositions(level)) client.observed.add(key(level, pos));
+        }
+        client.observed.addAll(client.loading);
+        for (ChunkKey key : client.observed) {
+            if (!GroupRuntime.claims().isClaimed(key)) continue;
+            ServerLevel level = client.levels.get(key.dimension());
+            ChunkPos pos = new ChunkPos(key.x(), key.z());
+            CompoundTag state = new CompoundTag();
+            ChunkTickets.capture(level, pos, state);
+            ChunkTickets.Snapshot pending = client.assignments.resolve(key, client.candidates.get(key));
+            if (pending != null && !ChunkTickets.read(pos, state).active()) ChunkTickets.write(pos, state, pending);
+            client.closing.put(key, state);
+            var chunk = level.getChunkSource().getChunkNow(pos.x, pos.z);
+            if (chunk != null) {
+                GroupRuntime.recordExitChunk(key, ChunkState.snapshot(level, chunk));
+            } else {
+                // 距离变化时 FULL holder 可能已撤出可见表，退出队列内仍有其最后一次快照。
+                // 只在内存副本上修正票据，不同步 getChunk，也不为尚未生成的列伪造空区块。
+                CompoundTag queued = GroupRuntime.uploads().latestUnacknowledged(key);
+                if (queued != null && queued.contains(ChunkState.KEY, net.minecraft.nbt.Tag.TAG_COMPOUND)) {
+                    ChunkTickets.preserve(state, queued.getCompound(ChunkState.KEY));
+                    GroupRuntime.recordExitChunk(key, queued);
+                }
+            }
+        }
+    }
+
+    /** 每一次保存都只替换票据子字段，保留停服末尾最新的实体、地形、POI 等变化。 */
+    public static void preserve(ServerLevel level, ChunkPos pos, CompoundTag state) {
+        IdleTicketClient client = current;
+        if (client == null || client.server != level.getServer()) return;
+        ChunkKey key = key(level, pos);
+        CompoundTag before = client.closing.get(key);
+        if (before != null) ChunkTickets.preserve(before, state);
+        else if (ChunkTickets.read(pos, state).active()) client.observed.add(key);
+        else {
+            ChunkTickets.Snapshot pending = client.assignments.resolve(key, client.candidates.get(key));
+            if (pending != null) ChunkTickets.write(pos, state, pending);
+        }
+    }
+}

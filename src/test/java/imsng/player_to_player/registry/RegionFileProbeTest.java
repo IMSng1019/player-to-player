@@ -20,6 +20,9 @@ class RegionFileProbeTest {
         var probe = new RegionFileProbe(world);
         Path file = Files.createDirectories(world.resolve("region")).resolve("r.-1.-1.mca");
         assertFalse(probe.hasServerData(target));
+        Files.createFile(file); // 原版 IOWorker 首读打开、尚未写过任何区块的区域。
+        assertFalse(probe.hasServerData(target));
+        assertTrue(new RegionFileProbe(world, target::equals).hasServerData(target));
         byte[] bytes = new byte[12288];
         Files.write(file, bytes);
         assertFalse(probe.hasServerData(target));

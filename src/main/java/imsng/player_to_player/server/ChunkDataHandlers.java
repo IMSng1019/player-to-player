@@ -7,6 +7,7 @@ import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.group.ChunkDelta;
+import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ExitPayloadProtocol;
 import imsng.player_to_player.registry.ChunkKey;
@@ -151,6 +152,30 @@ public final class ChunkDataHandlers {
 
     // ------------------------------------------------------------ 数据下发
 
+    /** 中心接管与组端下发共用同一读取顺序，WAL 领先于异步写入的三种 MCA 文件。 */
+    java.util.concurrent.CompletableFuture<Optional<CompoundTag>> readAuthoritative(
+            ServerLevel level, ChunkKey key, ChunkPos pos) {
+        Optional<DurableChunkJournal.Entry> durable = durableJournal == null
+                ? Optional.empty() : durableJournal.latest(key);
+        return readTerrain(level, pos, durable).thenCompose(tag -> ChunkState.readColumns(level, pos, tag));
+    }
+
+    private java.util.concurrent.CompletableFuture<Optional<CompoundTag>> readTerrain(
+            ServerLevel level, ChunkPos pos, Optional<DurableChunkJournal.Entry> durable) {
+        // 旧 WAL 与原版 MCA 均无附属列。补读只使用中心维度的原版 I/O 队列，不触发区块生成。
+        return durable.isEmpty()
+                ? level.getChunkSource().chunkMap.read(pos)
+                : java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return Optional.of(NbtIo.readCompressed(
+                                new ByteArrayInputStream(durable.get().payload()),
+                                NbtAccounter.create(MAX_CHUNK_NBT_BYTES)));
+                    } catch (IOException failure) {
+                        throw new java.util.concurrent.CompletionException(failure);
+                    }
+                }, ThreadPools.io());
+    }
+
     /** CHUNK_DATA_REQUEST → CHUNK_DATA（占用组专属；读经 IOWorker，压缩在 io 池）。 */
     private void handleDataRequest(ControlConnection conn, ControlMessage msg) {
         ChunkKey key = parseKey(msg.json());
@@ -167,26 +192,16 @@ public final class ChunkDataHandlers {
         }
         // WAL 是 MCA 的领先视图。优先返回它可见的数据，避免后台物化尚未完成时
         // 新接管客户端拿到旧的 region 内容。
-        if (durableJournal != null) {
-            Optional<DurableChunkJournal.Entry> durable = durableJournal.latest(key);
-            if (durable.isPresent()) {
-                JsonObject out = new JsonObject();
-                out.addProperty("dimension", key.dimension());
-                out.addProperty("x", key.x());
-                out.addProperty("z", key.z());
-                out.addProperty("exists", true);
-                conn.send(msg.reply(MessageType.CHUNK_DATA, out,
-                        durable.get().payload()));
-                return;
-            }
-        }
         ServerLevel level = resolveLevel(key.dimension());
         if (level == null) {
             conn.send(error(msg, "unknown_dimension", "维度不存在: " + key.dimension()));
             return;
         }
-        // ChunkStorage.read 经 IOWorker 异步完成；压缩转 io 池，不占 IOWorker 线程
-        level.getChunkSource().chunkMap.read(new ChunkPos(key.x(), key.z()))
+        ChunkPos pos = new ChunkPos(key.x(), key.z());
+        Optional<DurableChunkJournal.Entry> durable = durableJournal == null
+                ? Optional.empty() : durableJournal.latest(key);
+        var terrain = readTerrain(level, pos, durable);
+        terrain.thenCompose(tag -> ChunkState.readColumns(level, pos, tag))
                 .whenCompleteAsync((opt, err) -> {
                     try {
                         if (err != null) {
@@ -207,6 +222,12 @@ public final class ChunkDataHandlers {
                             }
                             out.addProperty("exists", false);
                             conn.send(msg.reply(MessageType.CHUNK_DATA, out, null));
+                            return;
+                        }
+                        if (durable.isPresent() && terrain.getNow(Optional.empty()).orElse(null) == opt.get()) {
+                            // 只有补读旧附属列时才创建一份新的地形对象。新 WAL 的压缩字节可直接发送。
+                            out.addProperty("exists", true);
+                            conn.send(msg.reply(MessageType.CHUNK_DATA, out, durable.get().payload()));
                             return;
                         }
                         ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
@@ -434,7 +455,9 @@ public final class ChunkDataHandlers {
                 if (level == null) {
                     return false;
                 }
-                level.getChunkSource().chunkMap.write(new ChunkPos(key.x(), key.z()), tag);
+                ChunkPos pos = new ChunkPos(key.x(), key.z());
+                ChunkState.writeColumns(level, pos, tag);
+                level.getChunkSource().chunkMap.write(pos, tag);
                 return true;
             } catch (Exception e) {
                 LOGGER.warn("区块耐久批次异步物化失败，将由后续恢复重试: {}",
@@ -556,6 +579,7 @@ public final class ChunkDataHandlers {
     void flushAll() {
         for (ServerLevel level : server.getAllLevels()) {
             level.getChunkSource().chunkMap.flushWorker();
+            ChunkState.flush(level);
         }
     }
 
@@ -600,8 +624,11 @@ public final class ChunkDataHandlers {
             }
             // ---- 写回：服务端自身存储栈的单区块写入（IOWorker 线程安全）----
             ChunkStorage storage = level.getChunkSource().chunkMap;
-            storage.write(new ChunkPos(key.x(), key.z()), tag);
+            ChunkPos pos = new ChunkPos(key.x(), key.z());
+            ChunkState.writeColumns(level, pos, tag);
+            storage.write(pos, tag);
             if (flush) {
+                ChunkState.flush(level);
                 storage.flushWorker(); // 阻塞至落盘（io 线程上允许）
             }
             LOGGER.debug("区块写回完成: {} ({} 字节压缩, flush={})",
@@ -635,6 +662,11 @@ public final class ChunkDataHandlers {
             LOGGER.warn("拒绝区块上行（坐标不符）: 声称 {} 实际 xPos={} zPos={}",
                     key.asString(), xPos, zPos);
             return null;
+        }
+        try {
+            ChunkState.validate(new ChunkPos(xPos, zPos), tag);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("区块附属数据校验失败 " + key, invalid);
         }
         int dataVersion = ChunkStorage.getVersion(tag);
         int current = SharedConstants.getCurrentVersion().getDataVersion().getVersion();

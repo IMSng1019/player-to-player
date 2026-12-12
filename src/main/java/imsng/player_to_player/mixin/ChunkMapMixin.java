@@ -5,11 +5,13 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.ChunkClaimClient;
+import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.LoginAnchorPolicy;
 import imsng.player_to_player.group.LoginLoadGuard;
 import imsng.player_to_player.group.PresyncStore;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.server.IdleSimulation;
 import com.mojang.datafixers.util.Either;
 import net.minecraft.Util;
 import net.minecraft.nbt.CompoundTag;
@@ -49,6 +51,8 @@ public abstract class ChunkMapMixin {
     @Final
     ServerLevel level;
 
+    @Shadow @Final private net.minecraft.util.thread.BlockableEventLoop<Runnable> mainThreadExecutor;
+
     /** 物理服务端存盘取消只在首次生效时打日志，避免每次卸载刷屏。 */
     @Unique
     private static volatile boolean player_to_player$saveBlockLogged = false;
@@ -64,13 +68,15 @@ public abstract class ChunkMapMixin {
     private CompletableFuture<Void> player_to_player$confirmUnload(
             CompletableFuture<ChunkAccess> save, Consumer<ChunkAccess> callback, Executor executor,
             Operation<CompletableFuture<Void>> original, long pos, ChunkHolder holder) {
-        if (!GroupRuntime.isManagedLevel(level)) return original.call(save, callback, executor);
+        if (!GroupRuntime.isManagedLevel(level) && !IdleSimulation.owns(level)) return original.call(save, callback, executor);
         Consumer<ChunkAccess> checked = chunk -> {
-            if (chunk != null && holder.getChunkToSave() == save
-                    && ((ChunkMapSplitAccess) this).player_to_player$pendingUnloads().get(pos) == holder) {
-                GroupRuntime.beginChunkPreUnload(level, save);
-            }
+            boolean confirmed = chunk != null && holder.getChunkToSave() == save
+                    && ((ChunkMapSplitAccess) this).player_to_player$pendingUnloads().get(pos) == holder;
+            if (confirmed && IdleSimulation.owns(level)) IdleSimulation.unloading(level, chunk);
+            else if (confirmed && GroupRuntime.isManagedLevel(level)) GroupRuntime.beginChunkPreUnload(level, save);
             callback.accept(chunk);
+            // 退出兜底路径可能在原版回调内再次取快照，不能提早丢掉休眠实体。
+            if (confirmed) ChunkState.forget(level, pos);
         };
         return original.call(save, checked, executor);
     }
@@ -84,7 +90,7 @@ public abstract class ChunkMapMixin {
     private void player_to_player$finishTransferredLoad(
             Throwable error, ChunkPos pos,
             CallbackInfoReturnable<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> cir) {
-        if (GroupRuntime.isManagedLevel(level) || ChunkClaimClient.isTransferredFailure(error)) {
+        if (GroupRuntime.isManagedLevel(level) || IdleSimulation.owns(level) || ChunkClaimClient.isTransferredFailure(error)) {
             // 1.20.4 也会把普通 CompletionException 降级成空 ProtoChunk。受管世界只有
             // 明确缺块才可走生成分支，超时、取消、损坏和网络异常都必须保持未加载。
             if (!ChunkClaimClient.isTransferredFailure(error)) {
@@ -103,6 +109,9 @@ public abstract class ChunkMapMixin {
             target = "Lnet/minecraft/server/level/ChunkMap;readChunk(Lnet/minecraft/world/level/ChunkPos;)Ljava/util/concurrent/CompletableFuture;"))
     private CompletableFuture<Optional<CompoundTag>> player_to_player$gateChunkLoad(
             ChunkMap map, ChunkPos pos, Operation<CompletableFuture<Optional<CompoundTag>>> original) {
+        if (IdleSimulation.owns(level)) {
+            return IdleSimulation.read(level, pos, mainThreadExecutor);
+        }
         if (!GroupRuntime.isManagedLevel(this.level)) return original.call(map, pos);
         ChunkClaimClient claims = GroupRuntime.claims();
         if (claims == null) {
@@ -131,7 +140,14 @@ public abstract class ChunkMapMixin {
                     }
                     return upgraded;
                 }), Util.backgroundExecutor());
-        return player_to_player$guardLoginWait(claims, key, composed);
+        // 看门狗先决定本次授权是否仍有效，迟到的网络包不能污染下一次同坐标加载。
+        return player_to_player$guardLoginWait(claims, key, composed).thenApplyAsync(terrain -> {
+            if (GroupRuntime.claims() != claims || !claims.isClaimed(key)) {
+                throw new IllegalStateException("安装附属状态前区块已移交 " + key);
+            }
+            ChunkState.install(level, pos, terrain);
+            return terrain;
+        }, mainThreadExecutor);
     }
 
     /**
@@ -201,7 +217,7 @@ public abstract class ChunkMapMixin {
             player_to_player$saveBlockLogged = true;
             player_to_player$LOGGER.info(
                     "物理服务端区块存盘已取消（世界演算已下放）："
-                            + "MCA 的唯一写入来源为主客户端上行，防止陈旧内存态覆盖");
+                            + "MCA 从权威日志物化，防止陈旧内存态覆盖");
         }
         cir.setReturnValue(false);
     }

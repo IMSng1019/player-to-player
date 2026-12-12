@@ -55,6 +55,8 @@ public final class PlayerStateUploadService {
     private final Map<UUID, List<Confirmation>> confirmations = new java.util.HashMap<>();
 
     private boolean workerRunning;
+    private boolean transferPaused;
+    private CompletableFuture<ControlMessage> lastRequest;
     private volatile boolean shutdown;
 
     public PlayerStateUploadService(ControlConnection connection, Executor executor,
@@ -98,7 +100,7 @@ public final class PlayerStateUploadService {
     }
 
     private void startWorkerLocked() {
-        if (!workerRunning && !pending.isEmpty() && !shutdown) {
+        if (!workerRunning && !pending.isEmpty() && !shutdown && !transferPaused) {
             workerRunning = true;
             executor.execute(this::drainLoop);
         }
@@ -111,7 +113,7 @@ public final class PlayerStateUploadService {
             synchronized (pending) {
                 Map.Entry<UUID, QueuedState> entry = pending.entrySet().stream()
                         .findFirst().orElse(null);
-                if (entry == null) {
+                if (entry == null || transferPaused) {
                     workerRunning = false;
                     return;
                 }
@@ -125,6 +127,10 @@ public final class PlayerStateUploadService {
                 synchronized (pending) {
                     // 编码在锁外；真正发包前与shutdown使用同一锁，避免权限移交后再启动旧上行。
                     if (shutdown) return;
+                    if (transferPaused) {
+                        workerRunning = false;
+                        return;
+                    }
                     if (pending.get(playerId) != state) continue;
                     duplicate = !uncertainWrites.contains(playerId)
                             && Arrays.equals(confirmed.get(playerId), gzip);
@@ -138,6 +144,7 @@ public final class PlayerStateUploadService {
                         uncertainWrites.add(playerId);
                         responseFuture = connection.request(ControlMessage.of(
                                 MessageType.PLAYER_DATA_UPLOAD, json, gzip));
+                        lastRequest = responseFuture;
                     }
                 }
                 if (duplicate) {
@@ -202,6 +209,24 @@ public final class PlayerStateUploadService {
             }
             byte[] value = confirmed.get(playerId);
             return value != null ? value.clone() : null;
+        }
+    }
+
+    /** 暂停期间仍保留最新内存快照，取消后按原串行顺序继续，不把它写到中心的迁移检查点之后。 */
+    CompletableFuture<Void> pauseForTransfer() {
+        synchronized (pending) {
+            if (shutdown) throw new IllegalStateException("玩家上行已停止，无法开始迁移");
+            transferPaused = true;
+            return lastRequest == null || lastRequest.isDone()
+                    ? CompletableFuture.completedFuture(null) : lastRequest.thenApply(ignored -> null);
+        }
+    }
+
+    void resumeAfterAbort() {
+        synchronized (pending) {
+            if (!transferPaused) return;
+            transferPaused = false;
+            startWorkerLocked();
         }
     }
 

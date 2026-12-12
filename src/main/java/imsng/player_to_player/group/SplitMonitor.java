@@ -82,7 +82,7 @@ public final class SplitMonitor {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/split");
 
     /** 无交集须持续的时长（规范：10s）。 */
-    private static final long SPLIT_HOLD_MILLIS = 10_000;
+    static final long SPLIT_HOLD_MILLIS = 10_000;
 
     /** 膨胀边距（"周围4格的周围4格" = 四邻十字形扩张两次 = 曼哈顿距离 2）。 */
     private static final int MARGIN_CHUNKS = 2;
@@ -197,6 +197,7 @@ public final class SplitMonitor {
         if (claims == null || conn == null || !conn.isOpen() || groupId == null) {
             return;
         }
+        PortalPreloader.pruneCrossings(claims, net.minecraft.Util.getMillis());
         List<List<ServerPlayer>> components = sampleDepartingComponents(server);
         int viewDistance = server.getPlayerList().getViewDistance();
         long now = System.nanoTime() / 1_000_000;
@@ -360,7 +361,7 @@ public final class SplitMonitor {
         Set<ChunkKey> tracked = claims.trackedKeysSnapshot();
         List<SplitRegion> specialTickets;
         try {
-            specialTickets = specialTicketRegions(server);
+            specialTickets = specialTicketRegions(server, tracked);
             planned = SplitRegionPlan.plan(tracked, departingDemand, remainingDemand, specialTickets);
         } catch (IllegalArgumentException | IllegalStateException unsafeTickets) {
             inFlight.remove(signature);
@@ -442,8 +443,9 @@ public final class SplitMonitor {
      * 以及任何模组自定义票据都保守视为独立加载需求，不能在没有迁移这些票据时拆走。
      * 票据影响随距离递增；33为FULL门槛，另外加maxDistance覆盖世代依赖边缘。
      */
-    private static List<SplitRegion> specialTicketRegions(MinecraftServer server) {
+    private static List<SplitRegion> specialTicketRegions(MinecraftServer server, Set<ChunkKey> tracked) {
         List<SplitRegion> result = new ArrayList<>();
+        Set<ChunkKey> portalCenters = new HashSet<>();
         for (ServerLevel level : server.getAllLevels()) {
             var tickets = ((DistanceManagerAccess) level.getChunkSource().chunkMap
                     .getDistanceManager()).player_to_player$tickets();
@@ -452,6 +454,9 @@ public final class SplitMonitor {
                     TicketType<?> type = ticket.getType();
                     if (type == TicketType.PLAYER || type == TicketType.LIGHT || type == TicketType.UNKNOWN) continue;
                     ChunkPos pos = new ChunkPos(entry.getLongKey());
+                    if (type == TicketType.PORTAL) {
+                        portalCenters.add(new ChunkKey(level.dimension().location().toString(), pos.x, pos.z));
+                    }
                     int radius = Math.max(0, 33 - ticket.getTicketLevel()) + ChunkStatus.maxDistance() + 2;
                     // 超大自定义票据保守保护整组，不尝试构造无界预约范围。
                     if (radius > 128) throw new IllegalStateException("特殊票据影响范围过大，不能安全分离");
@@ -460,6 +465,7 @@ public final class SplitMonitor {
                 }
             }
         }
+        result.addAll(PortalPreloader.machineRegions(tracked, portalCenters, net.minecraft.Util.getMillis()));
         return result;
     }
 
@@ -759,8 +765,17 @@ public final class SplitMonitor {
                 || operation.metadataTerm != metadata.term())) return "分离准备期间世界身份或写入任期已变化";
         try {
             MetadataRuntime.assertTransferSafe(server);
+            // 预约请求发出到收到 prepared、冻结并提交尾部之间，红石机器仍可能送出物品，
+            // 或有新票据进入待迁移区域。开始排空前最后复核，避免冻结后等待不会过期的票据。
+            if (operation != null && !operation.drainStarted) {
+                List<SplitRegion> current = specialTicketRegions(server, operation.claims.trackedKeysSnapshot());
+                if (operation.reloadSource ? !current.isEmpty()
+                        : current.stream().anyMatch(ticket -> operation.regions.stream().anyMatch(ticket::overlaps))) {
+                    return "分离准备期间出现新的重叠特殊票据或跨维度机器活动";
+                }
+            }
             return null;
-        } catch (IllegalStateException unsafe) {
+        } catch (IllegalStateException | IllegalArgumentException unsafe) {
             return unsafe.getMessage();
         }
     }

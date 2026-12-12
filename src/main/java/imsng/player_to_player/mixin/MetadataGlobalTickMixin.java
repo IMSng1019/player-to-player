@@ -20,6 +20,26 @@ import org.spongepowered.asm.mixin.injection.At;
  */
 @Mixin(ServerLevel.class)
 public abstract class MetadataGlobalTickMixin {
+    // 临时接管期间中心仍在 END_SERVER_TICK 推进全局元数据。只跳过已由中心推进的三项，
+    // 保留方块、流体、实体、村庄等原版 tick。调度函数继续由中心统一执行。
+    @WrapWithCondition(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;tickTime()V"))
+    private boolean player_to_player$idleClock(ServerLevel level) {
+        return !imsng.player_to_player.server.IdleSimulation.advancesMetadata(level);
+    }
+
+    @WrapWithCondition(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;advanceWeatherCycle()V"))
+    private boolean player_to_player$idleWeather(ServerLevel level) {
+        return !imsng.player_to_player.server.IdleSimulation.advancesMetadata(level);
+    }
+
+    @WrapWithCondition(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/border/WorldBorder;tick()V"))
+    private boolean player_to_player$idleBorder(net.minecraft.world.level.border.WorldBorder border) {
+        return !imsng.player_to_player.server.IdleSimulation.advancesMetadata((ServerLevel) (Object) this);
+    }
+
     @WrapWithCondition(method = "tickTime", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ServerLevel;setDayTime(J)V"))
     private boolean player_to_player$globalDayTime(ServerLevel level, long value) {

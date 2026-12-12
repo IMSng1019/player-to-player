@@ -25,6 +25,24 @@ class PlayerStateUploadServiceTest {
             UUID.fromString("9207ce8d-2b04-4fd8-a9f7-a437ce1211a0");
 
     @Test
+    void transferPausesQueuedAndNewPlayerWritesUntilAbort() throws Exception {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(success());
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        var service = new PlayerStateUploadService(connection, tasks::add, ignored -> { });
+        service.offer(PLAYER_ID, playerAt(3));
+        service.pauseForTransfer().join();
+        tasks.remove().run();
+        service.offer(PLAYER_ID, playerAt(7));
+        assertEquals(0, connection.requests);
+        assertTrue(tasks.isEmpty());
+        service.resumeAfterAbort();
+        tasks.remove().run();
+        assertEquals(1, connection.requests);
+        assertEquals(7, PlayerStateNbt.decodeValidated(connection.lastRequest.binary()).getList("Pos", 6).getDouble(0));
+    }
+
+    @Test
     void confirmedDuplicateIsSkippedAndChangedStateIsUploaded() {
         FakeConnection connection = new FakeConnection();
         connection.responses.add(success());

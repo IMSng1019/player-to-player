@@ -8,10 +8,17 @@ import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkRegistry;
+import imsng.player_to_player.server.PearlLedger.Decision;
+import imsng.player_to_player.server.PearlLedger.Entry;
+import imsng.player_to_player.server.PearlLedger.Flight;
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.ThreadPools;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -22,49 +29,83 @@ import java.util.function.Function;
 /**
  * 珍珠的 UUID 在各组保持不变，每次跨界另分配一个 transferId。只有当前一跳的
  * 持有者能继续交接或回报落点，抛出者身份取自第一次交接，经后续各跳保持不变。
- * 所有状态转换在同一把锁内完成。锁内只查表、向异步队列写消息，不等网络或 MC 主线程。
+ * 来自不同 Netty 线程的消息与超时在 IO 池串行处理，落盘不阻塞网络和 MC 主线程。
  */
-public final class PearlHandlers {
+public final class PearlHandlers implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/pearl");
     private static final int MAX_PENDING = 4096;
-    private static final int MAX_HISTORY = 32768;
-
-    private record Flight(UUID thrower, UUID life, String dimension, UUID holder, UUID hop) {}
 
     /** 仅保留请求号，不在服务端积压实体 NBT。 */
     private record Pending(UUID pearl, Flight next, ChunkKey key, ControlConnection source,
                            ControlConnection target, long requestId) {}
 
-    private record Decision(UUID pearl, UUID source, UUID target, boolean committed) {}
-
     private final GroupTable groups;
     private final ChunkRegistry registry;
     private final Function<UUID, ControlConnection> connections;
     private final Executor timeouts;
+    private final Executor io;
+    private final PearlLedger ledger;
     private final Map<UUID, Pending> pending = new HashMap<>();
-    private final Map<UUID, Flight> flights = new LinkedHashMap<>();
-    private final Map<UUID, Decision> decisions = new LinkedHashMap<>();
+    private CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
+    private boolean closed;
 
-    private PearlHandlers(GroupTable groups, ChunkRegistry registry,
-                          Function<UUID, ControlConnection> connections, Executor timeouts) {
+    private PearlHandlers(GroupTable groups, ChunkRegistry registry, PearlLedger ledger,
+                          Function<UUID, ControlConnection> connections, Executor timeouts, Executor io) {
         this.groups = groups;
         this.registry = registry;
+        this.ledger = ledger;
         this.connections = connections;
         this.timeouts = timeouts;
+        this.io = io;
     }
 
-    public static void register(HandlerRegistry reg, GroupTable groups, ChunkRegistry registry) {
-        register(reg, groups, registry, HelloHandler::connectionOf,
-                CompletableFuture.delayedExecutor(Protocol.REQUEST_TIMEOUT_MILLIS * 2 / 3, TimeUnit.MILLISECONDS));
+    public static PearlHandlers register(HandlerRegistry reg, GroupTable groups, ChunkRegistry registry,
+                                         Path registryDir, UUID world) {
+        return register(reg, groups, registry, new PearlLedger(registryDir, world), HelloHandler::connectionOf,
+                CompletableFuture.delayedExecutor(Protocol.REQUEST_TIMEOUT_MILLIS * 2 / 3, TimeUnit.MILLISECONDS),
+                ThreadPools.io());
     }
 
-    static void register(HandlerRegistry reg, GroupTable groups, ChunkRegistry registry,
-                         Function<UUID, ControlConnection> connections, Executor timeouts) {
-        PearlHandlers handlers = new PearlHandlers(groups, registry, connections, timeouts);
-        reg.on(MessageType.PEARL_HANDOFF, handlers::handleHandoff);
-        reg.on(MessageType.PEARL_LANDED, handlers::handleLanded);
+    static PearlHandlers register(HandlerRegistry reg, GroupTable groups, ChunkRegistry registry, PearlLedger ledger,
+                                  Function<UUID, ControlConnection> connections, Executor timeouts, Executor io) {
+        PearlHandlers handlers = new PearlHandlers(groups, registry, ledger, connections, timeouts, io);
+        reg.on(MessageType.PEARL_HANDOFF, (c, m) -> handlers.enqueue(() -> handlers.handleHandoff(c, m)));
+        reg.on(MessageType.PEARL_LANDED, (c, m) -> handlers.enqueue(() -> handlers.handleLanded(c, m)));
+        return handlers;
     }
 
-    private synchronized void handleHandoff(ControlConnection conn, ControlMessage msg) {
+    @FunctionalInterface
+    private interface Task {
+        void run() throws IOException;
+    }
+
+    private synchronized void enqueue(Task task) {
+        if (closed) {
+            return;
+        }
+        tail = tail.thenRunAsync(() -> {
+            try {
+                task.run();
+            } catch (IOException | RuntimeException failure) {
+                // 落盘失败时结果可能未知，绝不伪造否定应答。Worker 保留冻结标记并回查原事务。
+                LOGGER.error("珍珠记录处理失败，保留原裁决等待复核", failure);
+            }
+        }, io);
+    }
+
+    @Override
+    public void close() {
+        CompletableFuture<Void> last;
+        synchronized (this) {
+            closed = true;
+            last = tail;
+        }
+        // 已入队的消息先完成，之后到达的旧世界计时器不能再写文件。
+        last.join();
+        pending.clear();
+    }
+
+    private void handleHandoff(ControlConnection conn, ControlMessage msg) throws IOException {
         JsonObject j = msg.json();
         String phase = JsonUtil.getString(j, "phase", "");
         if (!msg.hasRid() || "result".equals(phase)) {
@@ -76,68 +117,71 @@ public final class PearlHandlers {
         if (sender == null || connections.apply(sender) != conn || id == null || hop == null) {
             return;
         }
-        Decision decision = decisions.get(hop);
-        if (decision != null) {
-            if (id.equals(decision.pearl)
-                    && (sender.equals(decision.source) || sender.equals(decision.target))) {
-                reply(conn, msg.rid(), hop, decision.committed);
-            }
-            return;
-        }
         Pending current = pending.get(id);
-        if ("prepared".equals(phase)) {
-            // 目标 Worker 只有在其 MC 主线程 addFreshEntity 成功后才会答 true。
-            // 再查一次会话与区块归属，阻止旧主端、已退出组或过期探测越过切换边界。
-            if (current != null && current.target == conn && current.next.hop.equals(hop)) {
+        if (current != null && current.next.hop().equals(hop)) {
+            if ("prepared".equals(phase) && current.target == conn) {
                 boolean commit = j.has("accepted") && j.get("accepted").isJsonPrimitive()
                         && j.getAsJsonPrimitive("accepted").isBoolean() && j.get("accepted").getAsBoolean()
                         && validRoute(current.source, conn, current.key);
                 finish(current, commit);
-                reply(conn, msg.rid(), hop, commit);
-            } else {
-                reply(conn, msg.rid(), hop, false);
+                reply(conn, msg.rid(), hop, commit, false);
+            }
+            // begin 重发、准备期间查询等都不能越过目标服的实际入场回执。
+            return;
+        }
+        Entry entry = ledger.read(id);
+        Flight prior = entry.flight();
+        Decision decision = entry.decisions().get(hop);
+        if (decision != null) {
+            boolean active = prior != null && hop.equals(prior.hop());
+            boolean restored = "status".equals(phase) && activePrimary(conn);
+            if (restored && active && JsonUtil.getBoolean(j, "incoming", false)) {
+                // 区块卸载后可能由新主端重载。交接号随实体 NBT 保存，恢复还必须核验
+                // 真实区块或直接相邻的缓冲区，不能仅凭旧主端 ID 接管另一份存档。
+                ChunkKey key = key(j);
+                if (!prior.dimension().equals(key.dimension()) || !controls(sender, key)
+                        || registry.isExitFrozen(sender)) {
+                    return;
+                }
+                if (!sender.equals(prior.holder())) {
+                    ledger.save(entry.withFlight(prior.heldBy(sender)));
+                }
+            }
+            if (restored || sender.equals(decision.source()) || sender.equals(decision.target())) {
+                boolean obsolete = decision.committed() ? !active
+                        : prior != null && !prior.hop().equals(decision.previousHop());
+                reply(conn, msg.rid(), hop, decision.committed(), entry.consumed() || obsolete);
             }
             return;
         }
-        if ("status".equals(phase)) {
-            // 超时只查询原事务，绝不重新生成珍珠。仍在准备中的事务由超时回调裁决。
-            if (current == null || !current.next.hop.equals(hop)) {
-                Flight active = flights.get(id);
-                reply(conn, msg.rid(), hop, active != null && hop.equals(active.hop));
-            }
+        if (!"begin".equals(phase) || current != null || entry.consumed()) {
+            reply(conn, msg.rid(), hop, false, entry.consumed());
             return;
-        }
-        if (!"begin".equals(phase)) {
-            return;
-        }
-        if (current != null) {
-            if (!current.next.hop.equals(hop)) {
-                reply(conn, msg.rid(), hop, false);
-            }
-            return; // 同一次 begin 重送时，不能再次投递或提前答复
         }
         UUID targetGroup = uuid(j, "targetGroupId");
         ControlConnection target = targetGroup == null ? null : connections.apply(targetGroup);
         String dimension = JsonUtil.getString(j, "dimension", "");
-        ChunkKey key = new ChunkKey(dimension, JsonUtil.getInt(j, "x", Integer.MIN_VALUE),
-                JsonUtil.getInt(j, "z", Integer.MIN_VALUE));
-        Flight prior = flights.get(id);
-        UUID thrower = prior == null ? uuid(j, "throwerUuid") : prior.thrower;
-        UUID life = prior == null ? uuid(j, "life") : prior.life;
+        ChunkKey key = key(j);
+        UUID thrower = prior == null ? uuid(j, "throwerUuid") : prior.thrower();
+        UUID life = prior == null ? uuid(j, "life") : prior.life();
         boolean validOwner = prior == null
                 ? !j.has("previousHop") && thrower != null && sender.equals(groups.groupOf(thrower))
-                : sender.equals(prior.holder) && prior.hop.equals(uuid(j, "previousHop"))
-                        && dimension.equals(prior.dimension);
+                : sender.equals(prior.holder()) && prior.hop().equals(uuid(j, "previousHop"))
+                        && dimension.equals(prior.dimension());
         if (!validOwner || pending.size() >= MAX_PENDING || msg.binary().length == 0
                 || msg.binary().length > 64 * 1024 || dimension.isBlank() || dimension.length() > 256
                 || Math.abs((long) key.x()) > 1_875_000 || Math.abs((long) key.z()) > 1_875_000
                 || target == null || !validRoute(conn, target, key)) {
-            reply(conn, msg.rid(), hop, false);
+            reply(conn, msg.rid(), hop, false, false);
             return;
         }
 
         Flight next = new Flight(thrower, life, dimension, targetGroup, hop);
         Pending transfer = new Pending(id, next, key, conn, target, msg.rid());
+        // 投递前先持久化保守裁决。若在目标入场后、正式提交前宕机，双方查询都得到
+        // false，目标丢弃尚未 tick 的副本，源端恢复。只有持久化提交成功才允许反转。
+        entry.decisions().put(hop, new Decision(sender, targetGroup, prior == null ? null : prior.hop(), false));
+        ledger.save(entry);
         pending.put(id, transfer);
         // 两条控制连接的 _rid 各自独立。只转交白名单字段，目标通过独立的 prepared 请求回执。
         JsonObject offer = new JsonObject();
@@ -148,7 +192,7 @@ public final class PearlHandlers {
         offer.addProperty("dimension", dimension);
         offer.addProperty("x", key.x());
         offer.addProperty("z", key.z());
-        timeouts.execute(() -> finish(transfer, false));
+        timeouts.execute(() -> enqueue(() -> finish(transfer, false)));
         target.send(ControlMessage.of(MessageType.PEARL_HANDOFF, offer, msg.binary()));
     }
 
@@ -167,42 +211,44 @@ public final class PearlHandlers {
     }
 
     /** 超时与实际回执竞争时，只有首先摘掉 pending 的一方可以裁决。 */
-    private synchronized void finish(Pending p, boolean commit) {
-        if (pending.get(p.pearl) != p) {
-            return;
-        }
-        pending.remove(p.pearl);
-        if (commit) {
-            remember(flights, p.pearl, p.next);
-        }
-        remember(decisions, p.next.hop, new Decision(p.pearl, p.source.peerId(), p.next.holder, commit));
-        reply(p.source, p.requestId, p.next.hop, commit);
-    }
-
-    private static <T> void remember(Map<UUID, T> history, UUID id, T value) {
-        history.remove(id);
-        history.put(id, value);
-        if (history.size() > MAX_HISTORY) {
-            history.remove(history.keySet().iterator().next());
+    private void finish(Pending p, boolean commit) throws IOException {
+        if (pending.remove(p.pearl, p)) {
+            UUID hop = p.next.hop();
+            if (commit) {
+                Entry entry = ledger.read(p.pearl);
+                Decision decision = entry.decisions().get(hop);
+                if (decision == null || decision.committed() || entry.consumed()) {
+                    throw new IOException("珍珠准备记录异常 " + p.pearl);
+                }
+                entry.decisions().put(hop, new Decision(decision.source(), decision.target(),
+                        decision.previousHop(), true));
+                ledger.save(entry.withFlight(p.next));
+            }
+            reply(p.source, p.requestId, hop, commit, false);
         }
     }
 
-    private static void reply(ControlConnection conn, long rid, UUID hop, boolean committed) {
+    private static void reply(ControlConnection conn, long rid, UUID hop, boolean committed, boolean retired) {
         JsonObject out = new JsonObject();
         out.addProperty(Protocol.RID_FIELD, rid);
         out.addProperty("phase", "result");
         out.addProperty("transferId", hop.toString());
         out.addProperty("handedOff", committed);
+        out.addProperty("retired", retired);
         conn.send(ControlMessage.of(MessageType.PEARL_HANDOFF, out));
     }
 
-    private synchronized void handleLanded(ControlConnection conn, ControlMessage msg) {
+    private void handleLanded(ControlConnection conn, ControlMessage msg) throws IOException {
         JsonObject j = msg.json();
         UUID id = uuid(j, "pearlId");
-        Flight flight = flights.get(id);
-        if (flight == null || pending.containsKey(id) || !activePrimary(conn)
-                || !flight.holder.equals(conn.peerId()) || !flight.hop.equals(uuid(j, "transferId"))
-                || !flight.dimension.equals(JsonUtil.getString(j, "dimension", ""))) {
+        if (id == null || !activePrimary(conn)) {
+            return;
+        }
+        Entry entry = ledger.read(id);
+        Flight flight = entry.flight();
+        if (flight == null || pending.containsKey(id)
+                || !flight.holder().equals(conn.peerId()) || !flight.hop().equals(uuid(j, "transferId"))
+                || !flight.dimension().equals(JsonUtil.getString(j, "dimension", ""))) {
             return;
         }
         double x = JsonUtil.getDouble(j, "x", Double.NaN);
@@ -212,28 +258,39 @@ public final class PearlHandlers {
             return; // 同时排除 NaN、无穷大和世界外坐标
         }
         // 回报必须仍在该组占用区或直接相邻缓冲区。持有过一颗珍珠不代表能任意指定玩家坐标。
-        ChunkKey hitKey = new ChunkKey(flight.dimension, (int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4);
-        UUID owner = registry.ownerOf(hitKey);
-        if (owner != null ? !owner.equals(flight.holder)
-                : hitKey.neighbors4().stream().noneMatch(k -> flight.holder.equals(registry.ownerOf(k)))) {
+        ChunkKey hitKey = new ChunkKey(flight.dimension(), (int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4);
+        if (!controls(flight.holder(), hitKey)) {
             return;
         }
-        flights.remove(id); // 落点只消费一次，重复帧不能二次扣血或传送
-        UUID group = groups.groupOf(flight.thrower);
+        // 已下线或死亡的抛出者也消费落点，重新上线不补传。发送前先写终态，
+        // 使重启后迟到的落点和旧区块副本都不能再次造成传送和伤害。
+        ledger.save(entry.landed());
+        UUID group = groups.groupOf(flight.thrower());
         ControlConnection target = group == null ? null : connections.apply(group);
         if (target == null || !activePrimary(target)) {
             return;
         }
         JsonObject hit = new JsonObject();
-        hit.addProperty("throwerUuid", flight.thrower.toString());
-        if (flight.life != null) {
-            hit.addProperty("life", flight.life.toString());
+        hit.addProperty("throwerUuid", flight.thrower().toString());
+        if (flight.life() != null) {
+            hit.addProperty("life", flight.life().toString());
         }
-        hit.addProperty("dimension", flight.dimension);
+        hit.addProperty("dimension", flight.dimension());
         hit.addProperty("x", x);
         hit.addProperty("y", y);
         hit.addProperty("z", z);
         target.send(ControlMessage.of(MessageType.PEARL_LANDED, hit));
+    }
+
+    private static ChunkKey key(JsonObject j) {
+        return new ChunkKey(JsonUtil.getString(j, "dimension", ""), JsonUtil.getInt(j, "x", Integer.MIN_VALUE),
+                JsonUtil.getInt(j, "z", Integer.MIN_VALUE));
+    }
+
+    private boolean controls(UUID group, ChunkKey key) {
+        UUID owner = registry.ownerOf(key);
+        return owner != null ? owner.equals(group)
+                : key.neighbors4().stream().anyMatch(k -> group.equals(registry.ownerOf(k)));
     }
 
     private static UUID uuid(JsonObject j, String key) {

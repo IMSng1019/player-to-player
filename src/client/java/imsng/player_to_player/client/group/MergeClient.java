@@ -40,6 +40,7 @@ public final class MergeClient {
         volatile PreparedTunnel tunnel;
         volatile ReliableChannel sync;
         volatile boolean commitReceived;
+        volatile PresyncSender.Proof proof;
 
         ActiveMerge(UUID id, UUID target, UUID source, UUID self, JsonArray sourceMembers) {
             this.id = id; this.target = target; this.source = source;
@@ -171,7 +172,7 @@ public final class MergeClient {
                 throw new IllegalStateException("预建传输已失效");
             if (!WorkerProcess.isManagedWorld() || merge.aborted.get())
                 throw new IllegalStateException("原组运行时已失效");
-            WorkerProcess.runPresync(channel, merge.id.toString(), true, merge.sourceMembers,
+            merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), true, merge.sourceMembers,
                     phase -> progress(conn, merge, phase, true));
             if (merge.aborted.get()) return;
             // 接收器已读完区块尾部及双向元数据版本屏障，同一流随后只交给游戏隧道准备协议。
@@ -236,7 +237,7 @@ public final class MergeClient {
                     ready.addProperty("op", "presync_ready");
                     ready.addProperty("mergeId", merge.id.toString());
                     TcpTunnel.writeHeader(channel, ready.toString());
-                    WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.sourceMembers, phase -> { });
+                    merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.sourceMembers, phase -> { });
                     if (merge.aborted.get()) return;
                     progress(conn, merge, "caught_up", true);
                     JsonObject tunnelHeader = JsonUtil.parseObject(TcpTunnel.readHeader(channel, 15));
@@ -300,7 +301,9 @@ public final class MergeClient {
             GroupHost.setPresyncHandler(null);
             // 新主先原子发布已提交的继承清单，再放行区块读取与迁移成员登录。
             try {
-                WorkerProcess.commitPresync(merge.id, msg.json().getAsJsonArray("inheritedChunks"))
+                WorkerProcess.commitPresync(merge.id, msg.json().getAsJsonArray("inheritedChunks"),
+                                msg.json().getAsJsonArray("inheritedClaims"),
+                                JsonUtil.getString(msg.json(), "tailDigest", ""))
                         .whenComplete((ignored, error) -> {
                             synchronized (MergeClient.class) {
                                 if (active != merge) return;
@@ -356,6 +359,10 @@ public final class MergeClient {
         report.addProperty("mergeId", merge.id.toString());
         report.addProperty("phase", phase);
         report.addProperty("success", success);
+        if (merge.proof != null) {
+            report.addProperty("tailDigest", merge.proof.tailDigest());
+            if (merge.yielding) report.addProperty("checkpointChunks", merge.proof.checkpointChunks());
+        }
         // 这些值来自计算进程实际应用并获得中心ACK的RPC结果；环境缓存版本或本地下载
         // 完成不构成迁移屏障。版本仅证明元数据，区块/玩家尾部仍由既有预同步屏障负责。
         if (merge.yielding || merge.receiving) {

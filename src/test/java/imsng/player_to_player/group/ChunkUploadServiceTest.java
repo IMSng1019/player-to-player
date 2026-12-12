@@ -33,6 +33,24 @@ class ChunkUploadServiceTest {
             new ChunkKey("minecraft:overworld", -7, 0);
 
     @Test
+    void transferPausesOrdinaryChunkWritesUntilAbort() {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(success());
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        ChunkUploadService service = new ChunkUploadService(connection, GROUP_ID, tasks::add, ignored -> { }, key -> true);
+        service.enqueue(KEY, chunkAt(1));
+        service.pauseForTransfer().join();
+        tasks.remove().run();
+        service.enqueue(KEY, chunkAt(2));
+        assertEquals(0, connection.requests.get());
+        assertEquals(0, tasks.size());
+        service.resumeAfterAbort();
+        tasks.remove().run();
+        assertEquals(1, connection.requests.get());
+        assertNull(service.latestSnapshot(KEY));
+    }
+
+    @Test
     void successfulAcknowledgementClearsCurrentSnapshot() {
         FakeConnection connection = new FakeConnection();
         connection.responses.add(success());

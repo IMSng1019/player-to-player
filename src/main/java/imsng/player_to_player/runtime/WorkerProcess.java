@@ -450,14 +450,17 @@ public final class WorkerProcess {
         session.rpc.request("presync_cancel", json);
     }
 
-    public static CompletableFuture<Void> commitPresync(UUID id, JsonArray inheritedChunks) {
+    public static CompletableFuture<Void> commitPresync(UUID id, JsonArray inheritedChunks,
+                                                        JsonArray inheritedClaims, String tailDigest) {
         JsonObject json = new JsonObject();
         json.addProperty("streamId", id.toString());
         json.add("inheritedChunks", Objects.requireNonNull(inheritedChunks, "缺少中心服继承区块清单"));
+        json.add("inheritedClaims", Objects.requireNonNull(inheritedClaims, "缺少中心服继承占用清单"));
+        json.addProperty("tailDigest", tailDigest);
         return requireSession().rpc.request("presync_commit", json).thenApply(ignored -> null);
     }
 
-    public static void runPresync(ReliableChannel channel, String id, boolean sending,
+    public static PresyncSender.Proof runPresync(ReliableChannel channel, String id, boolean sending,
                                   JsonArray sourceMembers, Consumer<String> progress) throws Exception {
         Session session = requireSession();
         if (session.streams.putIfAbsent(id, channel) != null) throw new IllegalStateException("重复预同步通道");
@@ -470,6 +473,8 @@ public final class WorkerProcess {
             ControlMessage confirmed = session.rpc.request(sending ? "presync_send" : "presync_receive", json).get();
             session.metadataVersion = confirmed.json().get("metadataVersion").getAsLong();
             session.metadataTerm = confirmed.json().get("metadataTerm").getAsLong();
+            return new PresyncSender.Proof(confirmed.json().get("tailDigest").getAsString(),
+                    confirmed.json().get("checkpointChunks").getAsInt());
         } finally { session.streams.remove(id); session.progress.remove(id); }
     }
 
@@ -500,7 +505,8 @@ public final class WorkerProcess {
         json.addProperty("playerId", playerId.toString()); json.addProperty("playerName", profile.getName());
         // 纹理值和签名来自中心服原版登录资料，与端口授权一起传递，不能仅传 UUID/name。
         json.add("properties", PlayerProfileWire.properties(profile));
-        try { session.rpc.request("authorize_socket", json).get(5, TimeUnit.SECONDS); }
+        // 冷启动首次授权还会由子服向中心核对权威玩家数据，必须覆盖远端请求的完整超时。
+        try { session.rpc.request("authorize_socket", json).get(25, TimeUnit.SECONDS); }
         catch (Exception error) { throw new IOException("游戏连接身份登记失败", error); }
     }
 

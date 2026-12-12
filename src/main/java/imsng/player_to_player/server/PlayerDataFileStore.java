@@ -26,6 +26,30 @@ public final class PlayerDataFileStore {
         java.util.Arrays.setAll(WRITE_LOCKS, ignored -> new Object());
     }
 
+    // 复合检查点已提交而 .dat 尚未全部刷盘时，普通写入不能抢跑；否则重启回放会回滚新背包。
+    // 这里保留短生命周期的文件路径和事务号，不在持有玩家锁时等待 WAL 或网络。
+    private static final java.util.concurrent.ConcurrentMap<Path, UUID> RESERVED =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static boolean reserve(Path file, UUID transaction) {
+        UUID holder = RESERVED.putIfAbsent(file.toAbsolutePath().normalize(), transaction);
+        return holder == null || holder.equals(transaction);
+    }
+
+    static void release(Path file, UUID transaction) {
+        RESERVED.remove(file.toAbsolutePath().normalize(), transaction);
+    }
+
+    static boolean pending(Path file) {
+        return RESERVED.containsKey(file.toAbsolutePath().normalize());
+    }
+
+    static boolean writeCheckpoint(Path dir, UUID id, byte[] bytes, UUID transaction) {
+        return withPlayerWriteLock(id, () -> transaction.equals(RESERVED.get(
+                dir.resolve(id + ".dat").toAbsolutePath().normalize()))
+                && writeLocked(dir, id, bytes));
+    }
+
     private PlayerDataFileStore() {
     }
 
@@ -59,7 +83,7 @@ public final class PlayerDataFileStore {
         Object lock = WRITE_LOCKS[(playerId.hashCode() & Integer.MAX_VALUE)
                 % WRITE_LOCKS.length];
         synchronized (lock) {
-            if (allowed == null || !allowed.getAsBoolean()) {
+            if (pending(dataDir.resolve(playerId + ".dat")) || allowed == null || !allowed.getAsBoolean()) {
                 return false;
             }
             return writeLocked(dataDir, playerId, gzipNbt);

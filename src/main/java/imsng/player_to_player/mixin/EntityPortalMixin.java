@@ -5,10 +5,13 @@ import imsng.player_to_player.group.PortalPreloader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.portal.PortalInfo;
+import net.minecraft.server.level.ServerPlayer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 传送门预检的注入点（Phase 4，规范"玩家进入传送门……提前加载另外一个维度的
@@ -32,6 +35,33 @@ public abstract class EntityPortalMixin {
         if (self.level() instanceof ServerLevel from && GroupRuntime.isManagedLevel(from)
                 && !self.isOnPortalCooldown() && self.canChangeDimensions()) {
             PortalPreloader.onEntityInPortal(self, from);
+        }
+    }
+
+    /**
+     * 末地门直接走 changeDimension，完全不调用 handleInsidePortal。取原版已算出的
+     * PortalInfo，不自己查高度图或搜索出口。下界门搜索到的出口也可能偏离预估位置。
+     * 玩家从末地返回时若走通关画面，原版没有调用这里，不能擅自预设其重生位置。
+     */
+    @Inject(method = "findDimensionEntryPoint(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/level/portal/PortalInfo;",
+            at = @At("RETURN"))
+    private void p2p$resolvedPortal(ServerLevel target, CallbackInfoReturnable<PortalInfo> cir) {
+        PortalInfo exit = cir.getReturnValue();
+        if (exit != null && GroupRuntime.isManagedLevel(target)) {
+            PortalPreloader.onResolvedExit(target, exit.pos);
+        }
+    }
+
+    /** 原版非玩家跨维度会建立新实体。仅成功返回了新实体才建立两端的分离依赖。 */
+    @Inject(method = "changeDimension(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/entity/Entity;",
+            at = @At("RETURN"))
+    private void p2p$machineTransfer(ServerLevel target, CallbackInfoReturnable<Entity> cir) {
+        Entity source = (Entity) (Object) this;
+        Entity moved = cir.getReturnValue();
+        if (moved != null && moved.level() == target && !(source instanceof ServerPlayer)
+                && source.level() instanceof ServerLevel from && from != target
+                && GroupRuntime.isManagedLevel(from) && GroupRuntime.isManagedLevel(target)) {
+            PortalPreloader.onMachineTransfer(source, moved);
         }
     }
 }

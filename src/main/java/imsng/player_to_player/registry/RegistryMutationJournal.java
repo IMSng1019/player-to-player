@@ -39,14 +39,18 @@ public final class RegistryMutationJournal {
     /** 周期 checkpoint 后保存回执与断连凭证的原子快照；WAL 负责跨文件窗口恢复。 */
     private final Path receiptSnapshotFile;
     private final int maxRecordBytes;
+    /** 写入中断且连截断也失败后，禁止继续在残帧后追加新记录。 */
+    private boolean requiresRecovery;
 
     /** 注册表 WAL 重放后的完整状态；回执与 ownership 必须来自同一条有序日志。 */
     public record ReplayState(
             Map<ChunkKey, UUID> claims,
             Map<UUID, ChunkReleaseReceipt> releaseReceipts,
-            Map<UUID, DisconnectClaimRecovery> disconnectRecoveries) {
+            Map<UUID, DisconnectClaimRecovery> disconnectRecoveries,
+            Map<UUID, MergeDecision> decisions) {
 
         public ReplayState {
+            decisions = Map.copyOf(decisions);
             claims = Map.copyOf(claims);
             releaseReceipts = Map.copyOf(releaseReceipts);
             disconnectRecoveries = Map.copyOf(disconnectRecoveries);
@@ -56,9 +60,11 @@ public final class RegistryMutationJournal {
     /** checkpoint 辅助快照，不包含由 RegistryStore 保存的 ownership 主表。 */
     public record AuxiliaryState(
             Map<UUID, ChunkReleaseReceipt> releaseReceipts,
-            Map<UUID, DisconnectClaimRecovery> disconnectRecoveries) {
+            Map<UUID, DisconnectClaimRecovery> disconnectRecoveries,
+            Map<UUID, MergeDecision> decisions) {
 
         public AuxiliaryState {
+            decisions = Map.copyOf(decisions);
             releaseReceipts = Map.copyOf(releaseReceipts);
             disconnectRecoveries = Map.copyOf(disconnectRecoveries);
         }
@@ -131,14 +137,14 @@ public final class RegistryMutationJournal {
     public synchronized AuxiliaryState loadAuxiliaryState() {
         if (receiptSnapshotFile == null
                 || !Files.isRegularFile(receiptSnapshotFile)) {
-            return new AuxiliaryState(Map.of(), Map.of());
+            return new AuxiliaryState(Map.of(), Map.of(), Map.of());
         }
         try {
             JsonObject root = JsonUtil.readFile(
                     receiptSnapshotFile, JsonObject.class);
             int version = root != null
                     ? JsonUtil.getInt(root, "version", -1) : -1;
-            if (version != 1 && version != 2) {
+            if (version != 1 && version != 2 && version != 3) {
                 throw new IllegalArgumentException("释放回执快照版本缺失或不支持");
             }
             JsonElement rawReceipts = root.get("receipts");
@@ -179,7 +185,16 @@ public final class RegistryMutationJournal {
                     }
                 }
             }
-            return new AuxiliaryState(result, recoveries);
+            Map<UUID, MergeDecision> decisions = new HashMap<>();
+            if (version >= 3) {
+                for (JsonElement raw : root.getAsJsonArray("mergeDecisions")) {
+                    MergeDecision decision = JsonUtil.GSON.fromJson(raw, MergeDecision.class);
+                    if (decisions.putIfAbsent(decision.mergeId(), decision) != null) {
+                        throw new IllegalArgumentException("辅助快照中合并决定重复");
+                    }
+                }
+            }
+            return new AuxiliaryState(result, recoveries, decisions);
         } catch (Exception e) {
             throw new IllegalStateException(
                     "读取注册表辅助快照失败: " + receiptSnapshotFile, e);
@@ -199,13 +214,21 @@ public final class RegistryMutationJournal {
     public synchronized void saveAuxiliaryState(
             Map<UUID, ChunkReleaseReceipt> receipts,
             Map<UUID, DisconnectClaimRecovery> recoveries) {
+        saveAuxiliaryState(receipts, recoveries, Map.of());
+    }
+
+    public synchronized void saveAuxiliaryState(
+            Map<UUID, ChunkReleaseReceipt> receipts,
+            Map<UUID, DisconnectClaimRecovery> recoveries,
+            Map<UUID, MergeDecision> decisions) {
         if (receiptSnapshotFile == null) {
             return;
         }
         Objects.requireNonNull(receipts, "receipts");
         Objects.requireNonNull(recoveries, "recoveries");
         JsonObject root = new JsonObject();
-        root.addProperty("version", 2);
+        root.addProperty("version", 3);
+        root.add("mergeDecisions", JsonUtil.GSON.toJsonTree(decisions.values()));
         JsonArray array = new JsonArray();
         receipts.values().stream()
                 .sorted(java.util.Comparator.comparing(
@@ -259,6 +282,13 @@ public final class RegistryMutationJournal {
         append(json);
     }
 
+    /** COMMITTED 帧自身就是整组迁移动作，不能将决定和归属拆为两次 force。 */
+    void appendMerge(MergeDecision decision) {
+        JsonObject json = base("merge", decision.sourceId());
+        json.add("decision", JsonUtil.GSON.toJsonTree(decision));
+        append(json);
+    }
+
     public void appendMigrateGroup(UUID from, UUID to) {
         JsonObject json = base("migrate_group", from);
         json.addProperty("to", to.toString());
@@ -301,12 +331,21 @@ public final class RegistryMutationJournal {
             Map<ChunkKey, UUID> baseline,
             Map<UUID, ChunkReleaseReceipt> receiptBaseline,
             Map<UUID, DisconnectClaimRecovery> recoveryBaseline) {
+        return replayState(baseline, receiptBaseline, recoveryBaseline, Map.of());
+    }
+
+    public synchronized ReplayState replayState(
+            Map<ChunkKey, UUID> baseline,
+            Map<UUID, ChunkReleaseReceipt> receiptBaseline,
+            Map<UUID, DisconnectClaimRecovery> recoveryBaseline,
+            Map<UUID, MergeDecision> decisionBaseline) {
+        Map<UUID, MergeDecision> decisions = new HashMap<>(decisionBaseline);
         Map<ChunkKey, UUID> result = new HashMap<>(baseline);
         Map<UUID, ChunkReleaseReceipt> receipts = new HashMap<>(receiptBaseline);
         Map<UUID, DisconnectClaimRecovery> recoveries =
                 new HashMap<>(recoveryBaseline);
         if (file == null || !Files.isRegularFile(file)) {
-            return new ReplayState(result, receipts, recoveries);
+            return new ReplayState(result, receipts, recoveries, decisions);
         }
         try (FileChannel channel = FileChannel.open(file,
                 StandardOpenOption.READ, StandardOpenOption.WRITE)) {
@@ -345,11 +384,11 @@ public final class RegistryMutationJournal {
                             bytes, 0, length, StandardCharsets.UTF_8);
                     if (!text.isBlank()) {
                         try {
-                            apply(result, receipts, recoveries, decodeRecord(text));
+                            apply(result, receipts, recoveries, decisions, decodeRecord(text));
                         } catch (RecoverableTailException e) {
                             if (offset == fileSize) {
                                 truncateTail(channel, lineStart);
-                                return new ReplayState(result, receipts, recoveries);
+                                return new ReplayState(result, receipts, recoveries, decisions);
                             }
                             throw new IllegalStateException(
                                     "注册表变更日志损坏，行 " + lineNumber, e);
@@ -370,7 +409,7 @@ public final class RegistryMutationJournal {
                 // 必然属于未确认写入，截断后才能保证下次 append 不接在残片后。
                 truncateTail(channel, lineStart);
             }
-            return new ReplayState(result, receipts, recoveries);
+            return new ReplayState(result, receipts, recoveries, decisions);
         } catch (IOException e) {
             throw new IllegalStateException("读取注册表变更日志失败: " + file, e);
         }
@@ -413,6 +452,7 @@ public final class RegistryMutationJournal {
         if (file == null) {
             return;
         }
+        if (requiresRecovery) throw new IllegalStateException("注册表日志异常，须重启恢复: " + file);
         byte[] line = (JsonUtil.GSON.toJson(frame(json)) + "\n").getBytes(
                 StandardCharsets.UTF_8);
         if (line.length - 1 > maxRecordBytes) {
@@ -424,11 +464,25 @@ public final class RegistryMutationJournal {
             try (FileChannel channel = FileChannel.open(file,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                     StandardOpenOption.APPEND)) {
-                ByteBuffer buffer = ByteBuffer.wrap(line);
-                while (buffer.hasRemaining()) {
-                    channel.write(buffer);
+                long start = channel.size();
+                try {
+                    ByteBuffer buffer = ByteBuffer.wrap(line);
+                    while (buffer.hasRemaining()) {
+                        channel.write(buffer);
+                    }
+                    channel.force(true);
+                } catch (IOException | RuntimeException failure) {
+                    // force 失败时换行可能已写完整，若直接追加 ABORT，重启会同时读到
+                    // COMMITTED 和 ABORTED。先退回本次写入前的完整边界，再允许重试。
+                    try {
+                        channel.truncate(start);
+                        channel.force(true);
+                    } catch (IOException | RuntimeException rollbackFailure) {
+                        requiresRecovery = true;
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                    throw failure;
                 }
-                channel.force(true);
             }
         } catch (IOException e) {
             throw new IllegalStateException("追加注册表变更日志失败: " + file, e);
@@ -438,6 +492,7 @@ public final class RegistryMutationJournal {
     private static void apply(Map<ChunkKey, UUID> state,
                               Map<UUID, ChunkReleaseReceipt> receipts,
                               Map<UUID, DisconnectClaimRecovery> recoveries,
+                              Map<UUID, MergeDecision> decisions,
                               JsonObject json) {
         String type = requiredString(json, "type");
         if ("replace_all".equals(type)) {
@@ -508,6 +563,25 @@ public final class RegistryMutationJournal {
                 // pending EXIT_BEGIN 已在退出 ledger 中耐久后才追加本记录；从这里起
                 // manifest 自身成为恢复证据，旧断连 tombstone 必须原子失效。
                 recoveries.remove(group);
+            }
+            case "merge" -> {
+                MergeDecision decision = JsonUtil.GSON.fromJson(json.get("decision"), MergeDecision.class);
+                MergeDecision old = decisions.get(decision.mergeId());
+                if (!group.equals(decision.sourceId()) || (old != null && !old.samePlan(decision))) {
+                    throw new IllegalArgumentException("同一合并编号不能更换参与方");
+                }
+                // 辅助快照已写完、WAL 尚未清空就崩溃时，不能让重放旧准备记录回退终态，
+                // 也不能再次迁走同一玩家后来新建组取得的区块。
+                if (old != null && old.state() != MergeDecision.State.PENDING) {
+                    if (decision.state() != MergeDecision.State.PENDING && !old.equals(decision)) {
+                        throw new IllegalArgumentException("同一次合并出现互斥的终态");
+                    }
+                    return;
+                }
+                decisions.put(decision.mergeId(), decision);
+                if (decision.state() == MergeDecision.State.COMMITTED) {
+                    state.replaceAll((key, owner) -> group.equals(owner) ? decision.targetId() : owner);
+                }
             }
             case "migrate_group" -> {
                 UUID to = UUID.fromString(requiredString(json, "to"));

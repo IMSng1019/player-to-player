@@ -5,15 +5,21 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.SplitRegion;
 import imsng.player_to_player.util.JsonUtil;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -33,8 +39,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * <b>为何用探测而非预申请</b>：claimWithRetry 会真的占下区块 —— 玩家若中途退出
  * 传送门，那个永远不会被加载的占用也永远不会随卸载释放（泄漏）。只读探测
- * （CHUNK_PROBE_REQUEST）无副作用。末地传送门无等待窗口（接触即传），
- * 无"提前"可言，由门控兜底，不在此处理。
+ * （CHUNK_PROBE_REQUEST）无副作用。末地门没有站立倒计时，在原版确认目的地后
+ * 直接探测。物品和方块跨维度成功后再记录真实两端，用于判断分离是否会切断机器。
  * <p>
  * 线程模型：{@link #onEntityInPortal} 在服务器主线程（Entity tick 内），只做
  * 限速查表 + 坐标换算；探测请求异步，回调在 Netty 线程（只打触发信号，不阻塞）。
@@ -46,11 +52,14 @@ public final class PortalPreloader {
     /** 同一落点两次预检的最小间隔（毫秒）：站在门里每 tick 都会触发事件，须限速。 */
     private static final long PROBE_INTERVAL_MILLIS = 5_000;
 
-    /** 目的地探测半径（区块）：落点区块 + 一圈（传送门搜索半径 16 格 ≈ 1 区块）。 */
+    /** 只读预检落点及周边一圈，原版实际搜索范围更大时由确认落点的回调补查。 */
     private static final int PROBE_RADIUS_CHUNKS = 1;
 
     /** 限速表：目的区块 → 上次预检时刻。 */
     private static final Map<ChunkKey, Long> lastProbe = new ConcurrentHashMap<>();
+    private record Crossing(ChunkKey from, ChunkKey to) {}
+    /** 主线程访问。按区块对合并事件，长期运转的机器不会按物品数积累记录。 */
+    private static final Map<Crossing, Long> crossings = new HashMap<>();
 
     private PortalPreloader() {
     }
@@ -58,6 +67,7 @@ public final class PortalPreloader {
     /** 世界会话拆除时清理状态（幂等）。 */
     public static void reset() {
         lastProbe.clear();
+        crossings.clear();
     }
 
     /**
@@ -83,9 +93,21 @@ public final class PortalPreloader {
         // 与原版传送门相同，先缩放实体的浮点坐标，再按目标世界边界截断并取整。
         var pos = target.getWorldBorder().clampToBounds(entity.getX() * scale,
                 entity.getY(), entity.getZ() * scale);
-        int destChunkX = pos.getX() >> 4;
-        int destChunkZ = pos.getZ() >> 4;
-        String dimension = targetKey.location().toString();
+        probeArea(conn, groupId, targetKey.location().toString(), pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
+    /** 使用原版求得的目标位置。末地平台与返回位置无需本模组再加载一次地形。 */
+    public static void onResolvedExit(ServerLevel target, Vec3 position) {
+        ControlConnection conn = GroupRuntime.conn();
+        UUID group = GroupRuntime.activeGroupId();
+        if (conn != null && conn.isOpen() && group != null) {
+            probeArea(conn, group, target.dimension().location().toString(),
+                    (int) Math.floor(position.x) >> 4, (int) Math.floor(position.z) >> 4);
+        }
+    }
+
+    private static void probeArea(ControlConnection conn, UUID groupId, String dimension,
+                                  int destChunkX, int destChunkZ) {
         if (!shouldProbe(new ChunkKey(dimension, destChunkX, destChunkZ), net.minecraft.Util.getMillis())) {
             return;
         }
@@ -96,8 +118,56 @@ public final class PortalPreloader {
                 probe(conn, groupId, new ChunkKey(dimension, destChunkX + dx, destChunkZ + dz));
             }
         }
-        LOGGER.debug("传送门预检: {} → {} 区块({},{})",
-                entity.getUUID(), dimension, destChunkX, destChunkZ);
+        LOGGER.debug("传送门预检: {} 区块({},{})", dimension, destChunkX, destChunkZ);
+    }
+
+    public static void onMachineTransfer(Entity original, Entity moved) {
+        recordCrossing(location(original), location(moved), net.minecraft.Util.getMillis());
+    }
+
+    private static ChunkKey location(Entity entity) {
+        return new ChunkKey(entity.level().dimension().location().toString(),
+                entity.chunkPosition().x, entity.chunkPosition().z);
+    }
+
+    static void recordCrossing(ChunkKey from, ChunkKey to, long now) {
+        crossings.put(new Crossing(from, to), now);
+    }
+
+    /** 即使长期只有单人运行也清除两端已卸载的路径，避免探索世界后保留无效记录。 */
+    static void pruneCrossings(ChunkClaimClient claims, long now) {
+        crossings.entrySet().removeIf(e -> now - e.getValue() >= SplitMonitor.SPLIT_HOLD_MILLIS
+                && (!claims.isClaimed(e.getKey().from) || !claims.isClaimed(e.getKey().to)));
+    }
+
+    /**
+     * 下界门出口会有真实 PORTAL 票据。末地门没有这种票据，只在两端都跟踪加载、
+     * 且物料传送尚未停止满分离观察期时保护路径。两种情况都只影响分离规划，不创建
+     * 任何票据。真实票据若仍在则不按墙钟超时，低 TPS 时仍保留原版的有效时长。
+     */
+    static List<SplitRegion> machineRegions(Set<ChunkKey> tracked, Set<ChunkKey> portals, long now) {
+        Set<ChunkKey> endpoints = new HashSet<>();
+        crossings.entrySet().removeIf(e -> {
+            Crossing path = e.getKey();
+            boolean recent = now - e.getValue() < SplitMonitor.SPLIT_HOLD_MILLIS;
+            if (!tracked.contains(path.from) || !tracked.contains(path.to)) return !recent;
+            if (!recent && !hasPortalTicket(path.to, portals)) return true;
+            endpoints.add(path.from);
+            endpoints.add(path.to);
+            return false;
+        });
+        return endpoints.stream().map(key -> new SplitRegion(key.dimension(),
+                key.x(), key.x(), key.z(), key.z())).toList();
+    }
+
+    private static boolean hasPortalTicket(ChunkKey exit, Set<ChunkKey> portals) {
+        // 原版票据以门块为中心，最大 21 格宽的门可能让实体落在相邻区块。
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                if (portals.contains(new ChunkKey(exit.dimension(), exit.x() + dx, exit.z() + dz))) return true;
+            }
+        }
+        return false;
     }
 
     /** 物品流、矿车和玩家共用目的区块限速。硬上限避免大量一次性实体造成会话内泄漏。 */
@@ -121,7 +191,8 @@ public final class PortalPreloader {
         json.addProperty("groupId", groupId.toString());
         conn.request(ControlMessage.of(MessageType.CHUNK_PROBE_REQUEST, json))
                 .whenComplete((resp, err) -> {
-                    if (err != null || resp == null
+                    if (err != null || resp == null || conn != GroupRuntime.conn()
+                            || !groupId.equals(GroupRuntime.activeGroupId())
                             || resp.type() != MessageType.CHUNK_PROBE_RESPONSE
                             || !JsonUtil.getBoolean(resp.json(), "blocked", false)) {
                         return; // 空闲/探测失败：等玩家真正穿门时由门控兜底

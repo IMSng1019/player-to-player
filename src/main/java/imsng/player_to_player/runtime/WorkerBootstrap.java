@@ -30,6 +30,7 @@ public final class WorkerBootstrap {
     private static ControlClient client;
     private static final Map<MessageType, MessageHandler> FORWARDED = new ConcurrentHashMap<>();
     private static final WorkerIdentityTable IDENTITIES = new WorkerIdentityTable();
+    private static final WorkerPlayerRestore RESTORE = new WorkerPlayerRestore();
     private static volatile PresyncReceiver receiver;
     private static volatile WorkerStream presyncStream;
     private static volatile String presyncId;
@@ -168,6 +169,14 @@ public final class WorkerBootstrap {
                     MessageHandler handler = FORWARDED.get(forwarded.type());
                     if (handler == null) throw new IllegalArgumentException("未支持的运行时推送: " + forwarded.type());
                     handler.handle(new RemoteControl(), forwarded);
+                    if (forwarded.type() == MessageType.PERMISSION_RELAY && forwarded.json().has("members")
+                            && NodeContext.get().groupId().toString().equals(JsonUtil.getString(
+                                    forwarded.json(), "groupId", ""))) {
+                        Set<UUID> current = new HashSet<>();
+                        for (var entry : forwarded.json().getAsJsonArray("members"))
+                            current.add(UUID.fromString(entry.getAsJsonObject().get("uuid").getAsString()));
+                        RESTORE.retainMembers(current);
+                    }
                 }
                 case "authorize_socket" -> {
                     UUID player = UUID.fromString(message.json().get("playerId").getAsString());
@@ -178,7 +187,20 @@ public final class WorkerBootstrap {
                     CompletableFuture<Void> ready = active == null
                             ? CompletableFuture.completedFuture(null) : active.awaitPlayer(player);
                     // 权限推送和预建隧道激活可先于本地发布到达。异步等待，不堵塞接收 COMMIT 的 IPC。
-                    return ready.orTimeout(4, TimeUnit.SECONDS).thenApply(ignored -> {
+                    return ready.thenCompose(ignored -> {
+                        // 房主在启动前已由 LocalWorldLauncher 安装，迁入成员刚刚经过提交屏障。
+                        // 其他成员首次登录必须取得本组可读取的中心最新版，不能信任旧 worker 的存档。
+                        if (player.equals(NodeContext.get().clientId())
+                                || (active != null && active.sourceMembers().contains(player)))
+                            return CompletableFuture.completedFuture(null);
+                        MinecraftServer server = GroupRuntime.server();
+                        if (server == null || stopping || retired)
+                            throw new IllegalStateException("当前计算实例不可用");
+                        return RESTORE.prepare(player, server.getWorldPath(LevelResource.PLAYER_DATA_DIR),
+                                () -> PlayerDataClient.requestAuthoritative(new RemoteControl(), player), ThreadPools.io());
+                    }).orTimeout(20, TimeUnit.SECONDS).thenApply(ignored -> {
+                        if (stopping || retired || !remoteConnected)
+                            throw new IllegalStateException("玩家授权期间计算实例已失效");
                         IDENTITIES.grant(port, profile);
                         return WorkerRpc.ok();
                     });
@@ -265,8 +287,13 @@ public final class WorkerBootstrap {
                 // 快照链承接时，在冻结和传输之前拒绝本次交接，让原组保持运行。
                 CompletableFuture.runAsync(() -> MetadataRuntime.assertTransferSafe(server),
                         GroupControlTasks.executor(server)).get();
-                if (sending) new PresyncSender(stream, server, GroupRuntime.claims(), id, progress).run();
-                else local.run();
+                PresyncSender.Proof proof;
+                if (sending) {
+                    proof = new PresyncSender(stream, server, GroupRuntime.claims(), id, progress).run();
+                } else {
+                    local.run();
+                    proof = new PresyncSender.Proof(local.tailDigest(), 0);
+                }
                 // 快照生成期间还可能进入不可迁移状态；源端此时已冻结，最终再检查一次。
                 CompletableFuture.runAsync(() -> MetadataRuntime.assertTransferSafe(server),
                         GroupControlTasks.executor(server)).get();
@@ -293,6 +320,8 @@ public final class WorkerBootstrap {
                     MetadataTransferFence.of(applied).write(output, true);
                 }
                 JsonObject confirmed = new JsonObject();
+                confirmed.addProperty("tailDigest", proof.tailDigest());
+                confirmed.addProperty("checkpointChunks", proof.checkpointChunks());
                 confirmed.addProperty("worldId", applied.worldId());
                 confirmed.addProperty("metadataVersion", applied.version());
                 confirmed.addProperty("metadataTerm", applied.term());
@@ -328,9 +357,18 @@ public final class WorkerBootstrap {
             throw new IllegalStateException("预同步提交没有对应的已准备事务");
         Set<ChunkKey> inherited = new HashSet<>();
         for (var value : json.getAsJsonArray("inheritedChunks")) inherited.add(ChunkKey.parse(value.getAsString()));
+        Set<ChunkKey> ownership = new HashSet<>(inherited);
+        for (var value : json.getAsJsonArray("inheritedClaims")) {
+            if (!ownership.add(ChunkKey.parse(value.getAsString())))
+                throw new IllegalArgumentException("重复的继承区块占用");
+        }
         return CompletableFuture.supplyAsync(() -> {
             try {
-                local.commit(inherited);
+                synchronized (RESTORE) {
+                    local.commit(inherited, json.get("tailDigest").getAsString(),
+                            () -> GroupRuntime.claims().adoptInherited(ownership));
+                    RESTORE.adopted(local.sourceMembers());
+                }
             } catch (IOException failure) {
                 throw new CompletionException(failure);
             }

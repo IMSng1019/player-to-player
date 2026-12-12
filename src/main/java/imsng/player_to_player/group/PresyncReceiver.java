@@ -1,10 +1,10 @@
 package imsng.player_to_player.group;
 
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.Sha256;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.Tag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestInputStream;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -28,8 +29,7 @@ import java.util.function.Consumer;
  * 预同步接收端（Phase 3，合并接管方 B 侧；协议见 {@link PresyncProtocol}）。
  * <p>
  * 当前实现只暂存区块 NBT 和玩家文件，不运行影子服务端，也不重放每 tick 事件。
- * 实体分区、POI、世界 SavedData 与任意模组内存状态尚未在此协议中完整覆盖，
- * 因此不能宣称与运行中的影子世界等价；完整热迁移必须另行实现这些状态的屏障。
+ * 区块附带的扩展标签一同传输，未序列化的模组内存状态不会自动迁移。
  * <ul>
  *   <li>区块记录 → 解压校验 → {@link PresyncStore}（B 集成服务端的加载门控
  *       申请授予后直接消费，省服务端往返）；</li>
@@ -62,6 +62,7 @@ public final class PresyncReceiver {
     private final CompletableFuture<Void> published = new CompletableFuture<>();
     private boolean prepared;
     private boolean committed;
+    private String tailDigest;
     private volatile boolean cancelled;
 
     /** 与入库互斥，返回后旧接收线程不能再次写暂存库或玩家文件。 */
@@ -85,14 +86,33 @@ public final class PresyncReceiver {
         return sourceMembers.contains(player) ? published.copy() : CompletableFuture.completedFuture(null);
     }
 
-    /** 在元数据屏障和中心服 COMMIT 均确认后调用，失败不得再让客户端读取旧存档。 */
-    public synchronized void commit(Set<ChunkKey> inherited) throws IOException {
+    public Set<UUID> sourceMembers() {
+        return sourceMembers;
+    }
+
+    /** 尾部已经完整收到，可供中心比对双方的摘要。 */
+    public synchronized String tailDigest() {
+        if (!prepared) throw new IllegalStateException("预同步尚未完成");
+        return tailDigest;
+    }
+
+    void commit(Set<ChunkKey> inherited, String expectedDigest) throws IOException {
+        commit(inherited, expectedDigest, () -> { });
+    }
+
+    /** 中心 COMMIT 后先登记完整归属，只有本次检查点内的区块才发布本地缓存。 */
+    public synchronized void commit(Set<ChunkKey> inherited, String expectedDigest, Runnable registerOwnership)
+            throws IOException {
         requireActive();
         if (!prepared || committed) throw new IOException("预同步事务未准备完成或已提交");
         committed = true;
         try {
+            if (!tailDigest.equals(expectedDigest)) throw new IOException("中心决议与本次尾部摘要不符");
             if (!inherited.containsAll(playerChunks))
                 throw new IOException("中心服继承清单未覆盖迁移玩家的位置，拒绝开放登录");
+            if (!inherited.stream().allMatch(pending::contains))
+                throw new IOException("接管缓存缺少中心确认的检查点区块");
+            registerOwnership.run();
             for (var player : stagedPlayers.entrySet()) {
                 Files.move(player.getValue(), playerDataDir.resolve(player.getKey() + ".dat"),
                         StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -108,10 +128,11 @@ public final class PresyncReceiver {
         }
     }
 
-    private synchronized void prepare() throws IOException {
+    private synchronized void prepare(String digest) throws IOException {
         requireActive();
         if (!stagedPlayers.keySet().equals(sourceMembers)) throw new IOException("迁移成员的玩家最终态不完整");
         pending.prepare();
+        tailDigest = digest;
         prepared = true;
     }
 
@@ -142,7 +163,9 @@ public final class PresyncReceiver {
     }
 
     private void readRecords() throws Exception {
-        DataInputStream in = new DataInputStream(channel.inputStream());
+        // 摘要覆盖所有记录及 TAIL_DONE，不读取随后共用同一流的元数据或游戏握手。
+        var digest = Sha256.newDigest();
+        DataInputStream in = new DataInputStream(new DigestInputStream(channel.inputStream(), digest));
         DataOutputStream out = new DataOutputStream(channel.outputStream());
         int chunks = 0;
         int players = 0;
@@ -203,7 +226,7 @@ public final class PresyncReceiver {
                 }
                 case PresyncProtocol.TYPE_TAIL_DONE -> {
                     if (!snapshotDone) throw new IOException("预同步尾部早于快照结束");
-                    prepare();
+                    prepare(Sha256.toHex(digest.digest()));
                     readNanos += System.nanoTime() - readStarted;
                     PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_ACK_TAIL);
                     LOGGER.info("预同步 {} 完成: 共 {} 区块 / {} 玩家（含尾部最终态）gzip_bytes={}"
@@ -258,12 +281,8 @@ public final class PresyncReceiver {
             if (!sourceMembers.contains(uuid) || stagedPlayers.containsKey(uuid))
                 throw new IOException("预同步玩家不属于本次迁移或重复发送: " + uuid);
             CompoundTag tag = PlayerStateNbt.decodeValidated(gzip);
-            if (tag.contains("UUID") && (!tag.hasUUID("UUID") || !uuid.equals(tag.getUUID("UUID"))))
-                throw new IOException("预同步玩家 UUID 与记录不符: " + uuid);
-            // 玩家落点必须随本次流完整到达。区块坐标要先向下取整，负坐标不能直接转 int。
-            var pos = tag.getList("Pos", Tag.TAG_DOUBLE);
-            ChunkKey anchor = new ChunkKey(tag.getString("Dimension"),
-                    (int) Math.floor(pos.getDouble(0) / 16.0), (int) Math.floor(pos.getDouble(2) / 16.0));
+            PlayerStateNbt.verifyIdentity(tag, uuid);
+            ChunkKey anchor = PlayerStateNbt.anchor(tag);
             if (!pending.contains(anchor)) throw new IOException("迁移玩家所在区块缺失: " + anchor);
             playerChunks.add(anchor);
             Files.createDirectories(playerDataDir);

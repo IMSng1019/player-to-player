@@ -1,5 +1,6 @@
 package imsng.player_to_player.mixin;
 
+import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkUploadService;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.registry.ChunkKey;
@@ -54,6 +55,6 @@ public abstract class ChunkStorageMixin {
         var releases = GroupRuntime.preUnloads();
         // 最终态已由可靠释放流程接管，原版随后的本地保存不再排一份普通上行。
         if (releases != null && releases.isReleasing(key)) return;
-        uploads.enqueue(key, tag);
+        uploads.enqueue(key, ChunkState.attach(level, pos, tag.copy()));
     }
 }
