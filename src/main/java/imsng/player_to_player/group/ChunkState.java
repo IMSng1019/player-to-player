@@ -20,9 +20,12 @@ import net.minecraft.world.entity.ai.village.poi.PoiSection;
 import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.UUID;
@@ -51,7 +54,95 @@ public final class ChunkState {
     }
 
     public static CompoundTag snapshot(ServerLevel level, ChunkAccess chunk) {
+        // 结构起点的 holder 也可能读到了 FULL 存档。包装类只转发部分方法，直接写它
+        // 会丢失居住时间、方块实体位置及待后处理位置。解包不会把这列提升为活动区块。
+        if (chunk instanceof ImposterProtoChunk imposter) chunk = imposter.getWrapped();
+        if (chunk instanceof LevelChunk full && full.getLevel() != level) {
+            throw new IllegalArgumentException("保存区块与所属世界不一致");
+        }
         return attach(level, chunk.getPos(), ChunkSerializer.write(level, chunk));
+    }
+
+    /**
+     * 1.20.4 的原版回调本来就持有这两个 ListTag。复用相同引用，等创建独立快照时
+     * 才复制内容，避免给每一列都额外缓存一份完整 NBT。回调的生命周期由原版掌管。
+     */
+    private record DeferredPostLoad(LevelChunk.PostLoadProcessor original, ListTag blocks,
+                                    ListTag legacyEntities, BitSet lights) implements LevelChunk.PostLoadProcessor {
+        @Override
+        public void run(LevelChunk chunk) {
+            // 纯光照列的原版回调为空。仍使用相同的 postLoad 生命周期释放区段位图。
+            if (original != null) original.run(chunk);
+        }
+    }
+
+    public static LevelChunk.PostLoadProcessor retainPostLoad(LevelChunk.PostLoadProcessor original,
+                                                              CompoundTag tag) {
+        var blocks = tag.getList("block_entities", Tag.TAG_COMPOUND);
+        var legacy = tag.getList("entities", Tag.TAG_COMPOUND);
+        BitSet lights = tag.getBoolean("isLightOn") ? lightLayers(tag) : null;
+        if (blocks.isEmpty() && legacy.isEmpty() && lights == null) return original;
+        return new DeferredPostLoad(original, blocks, legacy, lights);
+    }
+
+    /** 未消费的旧版地形内嵌实体仍归原版 postLoad 处理，不能混入独立 entities 区域文件。 */
+    public static void restorePostLoad(LevelChunk.PostLoadProcessor processor, CompoundTag tag) {
+        if (!(processor instanceof DeferredPostLoad pending)) return;
+        restoreDeferredList(tag, "block_entities", pending.blocks(), true);
+        restoreDeferredList(tag, "entities", pending.legacyEntities(), false);
+        if (pending.lights() != null && tag.getBoolean("isLightOn")) {
+            // queueSectionData 异步排队，刚刚读到的光层有可能还无法从光照引擎取回。
+            // 快照缺层时撤掉完成标记，由下次原版 LIGHT 阶段重算。绝不覆盖较新的光照。
+            BitSet actual = lightLayers(tag);
+            BitSet missing = (BitSet) pending.lights().clone();
+            if (actual != null) missing.andNot(actual);
+            if (!missing.isEmpty()) tag.remove("isLightOn");
+        }
+    }
+
+    /** 按原版区段的有符号字节 Y 分配两个位，最多 64 字节，不持有任何亮度数组。 */
+    private static BitSet lightLayers(CompoundTag terrain) {
+        BitSet result = null;
+        for (Tag raw : terrain.getList("sections", Tag.TAG_COMPOUND)) {
+            var section = (CompoundTag) raw;
+            boolean block = section.contains("BlockLight", Tag.TAG_BYTE_ARRAY);
+            boolean sky = section.contains("SkyLight", Tag.TAG_BYTE_ARRAY);
+            if (!block && !sky) continue;
+            if (result == null) result = new BitSet();
+            int index = (section.getByte("Y") - Byte.MIN_VALUE) * 2;
+            if (block) result.set(index);
+            if (sky) result.set(index + 1);
+        }
+        return result;
+    }
+
+    private static void restoreDeferredList(CompoundTag tag, String key, ListTag pending, boolean blocks) {
+        if (pending.isEmpty()) return;
+        var saved = tag.getList(key, Tag.TAG_COMPOUND);
+        if (saved.isEmpty()) {
+            tag.put(key, pending.copy());
+            return;
+        }
+        // 原版一般只走上面的空表路径。若模组在 postLoad 之前已经写入部分记录，
+        // 保留它们的最新内容，避免同一位置的箱子或同一 UUID 的实体被写两遍。
+        var positions = new HashSet<BlockPos>();
+        var identities = new HashSet<UUID>();
+        for (Tag value : saved) {
+            var entry = (CompoundTag) value;
+            if (blocks) positions.add(blockEntityPosition(entry));
+            else addIdentities(entry, identities);
+        }
+        for (Tag value : pending) {
+            var entry = (CompoundTag) value;
+            if (blocks ? positions.contains(blockEntityPosition(entry))
+                    : entry.hasUUID("UUID") && identities.contains(entry.getUUID("UUID"))) continue;
+            saved.add(entry.copy());
+        }
+    }
+
+    // 方块实体存档用小写 x/y/z，和 NbtUtils.readBlockPos 的大写坐标不同。
+    private static BlockPos blockEntityPosition(CompoundTag entry) {
+        return new BlockPos(entry.getInt("x"), entry.getInt("y"), entry.getInt("z"));
     }
 
     /** 调用者传入独立的地形标签，避免将网络扩展写入 Worker 本地原版存档。 */

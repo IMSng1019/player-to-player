@@ -45,16 +45,16 @@ import java.util.concurrent.CompletableFuture;
  * 规范判据："两个加载区域的渲染区块的周围 4 个区块的周围 4 个区块无交集并且
  * 时长达到 10s 时则将其分为两个组客户端"。
  * <p>
- * <b>缓冲层的几何（易错点，曾实现错）</b>：规范正文明确"
- * <b>周围四个区块：指东西南北四个直接相邻区块</b>"，因此"周围 4 格"是
- * <b>四邻十字形</b>扩张，其扩张两次 = <b>曼哈顿距离 ≤ 2</b> 的十字带
- * （东西 ±2、南北 ±2 的十字，而非 5×5 方块）；两十字带无交集 ⟺ 两渲染矩形
- * 的<b>曼哈顿间隙 &gt; 2</b>。{@link #BLOCKS_INTERSECT} 即该判据（O(1) 矩形运算）。
+ * <b>候选分离与最终授权是两次检查。</b>候选判据沿用项目原有的保守矩形缓冲。
+ * 计算同维度两渲染区域在 X、Z 两轴上的最近区块间距，任一轴超过两格即不直接相连。
+ * 此处取两轴间距的最大值（切比雪夫距离），在对角线方向比两次四邻扩张保留更多连接。
+ * 例如两轴间距均为 2 时，玩家仍属同一连通分量。该判断只需常数次矩形运算，
+ * 不会读区块，也不会改变原版票据。详见 {@link #blocksIntersect}。
  * <p>
- * 注意：曼哈顿间隙 = 两轴区间距的<b>最大值</b>（等价于逐块取 min 后的间隙），
- * 不是两轴之和。"取和"会把对角方向的分离也算作相交（把距离判据变成切比雪夫
- * 方块，缓冲层最厚处多出 2 格），使该分离的组迟迟不分离 —— 与 DESIGN.md
- * 第 12.5 节的"曼哈顿间隙"判据不符。
+ * 进入候选的玩家仍需等待区域规划。原版生成邻域可沿对角传播，故规划还要复核
+ * 实际占用、未完成申请、可重载区域与特殊票据。中心的逐区块申请始终检查目标和
+ * 东西南北四个邻区。渲染矩形的缓冲不能替代这次校验，已满足计时条件也不保证
+ * 一定能够在这一轮交接。
  * <p>
  * <b>组分离（Phase 4）</b>：把"间隙 ≤ 2 且同维度"视为连通边，对全组玩家做
  * <b>连通分量</b>划分 —— 不含主客户端本人的分量整体离组（规范"单端分离是特殊的
@@ -74,8 +74,8 @@ import java.util.concurrent.CompletableFuture;
  * 本实现复用耐久写回与加载门控，因此会有明确的等待阶段；完整影子实例热备仍是
  * 后续架构工作。超时不强制移交所有权，改走排空后回滚，避免旧副本继续写入。
  * <p>
- * 线程模型：{@link #tick} 在集成服务端主线程（GroupServerHooks 约每秒驱动一次），
- * 只做矩形运算与计时；序列化在主线程（微秒级），上传/请求转 io 池。
+ * 线程模型：{@link #tick} 在集成服务端主线程运行。约每秒检测一次候选，准备确认后每 tick 推进事务。
+ * 序列化在主线程执行，上传和网络请求转交 IO 池。
  */
 public final class SplitMonitor {
 
@@ -84,7 +84,7 @@ public final class SplitMonitor {
     /** 无交集须持续的时长（规范：10s）。 */
     static final long SPLIT_HOLD_MILLIS = 10_000;
 
-    /** 膨胀边距（"周围4格的周围4格" = 四邻十字形扩张两次 = 曼哈顿距离 2）。 */
+    /** 候选分离时允许的最大单轴间距。 */
     private static final int MARGIN_CHUNKS = 2;
     /** 已生成区块重新加载仍需实体与光照邻域；保守留四圈，不能把活跃边缘当成历史世代外圈。 */
     private static final int RELOAD_EDGE_CHUNKS = 4;
@@ -107,6 +107,18 @@ public final class SplitMonitor {
     /** 终态已确认且本地加载围栏已解除后，才允许中心把暂离的源组玩家送回原 worker。 */
     private static SplitOperation pendingSourceResume;
 
+    /** 按优先顺序尝试，确保同一事务只采用一种预约和排空策略。 */
+    private enum SplitMode {
+        FULL_ISLAND,       // 整个生成范围彼此独立
+        SAVED_ISLAND,      // 已经生成的离组区域可以独立重载
+        SETTLED_FRINGE,    // 需要先清退留组一侧的闲置世代外圈
+        RELOAD_SOURCE;     // 最后才允许留组玩家一起重载
+
+        boolean compactDeparture() {
+            return this == SAVED_ISLAND || this == SETTLED_FRINGE;
+        }
+    }
+
     private static final class SplitOperation {
         final UUID splitId = UUID.randomUUID();
         final MinecraftServer server;
@@ -116,8 +128,8 @@ public final class SplitMonitor {
         final String signature;
         final Map<UUID, ServerPlayer> departing;
         final Map<UUID, ServerPlayer> participants;
-        final boolean reloadSource;
-        final boolean compactDeparture;
+        final SplitMode mode;
+        boolean playersGone;
         final Map<UUID, ChunkKey> participantLocations;
         final List<SplitRegion> regions;
         final Map<UUID, CompletableFuture<Void>> finalUploads = new HashMap<>();
@@ -139,7 +151,7 @@ public final class SplitMonitor {
 
         SplitOperation(MinecraftServer server, ControlConnection connection, ChunkClaimClient claims,
                        UUID groupId, String signature, Map<UUID, ServerPlayer> departing,
-                       Map<UUID, ServerPlayer> allPlayers, boolean reloadSource, boolean compactDeparture,
+                       Map<UUID, ServerPlayer> allPlayers, SplitMode mode,
                        List<SplitRegion> regions, MetadataSnapshot metadata) {
             this.server = server;
             this.connection = connection;
@@ -147,9 +159,8 @@ public final class SplitMonitor {
             this.groupId = groupId;
             this.signature = signature;
             this.departing = Map.copyOf(departing);
-            this.participants = reloadSource ? Map.copyOf(allPlayers) : this.departing;
-            this.compactDeparture = compactDeparture;
-            this.reloadSource = reloadSource;
+            this.mode = mode;
+            this.participants = mode == SplitMode.RELOAD_SOURCE ? Map.copyOf(allPlayers) : this.departing;
             Map<UUID, ChunkKey> locations = new HashMap<>();
             allPlayers.forEach((id, player) -> locations.put(id, new ChunkKey(
                     player.serverLevel().dimension().location().toString(),
@@ -254,7 +265,7 @@ public final class SplitMonitor {
 
     // ------------------------------------------------------------ 判定
 
-    /** 以"同维度且缓冲十字带相交（曼哈顿间隙 ≤ 2）"为连通边，划分玩家连通分量（并查集）。 */
+    /** 以同维度且两轴间距都不超过两格为连通边，使用并查集划分玩家连通分量。 */
     private static List<List<ServerPlayer>> computeComponents(List<ServerPlayer> players,
                                                               int viewDistance) {
         int n = players.size();
@@ -305,14 +316,14 @@ public final class SplitMonitor {
     }
 
     /**
-     * 两渲染区域（以玩家所在区块为中心、半边长 viewDistance 的矩形）的
-     * "周围4格×2"缓冲十字带是否相交 —— 即{@link #MARGIN_CHUNKS}判据本身。
+     * 检查两玩家是否仍落在同一分离缓冲范围内。
      * <p>
-     * gapX/gapZ 分别为两矩形在 X / Z 轴上的区间距（重叠为 0）。逐块看：两矩形
-     * 在轴上的最近距离分别是 gapX / gapZ，故曼哈顿间隙 = gapX + gapZ（对角时
-     * 为两者之和）；而"两侧各扩张 2 格的十字带仍相交"⟺ gapX ≤ 2 <b>且</b>
-     * gapZ ≤ 2 ⟺ max(gapX, gapZ) ≤ 2。两种写法在轴对齐时等价，但后者直接表达
-     * "相交"、无需先算间隙再比大小，也更不容易被误写成切比雪夫方块判据。
+     * 每个玩家的渲染方形以所在区块为中心，半边长为 viewDistance。
+     * 两个中心在单轴上的距离扣除两倍半边长后，得到两方形的最近区块间距。
+     * 若两方形已在该轴重叠，间距记为零。只有两轴间距都不超过
+     * {@link #MARGIN_CHUNKS} 才保留这条连通边。
+     * 跨维度的玩家在调用前单独处理。
+     * 这一步仅确定连通分量。交接范围仍以实际区块需求和服务端预约为准。
      * <p>
      * 抽成纯静态方法是为了可单测：本包在单元测试环境无法构造 {@code ServerPlayer}。
      */
@@ -370,25 +381,33 @@ public final class SplitMonitor {
             logDeferred(signature, "无法安全规划特殊票据范围: " + unsafeTickets);
             return;
         }
-        boolean reloadSource = false;
-        boolean compactDeparture = false;
+        SplitMode mode = SplitMode.FULL_ISLAND;
         if (planned.isEmpty() && SplitRegionPlan.reloadDemandSeparated(departingReloadDemand, remainingReloadDemand)) {
             String notReady = reloadReadinessProblem(server, viewDistance);
             if (notReady != null) {
                 inFlight.remove(signature);
-                logDeferred(signature, "等待普通加载范围完整生成后重建源组", notReady);
+                logDeferred(signature, "等待普通加载范围完整生成后规划交接", notReady);
                 return;
             }
             // 离组端的 FULL 及保存链都已就绪，可按重载边缘找岛。仍预约整座实际占用岛，
             // 并给留组玩家保留全部世代半径：只缩离组一侧，避免留组的 PLAYER 票据继续
-            // 保有离组 holder 而无法完成排空。若真实世代岛相连，仍须走原来的全组重载。
+            // 保有离组 holder 而无法完成排空。
             planned = SplitRegionPlan.plan(tracked, departingReloadDemand, remainingDemand, specialTickets);
-            compactDeparture = planned.isPresent();
-            if (!compactDeparture) {
+            mode = SplitMode.SAVED_ISLAND;
+            if (planned.isEmpty()) {
+                // 生成已经完成，但两侧原版 PLAYER 传播范围仍然相接。额外保留至 BIOMES，
+                // 只允许在留组侧不再需要的结构起点外圈执行一次受控的原版卸载。
+                int keepRadius = retainedRadius(viewDistance);
+                var retained = allPlayers.entrySet().stream().filter(e -> !departing.containsKey(e.getKey()))
+                        .map(e -> playerDemand(e.getValue(), keepRadius)).toList();
+                planned = SplitRegionPlan.planSettled(departingReloadDemand, retained, specialTickets);
+                mode = SplitMode.SETTLED_FRINGE;
+            }
+            if (planned.isEmpty()) {
                 List<SplitRegion> allDemand = new ArrayList<>(departingDemand);
                 allDemand.addAll(remainingDemand);
                 planned = SplitRegionPlan.planReload(tracked, allDemand, specialTickets);
-                reloadSource = planned.isPresent();
+                mode = SplitMode.RELOAD_SOURCE;
             }
         }
         if (planned.isEmpty()) {
@@ -401,11 +420,11 @@ public final class SplitMonitor {
             return;
         }
         SplitOperation operation = new SplitOperation(server, conn, claims, groupId,
-                signature, departing, allPlayers, reloadSource, compactDeparture, planned.get(), metadata);
+                signature, departing, allPlayers, mode, planned.get(), metadata);
         // 必须在发prepare前登记：离组端收到服务端通知后可能比prepared应答更早断线。
         activeSplit = operation;
-        LOGGER.info("分离开始准备: split={} 离组人数={} 重建源组加载={} 已生成区域单独交接={} 暂离人数={} 完整区域={}",
-                operation.splitId, departing.size(), reloadSource, compactDeparture, operation.participants.size(), operation.regions);
+        LOGGER.info("分离开始准备: split={} 离组人数={} 交接模式={} 暂离人数={} 完整区域={}",
+                operation.splitId, departing.size(), mode, operation.participants.size(), operation.regions);
         sendPhase(operation, "prepare");
     }
 
@@ -492,7 +511,7 @@ public final class SplitMonitor {
             ChunkKey location = new ChunkKey(player.serverLevel().dimension().location().toString(),
                     player.chunkPosition().x, player.chunkPosition().z);
             if (!operation.contains(location)) operation.cancelRequested = true;
-            if ((operation.reloadSource || operation.compactDeparture)
+            if (operation.mode != SplitMode.FULL_ISLAND
                     && !location.equals(operation.participantLocations.get(departing.getKey()))) {
                 // 准备通知在途时仍可能发生传送/跨区块移动；原先验证为FULL的范围此时
                 // 已不覆盖新落点。保留最终玩家状态并回滚重连，不能提交后再制造生成桥。
@@ -523,7 +542,17 @@ public final class SplitMonitor {
         if (operation != null && operation.splitId.equals(splitId)) operation.cancelRequested = true;
     }
 
-    /** 主线程每秒推进，无主线程等待网络。网络失败转status，绝不把未知commit结果当作回滚。 */
+    /** 资格按秒检查，已经冻结的事务每 tick 看一次完成条件，避免单纯等待采样周期。 */
+    static boolean busy() {
+        return activeSplit != null || pendingSourceResume != null;
+    }
+
+    static boolean draining() {
+        var operation = activeSplit;
+        return operation != null && operation.prepared;
+    }
+
+    /** 无主线程等待网络。网络失败转 status，绝不把未知 commit 结果当作回滚。 */
     private static void advanceSplit(MinecraftServer server) {
         SplitOperation operation = activeSplit;
         if (operation == null || operation.server != server) return;
@@ -551,11 +580,20 @@ public final class SplitMonitor {
             return operation.participants.containsValue(player)
                     || (id != null && operation.participants.containsKey(id));
         });
+        operation.playersGone = playersGone;
         boolean claimsGone = operation.claims.isSplitDrained();
-        boolean holdersGone = holdersDrained(operation);
+        boolean holdersGone = claimsGone && holdersDrained(operation);
         boolean playersSaved = operation.finalUploads.size() == operation.participants.size()
                 && operation.finalUploads.values().stream()
                 .allMatch(future -> future.isDone() && !future.isCompletedExceptionally());
+        if (operation.mode == SplitMode.SETTLED_FRINGE && operation.cancelRequested && playersGone && !operation.resolveStatus) {
+            // 确认仍在 prepare 阶段且只打算回滚。若离组区域出现新票据，不能为等它消失
+            // 永久冻结。此处不移交任何已有写权，原组重连仍需经各坐标的可靠释放屏障。
+            // commit 应答不明时 advanceSplit 的 status 分支优先处理，不能在此猜测提交结果。
+            operation.claims.cancelSplitDrain();
+            sendPhase(operation, "cancel");
+            return;
+        }
         if (playersGone && claimsGone && holdersGone && (playersSaved || operation.cancelRequested)) {
             if (!operation.cancelRequested && !operation.finalMetadataFlushed) {
                 flushMetadataTail(operation, true);
@@ -575,13 +613,34 @@ public final class SplitMonitor {
         }
     }
 
+    /** 原版 31 级玩家票据传播到 33 级是 FULL，再向外保留所有 BIOMES 及更高要求。 */
+    private static int retainedRadius(int viewDistance) {
+        return viewDistance + 2 + ChunkStatus.getDistance(ChunkStatus.BIOMES);
+    }
+
+    /** 仅冻结后的离组边界允许回收。正常游戏、合并、退出等流程不会进入。 */
+    public static List<SplitRegion> settledDrain(ServerLevel level) {
+        SplitOperation operation = activeSplit;
+        if (operation == null || operation.mode != SplitMode.SETTLED_FRINGE || !operation.playersGone
+                // 撤销时本地围栏可能早于中心回执解除，先到的重连已经可以产生新需求。
+                // 提交结果未知时同样只查询状态，不得再次清退这批坐标。
+                || operation.cancelRequested || operation.resolveStatus || operation.requestInFlight
+                || !operation.drainStarted || !operation.ownsTickFreeze || !GroupRuntime.isTickFrozen()
+                || operation.server != level.getServer() || GroupRuntime.claims() != operation.claims
+                || GroupRuntime.isExitDraining()) return List.of();
+        return operation.regions;
+    }
+
     private static boolean holdersDrained(SplitOperation operation) {
         for (ServerLevel level : operation.server.getAllLevels()) {
             String dimension = level.dimension().location().toString();
             ChunkMapSplitAccess chunks = (ChunkMapSplitAccess) level.getChunkSource().chunkMap;
             for (var holder : chunks.player_to_player$updatingChunks().values()) {
                 ChunkPos pos = holder.getPos();
-                if (operation.contains(new ChunkKey(dimension, pos.x, pos.z))) return false;
+                // 玩家票据仍会传播至远处，但一个从未加载内容的调度槽没有世界数据可交接。
+                // 此例外只限于已隔离的结构外圈。新需求仍经 EMPTY 申请，不能读旧的 future。
+                if (operation.contains(new ChunkKey(dimension, pos.x, pos.z))
+                        && !(operation.mode == SplitMode.SETTLED_FRINGE && GenerationFringe.vacant(holder))) return false;
             }
             for (var holder : chunks.player_to_player$pendingUnloads().values()) {
                 ChunkPos pos = holder.getPos();
@@ -605,7 +664,7 @@ public final class SplitMonitor {
             request.addProperty("metadataVersion", metadata.version());
         }
         if ("prepare".equals(phase)) {
-            request.addProperty("reloadSource", operation.reloadSource);
+            request.addProperty("reloadSource", operation.mode == SplitMode.RELOAD_SOURCE);
             JsonArray members = new JsonArray();
             operation.departing.keySet().forEach(id -> members.add(id.toString()));
             request.add("departingClientIds", members);
@@ -654,7 +713,7 @@ public final class SplitMonitor {
         String phase = JsonUtil.getString(reply.json(), "phase", "");
         // prepare的应答可能丢失；后续status直接返回终态时仍需恢复源组重连义务。
         // 只接受本次明确请求过的能力，且确认单调，不让迟到的旧应答取消已承担的义务。
-        operation.sourceReloadConfirmed |= operation.reloadSource
+        operation.sourceReloadConfirmed |= operation.mode == SplitMode.RELOAD_SOURCE
                 && JsonUtil.getBoolean(reply.json(), "reloadSource", false);
         operation.resolveStatus = false;
         if ("committed".equals(phase)) {
@@ -674,7 +733,7 @@ public final class SplitMonitor {
                         "metadataWorldId", operation.metadataWorldId))
                         && operation.metadataTerm == JsonUtil.getLong(reply.json(), "metadataTerm", operation.metadataTerm);
                 if (metadataProblem != null || !sameBarrier || "cancel_requested".equals(phase)
-                        || (operation.reloadSource && !operation.sourceReloadConfirmed)) {
+                        || (operation.mode == SplitMode.RELOAD_SOURCE && !operation.sourceReloadConfirmed)) {
                     operation.cancelRequested = true;
                     operation.nextRequestAt = System.currentTimeMillis();
                     LOGGER.warn("分离尚未开始区域排空，取消失效准备: split={} reason={}", operation.splitId,
@@ -686,7 +745,8 @@ public final class SplitMonitor {
                 flushMetadataTail(operation, false);
             }
             if ("cancel_requested".equals(phase)) operation.cancelRequested = true;
-            operation.nextRequestAt = System.currentTimeMillis() + 1_000;
+            // 正常准备不额外等待一秒。status 轮询与真正的网络失败仍分别限速。
+            operation.nextRequestAt = System.currentTimeMillis() + ("status".equals(sentPhase) ? 1_000 : 0);
         } else {
             // 不认识的状态不改变所有权；持续status由服务端TTL给离组端显示明确失败。
             operation.resolveStatus = true;
@@ -780,8 +840,9 @@ public final class SplitMonitor {
             if (operation != null && !operation.drainStarted) {
                 // 确认期间游戏仍在运行。成员新增、留组人员靠近或视距变化均使之前的
                 // 窄预约失去依据。离组者断开前的位置另由 onPlayerDisconnect 检查。
-                if (operation.compactDeparture) {
-                    int fullRadius = server.getPlayerList().getViewDistance() + ChunkStatus.maxDistance() + 2;
+                if (operation.mode.compactDeparture()) {
+                    int view = server.getPlayerList().getViewDistance();
+                    int fullRadius = operation.mode == SplitMode.SETTLED_FRINGE ? retainedRadius(view) : view + ChunkStatus.maxDistance() + 2;
                     for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                         UUID id = canonicalId(player);
                         if (id == null || !operation.participantLocations.containsKey(id)) return "分离准备期间出现新玩家";
@@ -797,7 +858,7 @@ public final class SplitMonitor {
                     }
                 }
                 List<SplitRegion> current = specialTicketRegions(server, operation.claims.trackedKeysSnapshot());
-                if (operation.reloadSource ? !current.isEmpty()
+                if ((operation.mode == SplitMode.RELOAD_SOURCE || operation.mode == SplitMode.SETTLED_FRINGE) ? !current.isEmpty()
                         : current.stream().anyMatch(ticket -> operation.regions.stream().anyMatch(ticket::overlaps))) {
                     return "分离准备期间出现新的重叠特殊票据或跨维度机器活动";
                 }

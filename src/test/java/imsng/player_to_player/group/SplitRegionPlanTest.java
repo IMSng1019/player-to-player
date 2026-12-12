@@ -59,6 +59,27 @@ class SplitRegionPlanTest {
     }
 
     @Test
+    void onlyGenerationJobsNearTheReservedAreaMayBlockTheDrain() {
+        var regions = List.of(region(18, 46, 20, 48));
+        assertTrue(GenerationFringe.near(regions, DIM, 5, 7, 13));
+        assertFalse(GenerationFringe.near(regions, DIM, 4, 7, 13));
+        assertFalse(GenerationFringe.near(regions, "minecraft:the_end", 24, 36, 13));
+        assertFalse(GenerationFringe.near(regions, DIM, Integer.MAX_VALUE, Integer.MIN_VALUE, 13));
+    }
+
+    @Test
+    void settledBridgeReservesTheActualReloadAndKeepsBiomeAndSpecialTicketsOut() {
+        var departure = List.of(region(18, 46, 20, 48));
+        var retained = List.of(region(-15, 15, -16, 14));
+        assertEquals(departure, SplitRegionPlan.planSettled(departure, retained, List.of()).orElseThrow());
+        assertTrue(SplitRegionPlan.planSettled(departure, retained, List.of(region(0, 0, 0, 0))).isEmpty());
+        assertTrue(SplitRegionPlan.planSettled(List.of(region(16, 44, -1, 27)), retained, List.of()).isEmpty(),
+                "四邻触碰留组 BIOMES 时必须回退");
+        assertTrue(SplitRegionPlan.planSettled(List.of(), retained, List.of()).isEmpty());
+        assertTrue(SplitRegionPlan.planSettled(departure, List.of(), List.of()).isEmpty());
+    }
+
+    @Test
     void generationBridgeCanBeReservedWholeWithoutPretendingItIsAlreadyTwoIslands() {
         Set<ChunkKey> tracked = rectangle(-23, 55, -24, 57);
         List<SplitRegion> demand = List.of(region(-24, 24, -25, 23), region(8, 56, 10, 58));

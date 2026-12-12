@@ -2,6 +2,7 @@ package imsng.player_to_player.server;
 
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkTickets;
+import imsng.player_to_player.group.PresyncStore;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.ThreadPools;
 import net.minecraft.nbt.CompoundTag;
@@ -37,6 +38,8 @@ final class IdleTicketIndex {
     private final Executor decoder;
     private final Map<ChunkKey, ChunkTickets.Snapshot> current = new HashMap<>();
     private final Set<ChunkKey> invalid = new HashSet<>();
+    /** 仅保留确认为纯地形的已落盘坐标。复用票据索引解压结果，不再读盘或保留第二份 NBT。 */
+    private final Set<ChunkKey> idleTerrain = new HashSet<>();
     private Map<ChunkKey, ChunkTickets.Snapshot> published;
     private CompletableFuture<List<Update>> decoding;
     private int applied;
@@ -75,6 +78,13 @@ final class IdleTicketIndex {
         return published;
     }
 
+    /** 尚未完成新一批日志分析时不提供任何旧证明。 */
+    boolean canReleaseTerrain(ChunkKey key) {
+        checkThread();
+        return decoding == null && !journal.hasTicketChanges() && invalid.isEmpty()
+                && idleTerrain.contains(key) && !current.containsKey(key);
+    }
+
     /**
      * 同时只有一批在途。后台取走记录后 hasTicketChanges 可能为空，仍须等这一批应用完。
      * 大存档重启时把主线程上的更新分摊到多次轮询，绝不等待解压线程。
@@ -106,7 +116,7 @@ final class IdleTicketIndex {
     }
 
     /** null 仅标记损坏的记录，等待同一坐标的后续有效版本修复，不能据此撤销旧强加载。 */
-    private record Update(ChunkKey key, ChunkTickets.Snapshot snapshot) { }
+    private record Update(ChunkKey key, ChunkTickets.Snapshot snapshot, boolean terrainOnly, boolean legacy) { }
 
     private static List<Update> decode(Map<ChunkKey, DurableChunkJournal.Entry> changes) {
         List<Update> result = new ArrayList<>();
@@ -116,7 +126,11 @@ final class IdleTicketIndex {
                 CompoundTag tag = NbtIo.readCompressed(new ByteArrayInputStream(entry.payload()),
                         NbtAccounter.create(MAX_NBT_BYTES));
                 // 老版本只含地形，缺失整个附属状态不表示玩家执行了 /forceload remove。
-                if (!tag.contains(ChunkState.KEY)) continue;
+                if (!tag.contains(ChunkState.KEY)) {
+                    // 老版记录只撤销旧的回收依据，保留已知强加载票据。
+                    result.add(new Update(key, null, false, true));
+                    continue;
+                }
                 CompoundTag state = tag.getCompound(ChunkState.KEY);
                 if (!tag.contains("xPos", Tag.TAG_INT) || !tag.contains("zPos", Tag.TAG_INT)
                         || tag.getInt("xPos") != key.x() || tag.getInt("zPos") != key.z()
@@ -124,10 +138,10 @@ final class IdleTicketIndex {
                     throw new IllegalArgumentException("区块坐标或附属状态版本不匹配");
                 }
                 var snapshot = ChunkTickets.read(new ChunkPos(key.x(), key.z()), state);
-                result.add(new Update(key, snapshot));
+                result.add(new Update(key, snapshot, PresyncStore.isIdleTerrain(key, tag), false));
             } catch (IOException | RuntimeException failure) {
                 LOGGER.error("区块 {} 加载票据无效，暂停无人模拟并等待新存档", key.asString(), failure);
-                result.add(new Update(key, null));
+                result.add(new Update(key, null, false, false));
             }
         }
         return result;
@@ -137,6 +151,9 @@ final class IdleTicketIndex {
         ChunkKey key = change.key();
         ForcedChunksSavedData saved = dimensions.get(key.dimension());
         if (saved == null) return; // 暂时未安装的维度保留在日志中，下一次启动再恢复。
+        if (change.terrainOnly()) idleTerrain.add(key);
+        else idleTerrain.remove(key);
+        if (change.legacy()) return;
         var snapshot = change.snapshot();
         if (snapshot == null) {
             invalid.add(key);

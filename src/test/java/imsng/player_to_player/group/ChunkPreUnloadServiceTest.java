@@ -39,6 +39,25 @@ class ChunkPreUnloadServiceTest {
     }
 
     @Test
+    void idleUnloadsLeaveSpaceForTheWholeBatchAndStopDuringExit() {
+        var ack = new CompletableFuture<Void>();
+        var calls = new AtomicInteger();
+        var service = service(false, false, true, calls, new AtomicReference<>(), ack, new AtomicInteger());
+        // 本轮最多再清八列。已有 24 个待确认释放时还有余量，第 25 个必须让下一轮等待。
+        for (int i = 0; i < 24; i++) {
+            service.begin(new ChunkKey("minecraft:overworld", i, 0), false, this::snapshotFuture);
+        }
+        assertTrue(service.hasIdleCapacity());
+        service.begin(KEY, false, this::snapshotFuture);
+        assertEquals(25, calls.get());
+        assertFalse(service.hasIdleCapacity());
+        ack.complete(null);
+        assertTrue(service.hasIdleCapacity());
+        service.beginExitPreparation();
+        assertFalse(service.hasIdleCapacity());
+    }
+
+    @Test
     void duplicateBeginSharesOneBarrierAndOneRelease() {
         CompletableFuture<Void> release = new CompletableFuture<>();
         AtomicInteger releaseCalls = new AtomicInteger();

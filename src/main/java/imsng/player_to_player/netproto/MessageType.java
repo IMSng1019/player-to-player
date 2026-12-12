@@ -59,7 +59,7 @@ public enum MessageType {
     ENV_UPLOAD_RESULT(19),
 
     // ---------------------------------------------------------- 区块注册 20-29
-    /** C→S 申请加载区块（json: dimension, x, z, groupId）。服务端检查本块+四邻。 */
+    /** C→S 申请加载区块（json: dimension, x, z, groupId；可选布尔 forward 仅提示同连接排队次序）。服务端检查本块+四邻。 */
     CHUNK_CLAIM_REQUEST(20),
     /** S→C 申请结果（granted / 拒绝原因：占用组、阻塞区块；hasServerData 指示走服务端数据还是种子生成）。 */
     CHUNK_CLAIM_RESPONSE(21),

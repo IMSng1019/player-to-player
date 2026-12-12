@@ -24,6 +24,21 @@ final class SplitRegionPlan {
     }
 
     /**
+     * 两侧 FULL 已经落到保存链后，新的计算端只需预约重载边缘。保留侧另留到 BIOMES，
+     * 因此预约连同四邻在保留侧至多落在 STRUCTURE_STARTS 传播层。这里仅决定能否申请
+     * 预约，不直接划拨任何坐标。旧数据必须在冻结后真正卸载、确认写回才可交给新组。
+     * 有跨维度机器或其他特殊票据时不启用这条路径。
+     */
+    static Optional<List<SplitRegion>> planSettled(Collection<SplitRegion> departingReload,
+                                                   Collection<SplitRegion> remainingBiomes,
+                                                   Collection<SplitRegion> specialTickets) {
+        if (!specialTickets.isEmpty() || !reloadDemandSeparated(departingReload, remainingBiomes)) {
+            return Optional.empty();
+        }
+        return Optional.of(List.copyOf(departingReload));
+    }
+
+    /**
      * 渲染区域已经分开，但原版仍用 PLAYER 传播等级保留旧世代外圈时，不能从这个
      * 连通岛中直接截一半。预约整个原组的范围，让所有游戏连接暂离，由原版撤销
      * PLAYER 票据并完成最终写回/卸载；随后两组从已生成的存档重新建立加载需求。

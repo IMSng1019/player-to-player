@@ -123,7 +123,7 @@ class SplitMonitorProcessSmokeTest {
         var prepareAt = new java.util.concurrent.atomic.AtomicLong();
         // 按实际控制请求计数。恢复源组和重启离组进程分别统计，防止截取脚下区块
         // 刚就绪时的瞬间占用，把稍后仍会发生的外圈申请漏掉。
-        var loadCounts = new int[3][3];
+        var loadCounts = new int[4][3];
         var phaseIndex = new java.util.concurrent.atomic.AtomicInteger();
         CompletableFuture<JsonObject> prepared = new CompletableFuture<>();
         CompletableFuture<JsonObject> committed = new CompletableFuture<>();
@@ -291,6 +291,7 @@ class SplitMonitorProcessSmokeTest {
                 Path earlyPreparation = WorkerProcess.currentDirectory().resolve("split-probe-premature.json");
                 long generationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
                 while (!Files.isRegularFile(fullReady) && System.nanoTime() < generationDeadline) {
+                    assertTrue(WorkerProcess.isRunning(), "工作服已提前退出");
                     if (prepared.isCompletedExceptionally()) prepared.get();
                     assertFalse(Files.isRegularFile(earlyPreparation), "普通FULL需求未就绪时不得开始卸载，见" + earlyPreparation);
                     Thread.sleep(20);
@@ -302,7 +303,12 @@ class SplitMonitorProcessSmokeTest {
             JsonObject request = prepared.get(scenario.holdBoundaryClaim() ? 15 : scenario.observationSeconds(), TimeUnit.SECONDS);
             // 穿过父进程和实际独立 Fabric 子服的回环 IPC，孤立组不应返回任何真实等待项。
             assertTrue(WorkerProcess.mergeContacts(remote, UUID.randomUUID()).get(10, TimeUnit.SECONDS).isEmpty());
-            if (!realChunks) assertEquals(1, corruptReleases.get(), "失败的安装必须归还旧授权");
+            if (!realChunks) {
+                assertEquals(1, corruptReleases.get(), "失败的安装必须归还旧授权");
+                assertTrue(new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
+                        java.nio.charset.Charset.forName(System.getProperty("native.encoding", "UTF-8")))
+                        .contains("SPLIT_PROBE_DIRECTION_OK"), "真实玩家的连续移动和停下均应被采样");
+            }
             request.addProperty("prepareAt", prepareAt.get());
             if (fullReadiness != null) {
                 request.addProperty("fullReadyAt", fullReadiness.get("fullReadyAt").getAsLong());
@@ -313,7 +319,7 @@ class SplitMonitorProcessSmokeTest {
             assertEquals(0, prematurePreparation.get(), "普通FULL需求未完成前不得发起重载交接");
             assertEquals("prepare", request.get("phase").getAsString());
             assertEquals(1, request.getAsJsonArray("departingClientIds").size());
-            if (scenario.moveHost()) assertTrue(reloadSource.get(), "现场共享生成依赖岛必须走源组重载交接");
+            if (scenario.moveHost()) assertFalse(reloadSource.get(), "只被已完成的生成外圈相连时，留组玩家应保持原连接");
             if (warmDeparture) {
                 assertFalse(reloadSource.get(), "已存盘的独立加载岛不应迫使留组玩家断开重连");
                 assertTrue(loadCounts[0][1] > 0, "真实读取前一进程已经生成的地形");
@@ -327,13 +333,47 @@ class SplitMonitorProcessSmokeTest {
                 while (!Files.isRegularFile(completed) && System.nanoTime() < deadline) Thread.sleep(20);
                 assertTrue(Files.isRegularFile(completed), "收到commit回执后原组必须解除冻结并保留主客户端");
                 request.add("commit", commit);
-                if (reloadSource.get()) {
-                    assertTrue(playerData.containsKey(sourceGroup.toString()), "重载源主必须先有最终玩家快照");
+                if (scenario.moveHost()) {
+                    if (reloadSource.get())
+                        assertTrue(playerData.containsKey(sourceGroup.toString()), "重载源主必须先有最终玩家快照");
                     UUID member = UUID.fromString(request.getAsJsonArray("departingClientIds").get(0).getAsString());
                     assertTrue(playerData.containsKey(member.toString()), "离组成员必须先有最终玩家快照");
-                    request.addProperty("sourceReloaded", true);
+                    request.addProperty("sourceReloaded", reloadSource.get());
                     request.addProperty("savedChunkCount", chunkData.size());
+                    var fringe = new ChunkKey("minecraft:overworld", scenario.destinationX() - 22, scenario.destinationZ());
+                    assertTrue(registry.claimsOf(sourceGroup).contains(fringe), "冷生成外圈至少应保留一个静默期");
+                    request.addProperty("beforeIdle", registry.claimsOf(sourceGroup).size());
+                    Path working = WorkerProcess.currentDirectory();
+                    Path idle = working.resolve("split-probe-idle");
+                    long idleDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (!Files.isRegularFile(idle) && System.nanoTime() < idleDeadline) Thread.sleep(20);
+                    assertTrue(Files.isRegularFile(idle), "闲置结构起点在完整生成后应分批写回释放");
                     var retainedClaims = java.util.Set.copyOf(registry.claimsOf(sourceGroup));
+                    request.addProperty("afterIdle", retainedClaims.size());
+                    // 只看总数无法排除“误退一块活动地形，同时多留一块外圈”。逐坐标核实
+                    // 原版 FULL 向外传播到 BIOMES 的完整范围仍在，且清理没有增加新的申请。
+                    int keep = scenario.viewDistance() + 5;
+                    for (int dx = -keep; dx <= keep; dx++) {
+                        for (int dz = -keep; dz <= keep; dz++) {
+                            var key = new ChunkKey("minecraft:overworld", scenario.destinationX() + dx, scenario.destinationZ() + dz);
+                            assertTrue(retainedClaims.contains(key), () -> "误退留组所需地形 " + key);
+                        }
+                    }
+                    assertTrue(retainedClaims.size() < request.get("beforeIdle").getAsInt());
+                    assertTrue(chunkData.containsKey(fringe), "清理前必须保存已有结构状态");
+                    UUID neighbour = UUID.randomUUID();
+                    assertTrue(registry.tryClaim(fringe, neighbour).granted(), "无关组已能独立申请该位置");
+                    assertTrue(registry.release(fringe, neighbour));
+                    phaseIndex.set(3);
+                    Files.writeString(working.resolve("split-probe-reload-fringe"), "ready");
+                    Path back = working.resolve("split-probe-reloaded");
+                    long backDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                    while (!Files.isRegularFile(back) && System.nanoTime() < backDeadline) Thread.sleep(20);
+                    assertTrue(Files.isRegularFile(back), "再次需要时必须从中心取回原内容");
+                    assertEquals(1, loadCounts[3][0], "只有明确访问的一列重新申请");
+                    assertEquals(1, loadCounts[3][1], "不得偷用本地旧副本或从种子重算");
+                    assertTrue(loadCounts[3][2] > 0);
+                    retainedClaims = java.util.Set.copyOf(registry.claimsOf(sourceGroup));
                     assertFalse(retainedClaims.isEmpty(), "恢复后的源主必须重新加载自己的区块");
                     // 捕获仍在运行时的真实源组占用，停掉测试进程后重建同一静止占用背景。
                     // 新worker实际请求仍通过生产注册表四邻检查，不把仅发出commit当作成功。
@@ -362,7 +402,7 @@ class SplitMonitorProcessSmokeTest {
                     // 这份纯原版已生成存档在 FULL 之外仅需要一圈光照邻区。按真实申请
                     // 而非最终占用断言，避免出现申请整圈后又释放、表面数字不变的回退。
                     int side = 2 * (scenario.viewDistance() + 3) + 1;
-                    assertEquals(side * side, loadCounts[1][0], "源组重载不应重新扩展世代外圈");
+                    assertEquals(reloadSource.get() ? side * side : 0, loadCounts[1][0], "源组重载不应重新扩展世代外圈");
                     assertEquals(side * side, loadCounts[2][0], "新组重载不应重新扩展世代外圈");
                     request.addProperty("followerLoadedWithoutClaimConflict", true);
                     request.addProperty("retainedClaims", retainedClaims.size());
@@ -373,7 +413,7 @@ class SplitMonitorProcessSmokeTest {
             request.addProperty("prematurePreparations", prematurePreparation.get());
             request.addProperty("rejectedLateChunkWrites", rejectedUploads.size());
             int index = 0;
-            for (String phase : java.util.List.of("initial", "resume", "follower")) {
+            for (String phase : java.util.List.of("initial", "resume", "follower", "explicitRead")) {
                 int[] counts = loadCounts[index++];
                 JsonObject stats = new JsonObject();
                 stats.addProperty("claimRequests", counts[0]);
@@ -445,6 +485,9 @@ class SplitMonitorProcessSmokeTest {
         Files.writeString(source, """
                 package splitfixture;
                 public final class SplitProbe implements net.fabricmc.api.ModInitializer {
+                    /* IMPOSTER_PROBE */
+                    /* DIRECTION_PROBE */
+                    /* MINECART_PROBE */
                     private static final boolean REAL_CHUNKS = %s, MOVE_HOST = %s;
                     private static final int INITIAL_X = %d, INITIAL_Z = %d, DESTINATION_X = %d, DESTINATION_Z = %d;
                     private static final int CLIENT_VIEW = %d;
@@ -482,6 +525,7 @@ class SplitMonitorProcessSmokeTest {
                             throw new IllegalStateException("工作站丢失或已占用的票据被重置");
                     }
                     private boolean fullReadyWritten;
+                    private boolean fringeChecked;
                     private long created;
                     private long lastDiagnostics;
                     private com.google.gson.JsonObject coverageBeforeTick;
@@ -504,6 +548,7 @@ class SplitMonitorProcessSmokeTest {
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             if (!imsng.player_to_player.metadata.MetadataClient.isSimulationReady()) return;
                             if (installed) {
+                                if (!REAL_CHUNKS) verifyDirection();
                                 var working = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                                 if (moved && !removed && !fullReadyWritten) observeFullReady(server, ordinaryFullCoverage(server));
                                 if (System.currentTimeMillis() - lastDiagnostics >= 1000) {
@@ -512,7 +557,6 @@ class SplitMonitorProcessSmokeTest {
                                 }
                                 sawFreeze |= imsng.player_to_player.group.GroupRuntime.isTickFrozen();
                                 if (!removed && java.nio.file.Files.isRegularFile(working.resolve("split-probe-depart"))) {
-                                    removed = true;
                                     try {
                                         var coverage = new com.google.gson.JsonObject();
                                         if (coverageBeforeTick != null) coverage.add("beforeTick", coverageBeforeTick);
@@ -522,12 +566,13 @@ class SplitMonitorProcessSmokeTest {
                                         var request = imsng.player_to_player.util.JsonUtil.parseObject(
                                                 java.nio.file.Files.readString(working.resolve("split-probe-depart")));
                                         sourceReload = imsng.player_to_player.util.JsonUtil.getBoolean(request, "reloadSource", false);
-                                        if (sourceReload && !ordinaryFullReady(beforeDeparture)) {
+                                        if (MOVE_HOST && !ordinaryFullReady(beforeDeparture)) {
                                             java.nio.file.Files.writeString(working.resolve("split-probe-premature.json"), coverage.toString());
                                             throw new IllegalStateException("整组重载在普通FULL或保存链未完成时开始卸载");
                                         }
                                         observeFullReady(server, beforeDeparture);
                                     } catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
+                                    removed = true;
                                     var leaving = sourceReload ? new java.util.ArrayList<>(server.getPlayerList().getPlayers())
                                             : java.util.List.of(departing);
                                     for (var player : leaving) {
@@ -553,7 +598,7 @@ class SplitMonitorProcessSmokeTest {
                                 previousClaims = claims;
                                 if (removed && sawFreeze && !imsng.player_to_player.group.GroupRuntime.isTickFrozen()) {
                                     try {
-                                        if (sourceReload && (!sourceResumed || stableClaimTicks < 30 || !ordinaryFullReady(ordinaryFullCoverage(server))
+                                        if (MOVE_HOST && ((sourceReload && !sourceResumed) || stableClaimTicks < 30 || !ordinaryFullReady(ordinaryFullCoverage(server))
                                                 || server.overworld().getChunkSource().getChunkNow(DESTINATION_X, DESTINATION_Z) == null)) return;
                                         if (server.getPlayerList().getPlayers().size() != 1)
                                             throw new IllegalStateException("留组主客户端丢失");
@@ -565,13 +610,34 @@ class SplitMonitorProcessSmokeTest {
                                         var activeClaims = imsng.player_to_player.group.GroupRuntime.claims().trackedKeysSnapshot();
                                         if (!sourceReload && activeClaims.stream().anyMatch(key -> regions.stream().anyMatch(region -> region.protects(key))))
                                             throw new IllegalStateException("离组区域仍残留claim");
-                                        if (sourceReload) {
+                                        if (MOVE_HOST) {
+                                            if (server.getPlayerList().getPlayers().get(0) != host)
+                                                throw new IllegalStateException("原组玩家被替换");
                                             verifyPlayer(host, DESTINATION_X, DESTINATION_Z, 37);
                                             var memberFullDemand = new imsng.player_to_player.registry.SplitRegion("minecraft:overworld",
                                                     INITIAL_X - CLIENT_VIEW - 2, INITIAL_X + CLIENT_VIEW + 2,
                                                     INITIAL_Z - CLIENT_VIEW - 2, INITIAL_Z + CLIENT_VIEW + 2);
                                             if (activeClaims.stream().anyMatch(memberFullDemand::protects))
                                                 throw new IllegalStateException("恢复源主仍占用离组玩家的渲染/FULL边缘");
+                                        }
+                                        if (MOVE_HOST && !fringeChecked && claims <= 1000) {
+                                            // 625 个 FULL、光照、雕刻和生物群系必须保留。只允许清理已完成的结构起点。
+                                            var source = server.overworld().getChunkSource();
+                                            var starts = net.minecraft.world.level.chunk.ChunkStatus.STRUCTURE_STARTS;
+                                            var fringeX = DESTINATION_X - 22;
+                                            var pos = net.minecraft.world.level.ChunkPos.asLong(fringeX, DESTINATION_Z);
+                                            var map = (imsng.player_to_player.mixin.ChunkMapSplitAccess) source.chunkMap;
+                                            var before = map.player_to_player$updatingChunks().get(pos);
+                                            if (before == null || before.getLastAvailable() != null || claims < 961)
+                                                throw new IllegalStateException("原版传播槽丢失、旧内容残留或活动地形被清理");
+                                            java.nio.file.Files.writeString(working.resolve("split-probe-idle"), "idle");
+                                            if (java.nio.file.Files.isRegularFile(working.resolve("split-probe-reload-fringe"))) {
+                                                var read = source.getChunkFuture(fringeX, DESTINATION_Z, starts, true).join();
+                                                if (read.left().isEmpty() || read.left().get().getStatus() != starts)
+                                                    throw new IllegalStateException("原版结构起点未能按需恢复");
+                                                fringeChecked = true;
+                                                java.nio.file.Files.writeString(working.resolve("split-probe-reloaded"), "ok");
+                                            }
                                         }
                                         java.nio.file.Files.writeString(working.resolve("split-probe-committed"), "committed");
                                     } catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
@@ -637,6 +703,7 @@ class SplitMonitorProcessSmokeTest {
                                 }
                                 if (!REAL_CHUNKS) {
                                     verifyUnloadedBoundary();
+                                    verifyImposter(server.overworld());
                                     // getChunkFuture 在服务端主线程调用时由原版 managedBlock 等到结果。
                                     // 读取失败不能创建一个空区块。第二次读取才允许使用中心明确的缺块应答。
                                     var source = server.overworld().getChunkSource();
@@ -748,7 +815,7 @@ class SplitMonitorProcessSmokeTest {
                             participants++;
                             if (!entry.getValue().getAsJsonObject().getAsJsonArray("notReady").isEmpty()) return false;
                         }
-                        return participants == (sourceResumed || followerOnly ? 1 : 2);
+                        return participants == (sourceResumed || followerOnly || (removed && !sourceReload && sawFreeze) ? 1 : 2);
                     }
                     private void observeFullReady(net.minecraft.server.MinecraftServer server, com.google.gson.JsonObject coverage) {
                         if (fullReadyWritten || followerOnly || !moved || !ordinaryFullReady(coverage)) return;
@@ -757,6 +824,8 @@ class SplitMonitorProcessSmokeTest {
                             var ready = coverage.deepCopy();
                             ready.addProperty("fullReadyAt", System.currentTimeMillis());
                             if (MOVE_HOST) {
+                                // 等原版完整视距稳定后再取边缘，避免把正在生成的相邻列误判为矿车触发。
+                                verifyMinecartBoundary(server.overworld());
                                 // 冷生成实测：即使将结构引用完全改成只读投影，后面的生物群系阶段仍会
                                 // 取得自己的原版生成邻域。按真实完成阶段算并集，不能把整圈结构起点都算进收益。
                                 var biome = net.minecraft.world.level.chunk.ChunkStatus.BIOMES;
@@ -875,7 +944,10 @@ class SplitMonitorProcessSmokeTest {
                     }
                 }
                 """.formatted(realChunks, scenario.moveHost(), scenario.initialX(), scenario.initialZ(),
-                        scenario.destinationX(), scenario.destinationZ(), scenario.viewDistance()), StandardCharsets.UTF_8);
+                        scenario.destinationX(), scenario.destinationZ(), scenario.viewDistance())
+                        .replace("/* IMPOSTER_PROBE */", ImposterProbe.SOURCE)
+                        .replace("/* DIRECTION_PROBE */", DirectionProbe.SOURCE)
+                        .replace("/* MINECART_PROBE */", MinecartBoundaryProbe.SOURCE), StandardCharsets.UTF_8);
         RuntimeLaunchCommand.DevelopmentSpec development = JsonUtil.readFile(
                 Path.of(System.getProperty("p2p.worker.developmentSpec")), RuntimeLaunchCommand.DevelopmentSpec.class);
         Path classes = root.resolve("fixture-classes");

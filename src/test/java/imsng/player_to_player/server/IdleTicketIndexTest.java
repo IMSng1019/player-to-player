@@ -1,5 +1,7 @@
 package imsng.player_to_player.server;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import imsng.player_to_player.group.ChunkDelta;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ChunkState;
@@ -31,6 +33,49 @@ class IdleTicketIndexTest {
     private final ForcedChunksSavedData saved = new ForcedChunksSavedData();
     private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
     @TempDir Path root;
+
+    @Test
+    void inheritedTerrainRequiresLatestDurableProtoAndCurrentOwner() throws Exception {
+        try (var journal = new DurableChunkJournal(root)) {
+            var index = index(journal);
+            CompoundTag proto = terrain(false, null);
+            proto.putString("Status", "minecraft:structure_starts");
+            proto.putInt("DataVersion", 3700);
+            proto.put("structures", new CompoundTag());
+            proto.put("CarvingMasks", new CompoundTag());
+            for (String field : List.of("block_entities", "sections", "block_ticks", "fluid_ticks",
+                    "entities", "PostProcessing")) proto.put(field, new ListTag());
+            append(journal, proto);
+            assertFalse(index.refresh());
+            tasks.remove().run();
+            assertFalse(index.canReleaseTerrain(key), "后台解压完成后仍等主线程发布");
+            assertTrue(index.refresh());
+            assertTrue(index.canReleaseTerrain(key));
+            var request = new JsonObject();
+            var offered = new JsonArray();
+            offered.add(key.asString());
+            offered.add("invalid");
+            request.add("reviewInherited", offered);
+            assertEquals(1, IdleSimulation.reviewInherited(request, owner, ignored -> owner, index).size());
+            assertEquals(0, IdleSimulation.reviewInherited(request, owner, ignored -> UUID.randomUUID(), index).size());
+            for (int i = 0; i < 128; i++) offered.add(key.asString());
+            assertEquals(0, IdleSimulation.reviewInherited(request, owner, ignored -> owner, index).size());
+            var legacy = proto.copy();
+            legacy.remove(ChunkState.KEY);
+            append(journal, legacy);
+            assertFalse(index.canReleaseTerrain(key), "版本一变立刻失效，不能等下一轮解压");
+            assertFalse(index.refresh());
+            tasks.remove().run();
+            assertTrue(index.refresh());
+            assertFalse(index.canReleaseTerrain(key), "旧存档没有附属数据，不能沿用前一条证明");
+            append(journal, terrain(true, null));
+            assertFalse(index.refresh());
+            tasks.remove().run();
+            assertTrue(index.refresh());
+            assertFalse(index.canReleaseTerrain(key));
+            assertTrue(index.active().get(key).forced());
+        }
+    }
 
     private IdleTicketIndex index(DurableChunkJournal journal) {
         return new IdleTicketIndex(Map.of(key.dimension(), saved), journal, tasks::add);

@@ -7,6 +7,7 @@ import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkTickets;
 import imsng.player_to_player.group.ChunkUploadService;
+import imsng.player_to_player.group.IdleTicketClient;
 import imsng.player_to_player.metadata.MetadataService;
 import imsng.player_to_player.mixin.ChunkMapAccess;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
@@ -137,7 +138,33 @@ public final class IdleSimulation {
         body.addProperty("retry", !ready);
         body.add("chunks", chunks);
         body.add("forced", forced);
+        if (ready && msg.json().has("reviewInherited")) {
+            // 只向已验证的当前主端确认仍属本组、且最新耐久快照可离线保留的列。
+            // 这里不改变任何所有权，也不访问磁盘，最终释放仍逐项校验 owner 和 releaseId。
+            body.add("idleTerrain", reviewInherited(msg.json(), peer, registry::ownerOf, index));
+        }
         conn.send(msg.reply(MessageType.IDLE_TICKETS, body, null));
+    }
+
+    static JsonArray reviewInherited(JsonObject request, UUID peer,
+                                     java.util.function.Function<ChunkKey, UUID> owner, IdleTicketIndex index) {
+        JsonArray confirmed = new JsonArray();
+        if (peer == null || !(request.get("reviewInherited") instanceof JsonArray review)
+                || review.size() > IdleTicketClient.REVIEW_LIMIT) return confirmed;
+        for (var value : review) {
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) continue;
+            String raw = value.getAsString();
+            if (raw.length() > 1024) continue;
+            try {
+                ChunkKey key = ChunkKey.parse(raw);
+                if (raw.equals(key.asString()) && peer.equals(owner.apply(key)) && index.canReleaseTerrain(key)) {
+                    confirmed.add(raw);
+                }
+            } catch (IllegalArgumentException ignored) {
+                // 附加的回收询问无效不影响原始票据清单。
+            }
+        }
+        return confirmed;
     }
 
     /** 先交给现有占用组，其次交给相邻组。无主孤岛按稳定顺序分给一个在线主端。 */

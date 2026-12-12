@@ -102,24 +102,54 @@ public final class PresyncStore {
     }
 
     /**
-     * PUBLISHED 只接收中心已提交到 WAL 的检查点。无检查点的继承占用无法证明有耐久基线，
-     * 不能主动回收。只接受原版已完成生成、无待移交实体、兴趣点、票据、方块事件、计划刻、
-     * 方块实体和后处理的地形。未知附属格式同样保留，交给以后真正的加载和卸载路径判断。
+     * PUBLISHED 只接收中心已提交到 WAL 的检查点。单凭本地缓存检查时，未附带检查点的占用
+     * 必须保留。已发布的地形也需要确认没有待移交实体、兴趣点、票据、事件、计划刻和后处理。
      */
     static synchronized boolean canReleaseTerrain(ChunkKey key) {
+        return canReleaseTerrain(key, false);
+    }
+
+    /** 本次接管已经发布的快照优先。中心证明仅用于没有本轮快照的未读占用。 */
+    static synchronized boolean canReleaseTerrain(ChunkKey key, boolean confirmedByCenter) {
         if (preparing != null) return false;
         CompoundTag terrain = PUBLISHED.get(key);
+        return terrain == null ? confirmedByCenter : isIdleTerrain(key, terrain);
+    }
+
+    static synchronized boolean hasPublished(ChunkKey key) {
+        return PUBLISHED.containsKey(key);
+    }
+
+    /**
+     * 原版 1.20.4 的 ProtoChunk 也能序列化并从已完成阶段继续生成。它会写空的 entities 列表，
+     * 以及各已执行雕刻步骤的 CarvingMasks。二者不是原版待处理实体或票据。只认有明确阶段、
+     * 格式与当前版本相符的已持久化地形，绝不凭 Status 释放一个正在生成的 holder。
+     */
+    public static boolean isIdleTerrain(ChunkKey key, CompoundTag terrain) {
         if (terrain == null || !terrain.contains("xPos", Tag.TAG_INT)
                 || !terrain.contains("zPos", Tag.TAG_INT) || terrain.getInt("xPos") != key.x()
-                || terrain.getInt("zPos") != key.z() || !"minecraft:full".equals(terrain.getString("Status"))
+                || terrain.getInt("zPos") != key.z()
                 || !terrain.contains("sections", Tag.TAG_LIST) || terrain.contains("UpgradeData")
-                || terrain.contains("entities") || terrain.contains("below_zero_retrogen")) return false;
+                || terrain.contains("below_zero_retrogen")) return false;
+        switch (terrain.getString("Status")) {
+            case "minecraft:full" -> {
+                if (terrain.contains("entities")) return false;
+            }
+            case "minecraft:structure_starts", "minecraft:structure_references", "minecraft:biomes",
+                    "minecraft:noise", "minecraft:surface", "minecraft:carvers", "minecraft:features",
+                    "minecraft:initialize_light", "minecraft:light", "minecraft:spawn" -> {
+                if (terrain.getInt("DataVersion") != 3700 || !emptyList(terrain, "entities")
+                        || !terrain.contains("CarvingMasks", Tag.TAG_COMPOUND)
+                        || !terrain.contains("structures", Tag.TAG_COMPOUND)) return false;
+            }
+            default -> { return false; }
+        }
         CompoundTag state = terrain.getCompound(ChunkState.KEY);
         if (state.size() != 1 || !state.contains("version", Tag.TAG_INT) || state.getInt("version") != 1)
             return false;
         if (!emptyList(terrain, "block_ticks") || !emptyList(terrain, "fluid_ticks")
                 || !emptyList(terrain, "block_entities")) return false;
-        if (!(terrain.get("PostProcessing") instanceof ListTag sections)) return false;
+        if (!(terrain.get("PostProcessing") instanceof ListTag sections) || sections.size() > 256) return false;
         for (Tag section : sections) {
             if (!(section instanceof ListTag queue) || !queue.isEmpty()) return false;
         }

@@ -380,6 +380,17 @@ public final class GroupRuntime {
         return tickFrozen;
     }
 
+    /**
+     * 同一判断同时用于世界演算、运动采样及可推迟的区块回收。断联时原版区块服务仍在推进，
+     * 所以只看显式的分离冻结标志会在中心无法确认写回时继续主动卸载。连接只读取一次，
+     * 避免检查后解除接管造成第二次取连接为空。
+     */
+    public static boolean canSimulate() {
+        ControlConnection connection = conn();
+        return !isTickFrozen() && imsng.player_to_player.metadata.MetadataClient.isSimulationReady()
+                && connection != null && connection.isOpen();
+    }
+
     /** 挂接集成服务端完全停止后的回调（客户端会话层调用，进程内挂一次即可）。 */
     public static void setStopListener(Runnable listener) {
         stopListener = listener;

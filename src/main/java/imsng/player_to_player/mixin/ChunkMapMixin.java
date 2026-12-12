@@ -9,6 +9,8 @@ import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.ChunkClaimClient;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.GenerationFringe;
+import imsng.player_to_player.group.SplitMonitor;
 import imsng.player_to_player.group.LoginAnchorPolicy;
 import imsng.player_to_player.group.LoginLoadGuard;
 import imsng.player_to_player.group.ChunkLoadMetrics;
@@ -37,6 +39,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -93,6 +96,56 @@ public abstract class ChunkMapMixin {
             if (confirmed) ChunkState.forget(level, pos);
         };
         return original.call(save, checked, executor);
+    }
+
+    @Unique private final GenerationFringe player_to_player$fringe = new GenerationFringe();
+    @Shadow abstract ChunkHolder updateChunkScheduling(long pos, int level, ChunkHolder holder, int previous);
+    @Shadow protected abstract boolean promoteChunkMap();
+    @Shadow @Final private it.unimi.dsi.fastutil.longs.LongSet toDrop;
+
+    /**
+     * 将冻结分离事务中的遗留数据或长期闲置的结构起点缓存交给本轮原版卸载。
+     * 整批降级和恢复在同一次 processUnloads 内配对，DistanceManager 的真实票据不变。
+     * 原版会先从更新表移除旧 holder，按保存链执行 scheduleUnload，再由可靠释放写回。
+     * 若本 tick 时间预算耗尽，原版 updateChunkScheduling 从 pendingUnloads 取回旧实例，
+     * 尚未执行的回调会按身份检查失效，下轮再试。绝不绕过原版直接删表或清空 future。
+     */
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkMap;processUnloads(Ljava/util/function/BooleanSupplier;)V"))
+    private void player_to_player$drainGenerationFringe(ChunkMap map, BooleanSupplier time, Operation<Void> unload) {
+        var regions = SplitMonitor.settledDrain(level);
+        if ((regions.isEmpty() && !player_to_player$fringe.idleDue(level)) || !toDrop.isEmpty() || !time.getAsBoolean()) {
+            unload.call(map, time);
+            return;
+        }
+        var batch = player_to_player$fringe.select(level, regions);
+        // 查遍邻居的保存链也会消耗时间。若此刻已没预算，原版通常只会排队，
+        // 无法执行卸载回调，避免无效地降级再恢复整批 holder。
+        if (batch.isEmpty() || !time.getAsBoolean()) {
+            if (regions.isEmpty()) player_to_player$fringe.deferIdle();
+            unload.call(map, time);
+            return;
+        }
+        var access = (ChunkMapSplitAccess) map;
+        var distance = (DistanceManagerAccess) map.getDistanceManager();
+        int absent = ChunkLevel.MAX_LEVEL + 1;
+        try {
+            for (var item : batch) {
+                updateChunkScheduling(item.holder().getPos().toLong(), absent, item.holder(), item.ticket());
+            }
+            unload.call(map, time);
+        } finally {
+            for (var item : batch) {
+                long key = item.holder().getPos().toLong();
+                var current = access.player_to_player$updatingChunks().get(key);
+                // 回调中若有其他模组重新调度了该坐标，不能以过时等级覆盖其新需求。
+                if (current != null && (current != item.holder() || current.getTicketLevel() != absent)) continue;
+                var restored = updateChunkScheduling(key, item.ticket(), current, absent);
+                if (restored != item.holder()) distance.player_to_player$futureUpdates().add(restored);
+            }
+            // 立即发布新调度表。回到 ServerChunkCache.tick 后原版还会清理四项最近访问缓存。
+            promoteChunkMap();
+        }
     }
 
     // ------------------------------------------------- 注入点二：加载门控
@@ -189,6 +242,7 @@ public abstract class ChunkMapMixin {
         var releases = GroupRuntime.preUnloads();
         CompletableFuture<Void> ready = releases == null
                 ? CompletableFuture.completedFuture(null) : releases.awaitRelease(key);
+        player_to_player$fringe.onLoad();
         var load = claims.loadForHolder(key, ready);
         token.set(load);
         CompletableFuture<Optional<CompoundTag>> composed = load

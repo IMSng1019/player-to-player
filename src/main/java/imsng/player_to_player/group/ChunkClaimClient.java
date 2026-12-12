@@ -83,6 +83,14 @@ public final class ChunkClaimClient {
     /** 申请/释放失败后的异步重试入口；测试通过包可见构造器注入手动调度器。 */
     private final Consumer<Runnable> retryScheduler;
 
+    /** 仅服务器线程采样。本组实例被替换时，下一组从空轨迹开始。 */
+    final MovementForecast movement = new MovementForecast();
+
+    /** 只读诊断，并用于批量唤醒时挑出首个可优先发送的真实请求。 */
+    public boolean isApproaching(ChunkKey key) {
+        return Boolean.TRUE.equals(movement.priority(key));
+    }
+
     /** 线性化退出阶段与 release 注册，避免 freeze 和新释放请求之间出现竞态。 */
     private final Object lifecycleLock = new Object();
 
@@ -155,6 +163,11 @@ public final class ChunkClaimClient {
     private static final int INHERITED_RELEASE_LIMIT = 4;
     private static final int RELEASE_BACKLOG_LIMIT = 16;
     private int inheritedGrace;
+    /** 无本轮快照的继承占用只检查一次。回复限本批与本代生效，持有期内一经读取即清除。 */
+    private final Set<ChunkKey> uncheckedInherited = new LinkedHashSet<>();
+    private final Set<ChunkKey> idleInherited = new java.util.HashSet<>();
+    private long inheritedGeneration;
+    record InheritedReview(long generation, Set<ChunkKey> keys) { }
 
     /**
      * 最近一次被拒的诊断（只读，不改变状态机）。授予/摘除/关停时清除，
@@ -486,6 +499,16 @@ public final class ChunkClaimClient {
                 }
             });
         }
+        // 无须等待凑批。只在确有一批已唤醒的申请时把第一项前向需求提前，避免整批排序
+        // 挡住普通申请。实际发送仍会核对代次，且按发送时的方向重新判断。
+        if (ready.size() > 1 && movement.active() && !LoginLoadGuard.isLoginPhase()) {
+            for (int i = 0; i < ready.size(); i++) {
+                if (isApproaching(ready.get(i).key())) {
+                    if (i > 0) ready.add(0, ready.remove(i));
+                    break;
+                }
+            }
+        }
         for (ClaimAttempt attempt : ready) {
             attemptClaim(attempt.key(), attempt.operation(), attempt.generation());
         }
@@ -537,11 +560,50 @@ public final class ChunkClaimClient {
             if (shutdown || exitPreparing || exitFrozen || splitDrainRegion != null)
                 throw new IllegalStateException("当前实例已无法接管区块占用");
             inheritedGrace = INHERITED_GRACE_TICKS;
+            inheritedGeneration++;
             for (ChunkKey key : ownership) {
                 // 授予响应可能先于 COMMIT 到达；已经正常登记的区块不能再记一次。
-                if (!claimed.contains(key)) inherited.add(key);
+                if (!claimed.contains(key)) {
+                    inherited.add(key);
+                    idleInherited.remove(key);
+                    uncheckedInherited.add(key);
+                }
             }
         }
+    }
+
+    /** 沿用票据清单轮询，按固定预算检查未带 P2P 快照的旧归属。等待发布时不发询问。 */
+    InheritedReview reviewInherited() {
+        synchronized (lifecycleLock) {
+            if (shutdown || exitPreparing || splitDrainRegion != null || uncheckedInherited.isEmpty()
+                    || PresyncStore.ownershipPublication() != null) return null;
+            var keys = new LinkedHashSet<ChunkKey>();
+            var it = uncheckedInherited.iterator();
+            for (int i = 0; i < IdleTicketClient.REVIEW_LIMIT && it.hasNext(); i++) {
+                ChunkKey key = it.next();
+                if (PresyncStore.hasPublished(key)) it.remove();
+                else keys.add(key);
+            }
+            return keys.isEmpty() ? null : new InheritedReview(inheritedGeneration, Set.copyOf(keys));
+        }
+    }
+
+    /** 中心证明的有效期只到第一次真正读入，不能在再次移交或离开该区域后沿用。 */
+    void acceptInheritedReview(InheritedReview review, Set<ChunkKey> confirmed) {
+        synchronized (lifecycleLock) {
+            if (review == null || shutdown || exitPreparing || inheritedGeneration != review.generation()
+                    || !review.keys().containsAll(confirmed)) return;
+            for (ChunkKey key : review.keys()) {
+                if (uncheckedInherited.remove(key) && confirmed.contains(key)
+                        && inherited.contains(key) && !claimed.contains(key)) idleInherited.add(key);
+            }
+        }
+    }
+
+    private void forgetInherited(ChunkKey key) {
+        inherited.remove(key);
+        uncheckedInherited.remove(key);
+        idleInherited.remove(key);
     }
 
     /**
@@ -574,13 +636,13 @@ public final class ChunkClaimClient {
         // 网络线程可能改变的归属、申请和交接状态则须在发起释放前再次验证。
         int sent = 0;
         for (ChunkKey key : slice) {
-            if (!PresyncStore.canReleaseTerrain(key) || !unused.test(key)) continue;
+            if (!unused.test(key)) continue;
             synchronized (lifecycleLock) {
                 if (shutdown || exitPreparing || splitDrainRegion != null || inheritedGrace > 0
                         || releases.size() >= RELEASE_BACKLOG_LIMIT) break;
                 if (!inherited.contains(key) || claimed.contains(key) || pending.containsKey(key)
                         || holderLoads.containsKey(key) || retiringLoads.contains(key) || releases.containsKey(key)
-                        || !PresyncStore.canReleaseTerrain(key)) continue;
+                        || !PresyncStore.canReleaseTerrain(key, idleInherited.contains(key))) continue;
                 retiringLoads.add(key);
             }
             releaseUnread(key);
@@ -698,7 +760,7 @@ public final class ChunkClaimClient {
         ReleaseOperation release;
         synchronized (lifecycleLock) {
             claimed.remove(key);
-            inherited.remove(key);
+            forgetInherited(key);
             PresyncStore.take(key);
             retiringLoads.remove(key);
             serverDataKnown.remove(key);
@@ -733,6 +795,8 @@ public final class ChunkClaimClient {
             pendingFetches.clear();
             claimed.clear();
             inherited.clear();
+            uncheckedInherited.clear();
+            idleInherited.clear();
             retiringLoads.clear();
             serverDataKnown.clear();
             denials.clear();
@@ -789,6 +853,12 @@ public final class ChunkClaimClient {
             operation.wakeRequested = false;
             generation = ++operation.generation;
             try {
+                // 只附着在已经通过代次校验的真实申请上。登录期与撤销中的授权确认保持原路径，
+                // 防止前方视野排队拖慢脚下区块的同步等待或延误释放。
+                if (!operation.draining && movement.active() && !LoginLoadGuard.isLoginPhase()) {
+                    Boolean forward = movement.priority(key);
+                    if (forward != null) req.addProperty("forward", forward);
+                }
                 // request 只登记非阻塞网络写；与退出冻结在同一临界区线性化发送起点。
                 response = Objects.requireNonNull(conn.request(
                         ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, req)), "请求 future");
@@ -834,7 +904,7 @@ public final class ChunkClaimClient {
                         || reply.json().get("hasServerData").getAsBoolean();
                 serverDataKnown.put(key, hasServerData);
                 claimed.add(key);
-                inherited.remove(key);
+                forgetInherited(key);
                 denials.remove(key);
                 pending.remove(key, operation);
                 if (operation.draining || inSplitDrain(key)) {
@@ -1216,7 +1286,7 @@ public final class ChunkClaimClient {
                 // 先在同一临界区摘除 claim 与基线，再完成 future；任何后续上传都会看到
                 // “已释放”并被过滤，迟到的 markServerDataKnown 也只能 replace 现有项。
                 claimed.remove(key);
-                inherited.remove(key);
+                forgetInherited(key);
                 PresyncStore.take(key);
                 retiringLoads.remove(key);
                 serverDataKnown.remove(key);
@@ -1388,6 +1458,8 @@ public final class ChunkClaimClient {
             releases.clear();
             claimed.clear();
             inherited.clear();
+            uncheckedInherited.clear();
+            idleInherited.clear();
             retiringLoads.clear();
             serverDataKnown.clear();
             denials.clear();

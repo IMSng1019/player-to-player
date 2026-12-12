@@ -21,6 +21,92 @@ class ChunkStateTest {
     }
 
     @Test
+    void delayedFullChunkKeepsItsOwnPendingDataWithoutConsumingOrSharingIt() {
+        var source = new CompoundTag();
+        source.put("block_entities", list(chest(-17, "未加载")));
+        source.put("entities", list(entity()));
+        int[] calls = {0};
+        net.minecraft.world.level.chunk.LevelChunk.PostLoadProcessor original = ignored -> calls[0]++;
+        var pending = ChunkState.retainPostLoad(original, source);
+        var first = new CompoundTag();
+        ChunkState.restorePostLoad(pending, first);
+        assertEquals(source, first);
+        first.getList("block_entities", 10).getCompound(0).putString("CustomName", "另一个快照");
+        first.getList("entities", 10).clear();
+        var retry = new CompoundTag();
+        ChunkState.restorePostLoad(pending, retry);
+        assertEquals(source, retry);
+        assertEquals("未加载", retry.getList("block_entities", 10).getCompound(0).getString("CustomName"));
+        assertEquals(1, retry.getList("entities", 10).size());
+        assertEquals(0, calls[0]);
+        pending.run(null);
+        assertEquals(1, calls[0]);
+        // 同坐标的另一个原版回调、以及 runPostLoad 后的 null 字段都不能取回旧记录。
+        var next = new CompoundTag();
+        assertSame(original, ChunkState.retainPostLoad(original, next));
+        ChunkState.restorePostLoad(original, next);
+        ChunkState.restorePostLoad(null, next);
+        assertTrue(next.isEmpty());
+    }
+
+    @Test
+    void deferredMergeKeepsLiveRecordsAndFillsOnlyMissingCoordinatesAndIdentities() {
+        var old = entity();
+        var moved = old.copy();
+        moved.putInt("Age", 25);
+        var other = entity();
+        var source = new CompoundTag();
+        source.put("block_entities", list(chest(-18, "旧"), chest(-17, "相邻")));
+        source.put("entities", list(old, other));
+        var pending = ChunkState.retainPostLoad(ignored -> fail("保存不应触发实体加载"), source);
+        var saved = new CompoundTag();
+        saved.put("block_entities", list(chest(-18, "新")));
+        saved.put("entities", list(moved));
+        ChunkState.restorePostLoad(pending, saved);
+        ChunkState.restorePostLoad(pending, saved);
+        assertEquals(list(chest(-18, "新"), chest(-17, "相邻")), saved.get("block_entities"));
+        assertEquals(list(moved, other), saved.get("entities"));
+    }
+
+    @Test
+    void missingLightLayerRequiresRelightingWithoutReplacingNewerValues() {
+        var terrain = new CompoundTag();
+        var low = new CompoundTag();
+        low.putByte("Y", (byte) -5);
+        low.putByteArray("BlockLight", new byte[2048]);
+        var high = new CompoundTag();
+        high.putByte("Y", (byte) 19);
+        high.putByteArray("SkyLight", new byte[2048]);
+        terrain.put("sections", list(low, high));
+        terrain.putBoolean("isLightOn", true);
+        var pending = ChunkState.retainPostLoad(null, terrain);
+        var incomplete = terrain.copy();
+        incomplete.getList("sections", 10).getCompound(0).remove("BlockLight");
+        ChunkState.restorePostLoad(pending, incomplete);
+        assertFalse(incomplete.contains("isLightOn"));
+        assertFalse(incomplete.getList("sections", 10).getCompound(0).contains("BlockLight"));
+        // 交换顺序后按 Y 比较。已经实际写入的新光照不能被旧值覆盖，也不必重算。
+        var complete = terrain.copy();
+        var newer = high.copy();
+        newer.getByteArray("SkyLight")[0] = 7;
+        complete.put("sections", list(newer, low.copy()));
+        ChunkState.restorePostLoad(pending, complete);
+        assertTrue(complete.getBoolean("isLightOn"));
+        assertEquals(7, complete.getList("sections", 10).getCompound(0).getByteArray("SkyLight")[0]);
+        assertDoesNotThrow(() -> pending.run(null));
+    }
+
+    private static CompoundTag chest(int x, String name) {
+        var tag = new CompoundTag();
+        tag.putInt("x", x);
+        tag.putInt("y", 70);
+        tag.putInt("z", 25);
+        tag.putString("id", "minecraft:chest");
+        tag.putString("CustomName", name);
+        return tag;
+    }
+
+    @Test
     void pendingLoadIncludesLivePassengersOnlyOnceAndRetainsSleepingEntities() {
         var child = entity();
         var mount = entity();

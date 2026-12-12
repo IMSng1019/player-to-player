@@ -278,6 +278,13 @@ public final class ChunkPreUnloadService {
         }
     }
 
+    /** 普通卸载和分离优先。闲置回收每轮最多新增八个屏障，积压达到 32 时停止追加。 */
+    boolean hasIdleCapacity() {
+        synchronized (lock) {
+            return !exitPreparing && !exitFrozen && !shutdown && barriers.size() <= 24;
+        }
+    }
+
     private void completeSuccessfully(ChunkKey key, CompletableFuture<Void> barrier) {
         CompletableFuture<Void> quiescent = null;
         int localRetries;

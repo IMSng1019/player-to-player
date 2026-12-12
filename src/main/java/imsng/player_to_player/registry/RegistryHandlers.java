@@ -21,7 +21,7 @@ import java.util.UUID;
  * 区块注册表子系统的控制协议消息处理器（服务端侧，DESIGN.md 第 5 节；
  * 协议语义见 {@code netproto/MessageType.java} 20-29 段注释）。
  * <ul>
- *   <li>{@code CHUNK_CLAIM_REQUEST}（json: dimension, x, z, groupId）→
+ *   <li>{@code CHUNK_CLAIM_REQUEST}（json: dimension, x, z, groupId，可选 forward）→
  *       {@code CHUNK_CLAIM_RESPONSE}（授予时附 hasServerData 指示走服务端数据还是种子生成，
  *       其他组占用时返回 blockingChunk 和 blockingGroup，中心交还模拟权时仅返回 granted=false）；</li>
  *   <li>{@code CHUNK_RELEASE}（json: dimension, x, z, groupId, releaseId；binary 可携带最终
@@ -90,7 +90,11 @@ public final class RegistryHandlers {
         // 接收顺序来自同一控制连接。必须在投递 IO 池前登记，出队顺序可能与接收顺序相反。
         var attempt = claims.enqueue(conn, key);
         try {
-            ThreadPools.io().execute(() -> {
+            // 只认 JSON 布尔值，缺失或类型不符继续按原路径分发。该字段不作为申请凭据。
+            var hint = msg.json().get("forward");
+            Boolean forward = hint != null && hint.isJsonPrimitive() && hint.getAsJsonPrimitive().isBoolean()
+                    ? hint.getAsBoolean() : null;
+            claims.execute(conn, forward, ThreadPools.io(), () -> {
                 try {
                     java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
                             new java.util.concurrent.atomic.AtomicReference<>();

@@ -21,6 +21,44 @@ class ChunkClaimWakeTest {
     private static final ChunkKey KEY = new ChunkKey("minecraft:overworld", 4, 5);
 
     @Test
+    void movementOnlyMarksRealClaimsAndWakesUsingCurrentHeading() {
+        FakeConnection connection = new FakeConnection();
+        List<Runnable> timers = new ArrayList<>();
+        ChunkClaimClient client = new ChunkClaimClient(connection, GROUP, 10, timers::add);
+        ChunkKey west = new ChunkKey(KEY.dimension(), -4, 5);
+        client.claimWithRetry(west);
+        client.claimWithRetry(KEY);
+        assertFalse(connection.sent.get(0).has("forward"));
+        connection.responses.get(0).complete(denied(BLOCKER));
+        connection.responses.get(1).complete(denied(BLOCKER));
+
+        for (int x = 6; x <= 8; x++) {
+            client.movement.sample(GROUP, 1, KEY.dimension(), x, 88, 5);
+            client.movement.publish();
+        }
+        assertEquals(2, connection.sent.size(), "预测本身不发送任何帧");
+        client.wakeBlockedClaims(BLOCKER);
+        timers.forEach(Runnable::run);
+        assertEquals(4, connection.sent.size());
+        assertEquals(KEY.x(), connection.sent.get(2).get("x").getAsInt());
+        assertTrue(connection.sent.get(2).get("forward").getAsBoolean());
+        assertEquals(west.x(), connection.sent.get(3).get("x").getAsInt());
+        assertFalse(connection.sent.get(3).get("forward").getAsBoolean());
+        assertFalse(client.isClaimed(KEY), "标记前向仍必须等真实授予");
+
+        LoginLoadGuard.beginLogin(GROUP, "host", KEY.dimension(), 3, 5);
+        try {
+            client.claimWithRetry(new ChunkKey(KEY.dimension(), 3, 5));
+            assertFalse(connection.sent.get(4).has("forward"), "登录中心和依赖不得让位于他人移动");
+        } finally {
+            LoginLoadGuard.endLogin(GROUP, "test");
+        }
+        client.movement.publish();
+        client.claimWithRetry(new ChunkKey(KEY.dimension(), 2, 5));
+        assertFalse(connection.sent.get(5).has("forward"));
+    }
+
+    @Test
     void ownershipEventRetriesImmediatelyAndInvalidatesOldTimer() {
         FakeConnection connection = new FakeConnection();
         List<Runnable> timers = new ArrayList<>();
@@ -134,8 +172,10 @@ class ChunkClaimWakeTest {
 
     private static final class FakeConnection implements ControlConnection {
         private final List<CompletableFuture<ControlMessage>> responses = new ArrayList<>();
+        private final List<JsonObject> sent = new ArrayList<>();
         @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
             assertEquals(MessageType.CHUNK_CLAIM_REQUEST, message.type());
+            sent.add(message.json());
             CompletableFuture<ControlMessage> response = new CompletableFuture<>();
             responses.add(response);
             return response;

@@ -135,9 +135,7 @@ public abstract class ServerLevelMixin {
         // 世界演算（GroupRuntime.setTickFrozen）。挂起手法与服务端 suspendWorldTick
         // 完全一致 —— 保留区块服务与实体装载，玩家画面不断连，只是世界静止。
         if (ctx.isClient() && GroupRuntime.isManagedLevel(self)
-                && (GroupRuntime.isTickFrozen()
-                    || !imsng.player_to_player.metadata.MetadataClient.isSimulationReady()
-                    || GroupRuntime.conn() == null || !GroupRuntime.conn().isOpen())) {
+                && !GroupRuntime.canSimulate()) {
             self.getChunkSource().tick(hasTimeLeft, false);
             this.entityManager.tick();
             ci.cancel();

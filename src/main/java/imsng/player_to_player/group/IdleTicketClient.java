@@ -1,5 +1,6 @@
 package imsng.player_to_player.group;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
 import imsng.player_to_player.mixin.DistanceManagerAccess;
@@ -37,6 +38,8 @@ public final class IdleTicketClient {
     private static final TicketType<ChunkPos> START_LOADING = TicketType.create(
             "player_to_player:idle_loading", Comparator.comparingLong((ChunkPos p) -> p.toLong()));
     private static final int MAX_LOADING = 32;
+    /** 每轮只附加坐标，不发 NBT，不新增网络请求。 */
+    public static final int REVIEW_LIMIT = 128;
     private static volatile IdleTicketClient current;
     private final MinecraftServer server;
     private final Map<String, ServerLevel> levels = new HashMap<>();
@@ -47,6 +50,7 @@ public final class IdleTicketClient {
     private final Map<ChunkKey, ChunkTickets.Snapshot> candidates = new HashMap<>();
     private final Map<ChunkKey, CompoundTag> closing = new HashMap<>();
     private CompletableFuture<ControlMessage> request;
+    private ChunkClaimClient.InheritedReview reviewing;
     private int delay;
     private boolean stopping;
 
@@ -149,7 +153,8 @@ public final class IdleTicketClient {
         for (ChunkKey key; (key = client.committed.poll()) != null; ) client.assignments.handoff(key);
         client.advance();
         ChunkClaimClient claims = GroupRuntime.claims();
-        if (claims != null && !LoginLoadGuard.isLoginPhase() && !server.getPlayerList().getPlayers().isEmpty()) {
+        if (claims != null && GroupRuntime.canSimulate() && !LoginLoadGuard.isLoginPhase()
+                && !server.getPlayerList().getPlayers().isEmpty()) {
             claims.reclaimUnusedInherited(client::unusedTerrain);
         }
     }
@@ -208,6 +213,12 @@ public final class IdleTicketClient {
                 if (conn == null || !conn.isOpen()) return;
                 JsonObject body = new JsonObject();
                 body.addProperty("groupId", GroupRuntime.activeGroupId().toString());
+                reviewing = GroupRuntime.claims().reviewInherited();
+                if (reviewing != null) {
+                    JsonArray keys = new JsonArray();
+                    for (ChunkKey key : reviewing.keys()) keys.add(key.asString());
+                    body.add("reviewInherited", keys);
+                }
                 request = conn.request(ControlMessage.of(MessageType.IDLE_TICKETS, body))
                         .copy().orTimeout(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             }
@@ -215,13 +226,26 @@ public final class IdleTicketClient {
             if (!request.isDone()) return;
             ControlMessage reply = request.join();
             var keys = parse(reply);
-            if (keys != null) assignments.receive(keys);
+            if (keys != null) {
+                assignments.receive(keys);
+                if (reviewing != null) {
+                    // 老中心不会返回此字段，缺省空集将继续保留原占用且不重复询问。
+                    Set<ChunkKey> confirmed = reply.json().has("idleTerrain")
+                            ? keys(reply.json(), "idleTerrain") : Set.of();
+                    if (java.util.Collections.disjoint(confirmed, keys.chunks())) {
+                        GroupRuntime.claims().acceptInheritedReview(reviewing, confirmed);
+                    }
+                }
+            }
             delay = reply.type() != MessageType.IDLE_TICKETS ? 200 : keys == null ? 10 : 40;
         } catch (RuntimeException error) {
             delay = 100;
             LOGGER.debug("中心票据清单暂不可用，稍后重试", error);
         } finally {
-            if (delay != 0) request = null;
+            if (delay != 0) {
+                request = null;
+                reviewing = null;
+            }
         }
     }
 

@@ -13,6 +13,7 @@ import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.chunk.ChunkStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -197,8 +198,26 @@ public final class GroupServerHooks {
         if (!GroupRuntime.isManagedServer(server)) {
             return;
         }
+        ChunkClaimClient claims = GroupRuntime.claims();
+        if (claims != null) {
+            // 使用服务端接受的最终位置，包含副客户端和鞘翅飞行。没有预测包，不读取世界区块。
+            MovementForecast forecast = claims.movement;
+            if (GroupRuntime.canSimulate() && !GroupRuntime.isExitDraining()) {
+                int view = server.getPlayerList().getViewDistance();
+                // 玩家票据向外两层仍可到 FULL，继续传播至结构起点。探索新地形时，
+                // 最先向中心申请的恰是这些依赖；仅按渲染距离判断会漏掉整个前缘。
+                int fringe = 2 + ChunkStatus.maxDistance();
+                for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                    int requested = player.requestedViewDistance();
+                    int radius = (requested > 0 ? Math.min(view, requested) : view) + fringe;
+                    forecast.sample(player.getUUID(), player.getId(), player.serverLevel().dimension().location().toString(),
+                            player.getX(), player.getZ(), radius);
+                }
+            }
+            forecast.publish();
+        }
         ++tickCounter;
-        if (tickCounter % SPLIT_CHECK_INTERVAL_TICKS == 0) SplitMonitor.tick(server);
+        if (tickCounter % SPLIT_CHECK_INTERVAL_TICKS == 0 || SplitMonitor.draining()) SplitMonitor.tick(server);
         if (tickCounter % POS_REPORT_INTERVAL_TICKS != 0) {
             return;
         }

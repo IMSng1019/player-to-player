@@ -112,6 +112,84 @@ class ChunkClaimSplitDrainTest {
         }
     }
 
+    @Test
+    void vanillaSavedProtoCanBeReleasedOnlyWhenItsQueuesAreEmpty() {
+        var proto = terrain(ISLAND);
+        proto.putInt("DataVersion", 3700);
+        proto.putString("Status", "minecraft:structure_starts");
+        proto.put("structures", new CompoundTag());
+        proto.put("CarvingMasks", new CompoundTag());
+        proto.put("entities", new ListTag());
+        ListTag queues = new ListTag();
+        for (int i = 0; i < 24; i++) queues.add(new ListTag());
+        proto.put("PostProcessing", queues);
+        assertTrue(PresyncStore.isIdleTerrain(ISLAND, proto));
+        proto.putString("Status", "minecraft:biomes");
+        assertTrue(PresyncStore.isIdleTerrain(ISLAND, proto));
+        assertFalse(PresyncStore.isIdleTerrain(OTHER, proto));
+        proto.putString("Status", "mod:worldgen");
+        assertFalse(PresyncStore.isIdleTerrain(ISLAND, proto));
+        proto.putString("Status", "minecraft:carvers");
+        proto.putInt("DataVersion", 3701);
+        assertFalse(PresyncStore.isIdleTerrain(ISLAND, proto));
+        proto.putInt("DataVersion", 3700);
+        ListTag entities = new ListTag();
+        entities.add(new CompoundTag());
+        proto.put("entities", entities);
+        assertFalse(PresyncStore.isIdleTerrain(ISLAND, proto), "未唤醒的世界生成实体必须保留");
+        proto.put("entities", new ListTag());
+        ((ListTag) queues.get(10)).add(net.minecraft.nbt.ShortTag.valueOf((short) 1));
+        assertFalse(PresyncStore.isIdleTerrain(ISLAND, proto));
+    }
+
+    @Test
+    void centerProofOnlyAppliesToRequestedUnreadKeysOfTheCurrentHandoff() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        client.adoptInherited(Set.of(ISLAND));
+        var first = client.reviewInherited();
+        client.adoptInherited(Set.of(OTHER));
+        client.acceptInheritedReview(first, Set.of(ISLAND));
+        for (int i = 0; i < 201; i++) client.reclaimUnusedInherited(key -> true);
+        assertTrue(connection.requests.isEmpty(), "旧代回应不能跨越下一次合并");
+        var review = client.reviewInherited();
+        client.acceptInheritedReview(review, Set.of(ISLAND.neighbors4().get(0)));
+        client.reclaimUnusedInherited(key -> true);
+        assertTrue(connection.requests.isEmpty(), "不能采信不在本批询问范围内的证明");
+        client.acceptInheritedReview(review, Set.of(ISLAND));
+        assertNull(client.reviewInherited(), "明确答复后不应不断询问");
+        client.reclaimUnusedInherited(key -> !ISLAND.equals(key));
+        assertTrue(connection.requests.isEmpty(), "即使中心已确认，也不能优先释放本地仍需要的占用");
+        client.reclaimUnusedInherited(key -> true);
+        assertEquals(1, connection.requests.size());
+        assertEquals(MessageType.CHUNK_RELEASE, connection.requests.get(0).type());
+        assertEquals(ISLAND.x(), connection.requests.get(0).json().get("x").getAsInt());
+        connection.reply(0, releaseAck());
+        assertEquals(Set.of(OTHER), client.trackedKeysSnapshot());
+    }
+
+    @Test
+    void reviewIsBoundedAndCannotTouchMaterializedOrUnconfirmedKeys() {
+        Connection connection = new Connection();
+        ChunkClaimClient client = client(connection, new ArrayList<>());
+        Set<ChunkKey> keys = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < 132; i++) keys.add(new ChunkKey(ISLAND.dimension(), i, -3));
+        client.adoptInherited(keys);
+        var review = client.reviewInherited();
+        assertEquals(IdleTicketClient.REVIEW_LIMIT, review.keys().size());
+        var active = review.keys().iterator().next();
+        var load = client.loadForHolder(active, READY);
+        connection.reply(0, generate());
+        assertTrue(client.deliverToHolder(active, load));
+        client.acceptInheritedReview(review, Set.of(active));
+        var remaining = client.reviewInherited();
+        assertEquals(4, remaining.keys().size());
+        client.acceptInheritedReview(remaining, Set.of());
+        assertNull(client.reviewInherited());
+        for (int i = 0; i < 220; i++) client.reclaimUnusedInherited(key -> true);
+        assertEquals(1, connection.requests.size(), "已交付或没有本轮证明时不得回收");
+    }
+
     private static CompoundTag terrain(ChunkKey key) {
         CompoundTag tag = new CompoundTag();
         tag.putInt("xPos", key.x());
