@@ -50,6 +50,10 @@ public abstract class ChunkStorageMixin {
         if (uploads == null || tag == null) {
             return;
         }
-        uploads.enqueue(new ChunkKey(level.dimension().location().toString(), pos.x, pos.z), tag);
+        ChunkKey key = new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);
+        var releases = GroupRuntime.preUnloads();
+        // 最终态已由可靠释放流程接管，原版随后的本地保存不再排一份普通上行。
+        if (releases != null && releases.isReleasing(key)) return;
+        uploads.enqueue(key, tag);
     }
 }

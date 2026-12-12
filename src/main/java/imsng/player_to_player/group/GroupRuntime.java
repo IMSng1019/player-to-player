@@ -149,11 +149,8 @@ public final class GroupRuntime {
     /**
      * 本地存档的世界身份是否已校验（或已据服务端骨架重建对齐）。
      * <p>
-     * {@code ChunkMapMixin} 的区块加载门控用它决定"服务端说无数据"时能否回退
-     * 到本地磁盘读：未校验时本地存档可能属于另一个世界，读到的是旧地形，
-     * 而这些区块随后又会被上行覆盖服务端 MCA。
-     *
-     * @return true = 本地存档与服务端同源，允许本地磁盘回退
+     * 仅表示存档与服务端同源。它不代表本地单个区块版本仍然有效，
+     * 区块的生成与接管始终以中心的判定和正式发布的暂存为准。
      */
     public static boolean isLocalWorldIdentityVerified() {
         String identity = localWorldIdentity;
@@ -185,6 +182,14 @@ public final class GroupRuntime {
                         .schedule(task, 2, TimeUnit.SECONDS));
         serverConn = plan.serverConn();
         groupId = plan.groupId();
+        // 1.20.4 把 /forceload 恢复放在出生点预热的末尾。组端跳过了该方法，
+        // 必须在申请门控已就绪后补做。这里仅恢复本存档的显式强加载票据，
+        // 后续自然进入原版距离管理器，绝不直接生成区块或补发出生点 START 票据。
+        for (ServerLevel level : server.getAllLevels()) {
+            for (long pos : level.getForcedChunks()) {
+                level.getChunkSource().updateChunkForced(new net.minecraft.world.level.ChunkPos(pos), true);
+            }
+        }
         // Phase 4：主客户端日志上行（规范"主客户端的日志需要发给服务端储存"）
         LogUploader.start(plan.serverConn(), NodeContext.get().playerName());
         LOGGER.info("集成服务端已被组运行时接管: groupId={}", plan.groupId());
@@ -231,11 +236,15 @@ public final class GroupRuntime {
             for (imsng.player_to_player.registry.ChunkKey key : finishingExit.chunks()) {
                 CompoundTag tag = uploads != null
                         ? uploads.latestUnacknowledged(key) : null;
+                // 上一次接管后可能从未加载该块，原版停服 save 不会经过它。
+                // 仅按中心服最终确认的清单补齐未消费的继承快照。
+                if (tag == null) tag = PresyncStore.unconsumed(key);
                 if (tag != null) {
-                    finalChunks.put(key, tag.copy());
+                    finalChunks.put(key, tag);
                 }
             }
         }
+        PresyncStore.clear();
         claimClient = null;
         uploadService = null;
         preUnloadService = null;
@@ -420,7 +429,7 @@ public final class GroupRuntime {
                         }
                         preUnloads.freezeForExit();
                         Set<imsng.player_to_player.registry.ChunkKey> chunks =
-                                claims.freezeForExit();
+                                PresyncStore.includeUnconsumed(claims.freezeForExit());
                         uploads.freezeForExit();
                         Set<UUID> players = new HashSet<>();
                         for (ServerPlayer player : server.getPlayerList().getPlayers()) {

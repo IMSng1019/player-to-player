@@ -15,11 +15,13 @@ import java.io.IOException;
  *     byte  PLAYER(2)         UTF playerUuid, int len, byte[len] gzip 玩家 NBT
  *     byte  SNAPSHOT_DONE(3)  （快照阶段结束，其后为增量）
  *     byte  TAIL_DONE(4)      （尾部增量结束 —— A 已暂停演算，这是最终态）
+ *     byte  CHUNK_STAMPED(7)  UTF chunkKey, long LastUpdate, int len, byte[len] 其余字段
+ *     byte  CHUNK_TIME(8)     UTF chunkKey, long LastUpdate（仅更新当前事务中已有的基线）
  *   接收方 B → 发送方 A：
  *     byte  ACK_SNAPSHOT(5)   （快照已全部入库）
  *     byte  ACK_TAIL(6)       （尾部已全部入库 —— A 可回报 switched）
  * </pre>
- * 记录一律"整块状态覆盖"（同 key 后到覆盖先到）：相比规范设想的逐 tick 事件
+ * 除 LastUpdate 可独立更新外，记录为整块状态覆盖（同 key 后到覆盖先到）。相比逐 tick 事件
  * 重放，区块级全量覆盖是<b>幂等</b>的 —— 丢失中间版本无损最终一致，实现与
  * 校验都简单得多；代价是增量粒度粗（整区块），对家用带宽仍在可行范围
  * （单区块 gzip 后通常 5~50 KB）。
@@ -35,6 +37,8 @@ public final class PresyncProtocol {
     public static final byte TYPE_TAIL_DONE = 4;
     public static final byte TYPE_ACK_SNAPSHOT = 5;
     public static final byte TYPE_ACK_TAIL = 6;
+    public static final byte TYPE_CHUNK_STAMPED = 7;
+    public static final byte TYPE_CHUNK_TIME = 8;
 
     /** 单条记录载荷上限（gzip 后的区块/玩家 NBT；正常数据远小于此）。 */
     public static final int MAX_RECORD_BYTES = 8 * 1024 * 1024;
@@ -47,6 +51,21 @@ public final class PresyncProtocol {
             throws IOException {
         out.writeByte(type);
         out.writeUTF(key);
+        writePayload(out, payload);
+    }
+
+    /** 时间增量按流顺序应用，省略负载时绝不允许接收方自行生成基线。 */
+    public static void writeStampedChunk(DataOutputStream out, String key, long lastUpdate, byte[] payload)
+            throws IOException {
+        out.writeByte(payload == null ? TYPE_CHUNK_TIME : TYPE_CHUNK_STAMPED);
+        out.writeUTF(key);
+        out.writeLong(lastUpdate);
+        if (payload != null) writePayload(out, payload);
+        else out.flush();
+    }
+
+    private static void writePayload(DataOutputStream out, byte[] payload) throws IOException {
+        if (payload.length > MAX_RECORD_BYTES) throw new IOException("预同步记录超过单条上限");
         out.writeInt(payload.length);
         out.write(payload);
         out.flush();

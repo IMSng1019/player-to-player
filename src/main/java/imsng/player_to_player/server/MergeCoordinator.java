@@ -8,6 +8,7 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
+import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkRegistry;
 import imsng.player_to_player.registry.PlayerTable;
@@ -16,8 +17,10 @@ import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -38,19 +41,19 @@ import java.util.concurrent.TimeUnit;
  *     A（让出方）/B（接管方）在既有 P2P 会话上跑预同步（快照 + 增量追赶）
  *   双方 ──MERGE_PROGRESS(phase)──→ 服务端（推进状态机；failed → 双方 MERGE_ABORT）
  *   A ──MERGE_PROGRESS(switched)──→ 服务端：
- *     组表 mergeGroups + 注册表 migrateAll（原子改挂，无释放空窗）
+ *     注册表 finishMerge 校验双组、持久化迁移并发布新组（无释放空窗）
  *   服务端 ──MERGE_COMMIT──→ 新组全体成员（副客户端据此把隧道重定向到新主）
  * </pre>
  * <b>为何服务端只当记账员</b>：预同步数据面走 A↔B 的 P2P（规范"继承"减轻服务端
  * 带宽），服务端只做撮合、选主（算力表是它的权威数据）、超时兜底与最终的
- * 组表/注册表归属切换 —— 切换是纯内存原子操作，冻结窗口不受服务端 IO 影响。
+ * 组表/注册表归属切换。迁移日志必须在提交前落盘，磁盘延迟计入冻结窗口。
  * <p>
  * <b>超时兜底</b>：{@value #MERGE_TIMEOUT_SECONDS} 秒内未走到 switched 的合并
  * 一律中止（A 继续运行，规范"若 B 追赶失败或断开，A 继续运行，服务端取消合并"）；
  * 当事方掉线（断连清理触发 {@link #abortInvolving}）同样中止。
  * <p>
- * 线程模型：handler 在 Netty 事件循环（纯内存查表 + 发消息）；超时由 scheduler
- * 驱动。合并状态的复合变更以会话对象内的锁串行化。
+ * 线程模型：handler 在 Netty 事件循环，超时由 scheduler 驱动。
+ * 合并状态的复合变更以协调器锁串行化。
  * <p>
  * <b>选主的两个概念（切勿混淆，见 {@link #handleMergeRequest}）</b>：
  * <ul>
@@ -85,6 +88,8 @@ public final class MergeCoordinator {
         final UUID newPrimary;
         final UUID oldPrimary;
         final Set<UUID> preparingMembers;
+        /** 预同步 ACK 属于实际准备接管的进程，同 UUID 的新连接不能沿用旧进度。 */
+        final Map<UUID, ControlConnection> participants = new HashMap<>();
         final Set<UUID> awaitingRedirects;
         final MergeReadiness readiness;
         /** 计划生成时固定的元数据屏障；不得拿字段ACK替代区块尾部/隧道准备ACK。 */
@@ -109,6 +114,16 @@ public final class MergeCoordinator {
         boolean involves(UUID clientOrGroup) {
             return groupA.equals(clientOrGroup) || groupB.equals(clientOrGroup)
                     || preparingMembers.contains(clientOrGroup);
+        }
+
+        boolean participantsCurrent() {
+            for (UUID member : preparingMembers) {
+                ControlConnection planned = participants.get(member);
+                if (planned == null || !planned.isOpen() || HelloHandler.connectionOf(member) != planned) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
@@ -146,18 +161,20 @@ public final class MergeCoordinator {
     /** 权限下发：合并/分离改变组成员后重推两边的名单（本地权限位跟着组走）。 */
     private final PermissionRelay permissions;
     private final SplitCoordinator splits;
+    private final ChunkDataHandlers chunkData;
     /** 退出保护开始后不再建立新的合并/分离；直到旧组表退役才解除这一门槛。 */
     private volatile java.util.function.Predicate<UUID> groupUnavailable;
 
     private MergeCoordinator(GlobalConfig config, ChunkRegistry registry, GroupTable groups,
                              ComputeTable computes, PlayerTable players,
-                             PermissionRelay permissions) {
+                             PermissionRelay permissions, ChunkDataHandlers chunkData) {
         this.config = config;
         this.registry = registry;
         this.groups = groups;
         this.computes = computes;
         this.players = players;
         this.permissions = permissions;
+        this.chunkData = chunkData;
         this.groupUnavailable = registry::isExitFrozen;
         this.splits = new SplitCoordinator(config, registry, groups, computes, players,
                 HelloHandler::connectionOf, permissions::push, this::queueFollowers);
@@ -183,8 +200,16 @@ public final class MergeCoordinator {
                                             ChunkRegistry registry, GroupTable groups,
                                             ComputeTable computes, PlayerTable players,
                                             PermissionRelay permissions) {
+        return register(reg, config, registry, groups, computes, players, permissions, null);
+    }
+
+    /** 正式服务注入区块写回处理器，使最终合并和实时写回在同一临界区内排序。 */
+    public static MergeCoordinator register(HandlerRegistry reg, GlobalConfig config,
+                                            ChunkRegistry registry, GroupTable groups,
+                                            ComputeTable computes, PlayerTable players,
+                                            PermissionRelay permissions, ChunkDataHandlers chunkData) {
         MergeCoordinator coordinator =
-                new MergeCoordinator(config, registry, groups, computes, players, permissions);
+                new MergeCoordinator(config, registry, groups, computes, players, permissions, chunkData);
         reg.on(MessageType.MERGE_REQUEST, coordinator::handleMergeRequest);
         reg.on(MessageType.MERGE_PROGRESS, coordinator::handleProgress);
         // 分离入口先排到中心主线程并发布已有元数据检查点，再获取本协调器锁。
@@ -316,7 +341,19 @@ public final class MergeCoordinator {
         }
 
         MergeSession session = new MergeSession(requesterGroup, targetGroup, newPrimary, oldPrimary,
-                groups.membersOf(groups.groupOf(oldPrimary)));
+                groups.membersOf(oldPrimary));
+        if (!session.preparingMembers.contains(oldPrimary)) {
+            conn.send(error(msg, "busy", "合并准备期间原组已经变更"));
+            return;
+        }
+        for (UUID member : session.preparingMembers) {
+            session.participants.put(member, HelloHandler.connectionOf(member));
+        }
+        if (session.participants.get(requester) != conn
+                || session.participants.get(targetPrimary) != targetConn || !session.participantsCurrent()) {
+            conn.send(error(msg, "busy", "合并准备期间成员控制会话已变化"));
+            return;
+        }
         sessions.put(session.mergeId, session);
         cooldowns.put(pairKey, now);
         purgeCooldowns(now);
@@ -331,8 +368,8 @@ public final class MergeCoordinator {
         conn.send(msg.reply(MessageType.MERGE_PLAN, plan.deepCopy(), null));
         for (UUID member : session.preparingMembers) {
             if (member.equals(requester)) continue;
-            ControlConnection recipient = HelloHandler.connectionOf(member);
-            if (recipient == null || !recipient.isOpen()) {
+            ControlConnection recipient = session.participants.get(member);
+            if (recipient != HelloHandler.connectionOf(member) || !recipient.isOpen()) {
                 abort(session, "准备成员已离线");
                 return;
             }
@@ -354,6 +391,12 @@ public final class MergeCoordinator {
         plan.addProperty("oldPrimaryClientId", session.oldPrimary.toString());
         plan.addProperty("groupAId", session.groupA.toString());
         plan.addProperty("groupBId", session.groupB.toString());
+        // 与提交时校验的名单取自同一份计划快照，接管端据此核验迁入玩家的最终状态。
+        JsonArray sourceMembers = new JsonArray();
+        for (UUID member : session.preparingMembers) {
+            if (!member.equals(session.newPrimary)) sourceMembers.add(member.toString());
+        }
+        plan.add("sourceMembers", sourceMembers);
         JsonArray members = new JsonArray();
         for (UUID m : groups.membersOf(session.groupA)) {
             members.add(m.toString());
@@ -390,6 +433,10 @@ public final class MergeCoordinator {
             }
             return; // 提交后的迟到失败绝不能解冻旧写者
         }
+        if (!session.participantsCurrent()) {
+            abort(session, "预同步期间成员离线或控制会话已被替换");
+            return;
+        }
         boolean success = JsonUtil.getBoolean(msg.json(), "success", false);
         LOGGER.info("合并进度: mergeId={} 回报方={} phase={} success={}",
                 mergeId, reporter, phase, success);
@@ -421,7 +468,7 @@ public final class MergeCoordinator {
                 if (session.readiness.tailReceived(reporter)) commit(session);
             }
             // switched 由让出方 A 在"暂停 tick + 尾部增量已被 B 确认"后回报：
-            // 此刻 B 已接管演算，服务端执行归属切换（纯内存原子操作）
+            // 只有双方屏障均已到齐且归属日志成功落盘，才允许 B 接管演算。
             case "switched" -> {
                 if (session.readiness.sourceFrozen(reporter)) commit(session);
             }
@@ -444,39 +491,56 @@ public final class MergeCoordinator {
         if (!session.readiness.tryCommit()) return;
         Set<UUID> preparedSource = new HashSet<>(session.preparingMembers);
         preparedSource.remove(session.newPrimary);
-        GroupTable.GroupInfo merged = groups.mergePreparedGroups(
-                session.groupA, session.groupB, session.newPrimary, session.oldPrimary, preparedSource);
+        // 两个现任主中只有让出方需要迁移。先在最终成员和区块清单上预构造提交报文，
+        // 防止超长报文或磁盘故障发生在旧组已解散、新主还未收到提交的窗口。
+        JsonObject commit = new JsonObject();
+        commit.addProperty("mergeId", session.mergeId.toString());
+        commit.addProperty("groupId", session.newPrimary.toString());
+        commit.addProperty("primaryClientId", session.newPrimary.toString());
+        JsonArray inheritedChunks = new JsonArray();
+        java.util.function.Supplier<GroupTable.GroupInfo> publish = () -> registry.finishMerge(
+                session.oldPrimary, session.newPrimary, groups, preparedSource,
+                group -> groupUnavailable.test(group) || !session.participantsCurrent(),
+                (members, moving) -> {
+                    JsonArray memberArray = new JsonArray();
+                    for (UUID member : members) memberArray.add(member.toString());
+                    commit.add("members", memberArray);
+                    for (ChunkKey key : moving) inheritedChunks.add(key.asString());
+                    commit.add("inheritedChunks", inheritedChunks);
+                    // totalLen、type、jsonLen 各占 4 字节，按实际编码器的 UTF-8 长度检查。
+                    if (JsonUtil.GSON.toJson(commit).getBytes(StandardCharsets.UTF_8).length
+                            > Protocol.MAX_FRAME_BYTES - 12) {
+                        throw new IllegalStateException("合并清单超过控制帧容量");
+                    }
+                });
+        GroupTable.GroupInfo merged;
+        try {
+            merged = chunkData == null ? publish.get() : chunkData.withWriteBarrier(publish);
+        } catch (RuntimeException failure) {
+            LOGGER.error("合并 {} 无法提交区块归属，保留原组", session.mergeId, failure);
+            abort(session, "区块迁移预检或归属日志写入失败");
+            return;
+        }
         if (merged == null) {
-            abort(session, "组表合并失败（组在提交前已解散？）");
+            abort(session, "组成员已变化或组正在退出、分离，原组继续运行");
             return;
         }
         session.state = State.COMMITTED;
-        // 注册表：两旧组的占用全部原子改挂到新组（groupId == newPrimary），
-        // 无"释放-再申请"空窗，第三组不可能趁隙抢占
-        int migrated = registry.migrateAll(session.groupA, session.newPrimary)
-                + registry.migrateAll(session.groupB, session.newPrimary);
-
-        // MERGE_COMMIT 广播给新组全体在线成员（副客户端据此重定向隧道到新主）
-        JsonObject commit = new JsonObject();
-        commit.addProperty("mergeId", session.mergeId.toString());
-        commit.addProperty("groupId", merged.groupId().toString());
-        commit.addProperty("primaryClientId", session.newPrimary.toString());
-        JsonArray memberArray = new JsonArray();
-        for (UUID m : merged.members()) {
-            memberArray.add(m.toString());
-        }
-        commit.add("members", memberArray);
+        // 只有接管端需要迁入清单。排除预同步期间已被 A 正常卸载、释放的区块。
+        commit.remove("inheritedChunks");
         for (UUID member : merged.members()) {
             // 玩家表同步刷新组与端级别（规范：玩家表记录组客户端与主副等级）
             players.updateGroupRole(member, merged.groupId(),
                     member.equals(session.newPrimary) ? "primary" : "secondary");
             ControlConnection c = HelloHandler.connectionOf(member);
             if (c != null && c.isOpen()) {
-                c.send(ControlMessage.of(MessageType.MERGE_COMMIT, commit.deepCopy()));
+                JsonObject message = commit.deepCopy();
+                if (member.equals(session.newPrimary)) message.add("inheritedChunks", inheritedChunks);
+                c.send(ControlMessage.of(MessageType.MERGE_COMMIT, message));
             }
         }
         LOGGER.info("合并已提交: mergeId={} 新组 {}（{} 名成员，迁移 {} 个区块占用）",
-                session.mergeId, merged.groupId(), merged.members().size(), migrated);
+                session.mergeId, merged.groupId(), merged.members().size(), inheritedChunks.size());
         // 组成员变了：新主拿到合并后的完整名单（旧两组的签名一并作废）
         permissions.push(session.groupA);
         permissions.push(session.groupB);

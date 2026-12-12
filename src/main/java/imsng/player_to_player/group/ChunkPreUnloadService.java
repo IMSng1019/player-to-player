@@ -22,8 +22,8 @@ import java.util.function.Supplier;
  * 主客户端区块预卸载状态机。
  * <p>
  * 原版决定卸载区块时，本服务先建立一个按 {@link ChunkKey} 去重的异步屏障：服务端完成
- * 最终数据写回并确认释放所有权前，屏障绝不成功完成。后续 Mixin 会把该 future 接入
- * {@code ChunkHolder.addSaveDependency}，因此无需取消或重写原版卸载算法。
+ * 最终数据写回并确认释放所有权前，屏障绝不成功完成。新一代同坐标的加载等待这个屏障，
+ * 以免原版取消待卸载时复用已交出所有权的 holder。
  * <p>
  * 是否携带最终 NBT 由三个条件共同决定：区块仍带原版 unsaved 标记、存在实时未确认版本，
  * 或本次 claim 时物理服没有数据基线。三者都为 false 时只发送无数据释放，避免重复传输。
@@ -44,6 +44,9 @@ public final class ChunkPreUnloadService {
 
     private final Object lock = new Object();
     private final Map<ChunkKey, CompletableFuture<Void>> barriers = new HashMap<>();
+    // 原版已移走的 holder 不能再作为合并快照来源。仅在需要写回时保留最后一次成功
+    // 序列化的 NBT，直到释放确认。快照一旦捕获，压缩失败也不能再读已经卸载的实体。
+    private final Map<ChunkKey, CompoundTag> finalSnapshots = new HashMap<>();
     /** 仅统计本地快照/压缩阶段失败；网络重试由 ChunkClaimClient 单独采样记录。 */
     private final Map<ChunkKey, Integer> localRetryCounts = new HashMap<>();
 
@@ -164,8 +167,21 @@ public final class ChunkPreUnloadService {
             if (needsFinalData) {
                 // ChunkSerializer.write 必须在集成服务端主线程执行。supplier 每次尝试都返回
                 // 一个由 GroupRuntime 调度到服务器线程的 future；gzip 随后转后台线程。
-                CompletableFuture<CompoundTag> snapshotFuture = Objects.requireNonNull(
-                        snapshotSupplier.get(), "最终区块快照 future 为空");
+                CompoundTag previous;
+                synchronized (lock) {
+                    previous = finalSnapshots.get(key);
+                }
+                CompletableFuture<CompoundTag> snapshotFuture = previous != null
+                        ? CompletableFuture.completedFuture(previous)
+                        : Objects.requireNonNull(snapshotSupplier.get(), "最终区块快照 future 为空")
+                        .thenApply(snapshot -> {
+                            synchronized (lock) {
+                                if (barriers.get(key) == barrier) {
+                                    finalSnapshots.put(key, Objects.requireNonNull(snapshot));
+                                }
+                            }
+                            return snapshot;
+                        });
                 payloadFuture = snapshotFuture.thenApplyAsync(snapshot -> {
                     Objects.requireNonNull(snapshot, "最终区块快照为空");
                     byte[] compressed = compressor.apply(snapshot);
@@ -236,13 +252,46 @@ public final class ChunkPreUnloadService {
         }
     }
 
-    /** 服务端正 ACK 后清理实时未确认状态，再完成原版 save dependency。 */
+    /**
+     * 原版已移除旧 holder 后，同一坐标可能在网络 ACK 前创建新 holder。新加载必须
+     * 等待旧一代的 release 和上传队列清理完成。返回副本，防止加载方取消共享屏障。
+     */
+    public CompletableFuture<Void> awaitRelease(ChunkKey key) {
+        synchronized (lock) {
+            CompletableFuture<Void> barrier = barriers.get(key);
+            return barrier == null ? CompletableFuture.completedFuture(null) : barrier.copy();
+        }
+    }
+
+    /** 预同步合并不能漏掉在途写回。返回副本以隔离发送线程对标签的处理。 */
+    CompoundTag snapshotForTransfer(ChunkKey key) {
+        CompoundTag snapshot;
+        synchronized (lock) {
+            snapshot = finalSnapshots.get(key);
+        }
+        return snapshot == null ? null : snapshot.copy();
+    }
+
+    public boolean isReleasing(ChunkKey key) {
+        synchronized (lock) {
+            return barriers.containsKey(key);
+        }
+    }
+
     private void completeSuccessfully(ChunkKey key, CompletableFuture<Void> barrier) {
         CompletableFuture<Void> quiescent = null;
         int localRetries;
         synchronized (lock) {
             if (!barriers.remove(key, barrier)) {
                 return;
+            }
+            finalSnapshots.remove(key);
+            try {
+                uploadForgetter.accept(key);
+            } catch (RuntimeException error) {
+                // 所有权已经由服务端确认释放，不能重新发送 release。遗忘操作只是本地内存清理，
+                // 记录异常后仍完成屏障；后续上行还有 claimedPredicate 作为第二道过滤。
+                LOGGER.warn("区块释放已确认，但清理实时上传状态失败: {}", key.asString(), error);
             }
             localRetries = localRetryCounts.getOrDefault(key, 0);
             localRetryCounts.remove(key);
@@ -254,13 +303,6 @@ public final class ChunkPreUnloadService {
             }
         }
 
-        try {
-            uploadForgetter.accept(key);
-        } catch (RuntimeException error) {
-            // 所有权已经由服务端确认释放，不能重新发送 release。遗忘操作只是本地内存清理，
-            // 记录异常后仍完成屏障；后续上行还有 claimedPredicate 作为第二道过滤。
-            LOGGER.warn("区块释放已确认，但清理实时上传状态失败: {}", key.asString(), error);
-        }
         barrier.complete(null);
         if (quiescent != null) {
             quiescent.complete(null);
@@ -343,6 +385,7 @@ public final class ChunkPreUnloadService {
             exitFrozen = true;
             active = new HashMap<>(barriers);
             barriers.clear();
+            finalSnapshots.clear();
             localRetryCounts.clear();
             quiescent = quiescentFuture;
             quiescentFuture = null;

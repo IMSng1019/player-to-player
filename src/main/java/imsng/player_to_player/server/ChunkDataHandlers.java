@@ -118,6 +118,16 @@ public final class ChunkDataHandlers {
         this.exits = exits;
     }
 
+    /**
+     * 旧主批次从 owner 校验到写入世界 WAL 期间不能切换归属。与单块最终释放一样，
+     * 必须先进入写回临界区，再取得注册表锁，避免迟到的旧主数据覆盖新主的存档。
+     */
+    <T> T withWriteBarrier(java.util.function.Supplier<T> action) {
+        synchronized (durableBatchLock) {
+            return action.get();
+        }
+    }
+
     /** 服务端重启后把 WAL 索引中的领先快照重新排入 MCA 物化队列。 */
     void materializeRecovered() {
         if (durableJournal == null) {
@@ -189,8 +199,12 @@ public final class ChunkDataHandlers {
                         out.addProperty("x", key.x());
                         out.addProperty("z", key.z());
                         if (opt.isEmpty()) {
-                            // region 文件存在但恰缺该区块（RegionFileProbe 轻量判定的
-                            // 已知误报面）：告知不存在，客户端回退种子生成
+                            // 1.20.4 的 RegionFile 也可能把异常槽位返回成空。原版读空后
+                            // 再查一次 WAL 和位置表，避免把损坏或并发写入误判为从未生成。
+                            if (registry.hasServerData(key)) {
+                                conn.send(error(msg, "read_failed", "存储仍有记录或不可读，禁止重新生成"));
+                                return;
+                            }
                             out.addProperty("exists", false);
                             conn.send(msg.reply(MessageType.CHUNK_DATA, out, null));
                             return;
@@ -615,7 +629,9 @@ public final class ChunkDataHandlers {
                 NbtAccounter.create(MAX_CHUNK_NBT_BYTES));
         int xPos = tag.getInt("xPos");
         int zPos = tag.getInt("zPos");
-        if (xPos != key.x() || zPos != key.z()) {
+        // getInt 在字段缺失时返回 0，原点也必须显式包含两个整型坐标。
+        if (!tag.contains("xPos", 3) || !tag.contains("zPos", 3)
+                || xPos != key.x() || zPos != key.z()) {
             LOGGER.warn("拒绝区块上行（坐标不符）: 声称 {} 实际 xPos={} zPos={}",
                     key.asString(), xPos, zPos);
             return null;

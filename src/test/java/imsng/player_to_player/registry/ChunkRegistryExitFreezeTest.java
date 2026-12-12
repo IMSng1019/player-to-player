@@ -36,6 +36,59 @@ class ChunkRegistryExitFreezeTest {
     Path temporary;
 
     @Test
+    void startupReleasesOnlyUnprotectedGroupsAndPreservesRecoveryAcrossRestarts() {
+        Path wal = temporary.resolve("startup.jsonl");
+        MemoryStore store = new MemoryStore();
+        ChunkRegistry first = new ChunkRegistry(store, null, new RegistryMutationJournal(wal));
+        assertTrue(first.tryClaim(FIRST, GROUP).granted());
+        assertTrue(first.tryClaim(SECOND, OTHER_GROUP).granted());
+
+        ChunkRegistry boot = new ChunkRegistry(store, null, new RegistryMutationJournal(wal));
+        boot.load();
+        boot.restoreExitProtection(OTHER_GROUP, Set.of(SECOND));
+        assertEquals(1, boot.releaseOrphanedClaimsAtStartup());
+        assertEquals(0, boot.releaseOrphanedClaimsAtStartup());
+        assertTrue(boot.isExitFrozen(OTHER_GROUP));
+        assertEquals(OTHER_GROUP, boot.ownerOf(SECOND));
+        assertEquals(null, boot.ownerOf(FIRST));
+
+        ChunkRegistry replay = new ChunkRegistry(store, null, new RegistryMutationJournal(wal));
+        replay.load();
+        assertEquals(null, replay.ownerOf(FIRST));
+        assertEquals(OTHER_GROUP, replay.ownerOf(SECOND));
+        assertThrows(IllegalStateException.class, () -> replay.freezeOrRecoverForExit(
+                GROUP, Set.of(FIRST), Set.of(GROUP, SECONDARY), true));
+        assertEquals(Set.of(FIRST), replay.freezeOrRecoverForExit(GROUP, Set.of(FIRST), true));
+        // pending 文件写入之前，其他组不能抢走恢复中的区块或贴邻申请。
+        assertFalse(replay.tryClaim(FIRST, OTHER_GROUP).granted());
+        assertFalse(replay.tryClaim(new ChunkKey(FIRST.dimension(), 10, 11), OTHER_GROUP).granted());
+        replay.cancelExitProtection(GROUP);
+        assertTrue(replay.tryClaim(FIRST, OTHER_GROUP).granted());
+        assertTrue(replay.release(FIRST, OTHER_GROUP));
+
+        ChunkRegistry latest = new ChunkRegistry(store, null, new RegistryMutationJournal(wal));
+        latest.load();
+        assertThrows(IllegalStateException.class,
+                () -> latest.freezeOrRecoverForExit(GROUP, Set.of(FIRST), true));
+    }
+
+    @Test
+    void startupRetriesFailedWalWithoutMistakingAnOrphanForPendingExit() throws Exception {
+        Path wal = temporary.resolve("blocked.jsonl");
+        MemoryStore store = new MemoryStore();
+        store.data.put(FIRST, GROUP);
+        ChunkRegistry registry = new ChunkRegistry(store, null, new RegistryMutationJournal(wal));
+        registry.load();
+        Files.createDirectory(wal);
+        assertThrows(IllegalStateException.class, registry::releaseOrphanedClaimsAtStartup);
+        assertEquals(GROUP, registry.ownerOf(FIRST));
+        assertFalse(registry.isExitFrozen(GROUP));
+        Files.delete(wal);
+        assertEquals(1, registry.releaseOrphanedClaimsAtStartup());
+        assertEquals(null, registry.ownerOf(FIRST));
+    }
+
+    @Test
     void frozenGroupCannotClaimOrReleaseUntilExitCompletes() {
         MemoryStore store = new MemoryStore();
         ChunkRegistry registry = new ChunkRegistry(store, null);

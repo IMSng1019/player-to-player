@@ -1,5 +1,6 @@
 package imsng.player_to_player.registry;
 
+import imsng.player_to_player.server.GroupTable;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -7,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,7 +17,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * 区块注册表（服务端，DESIGN.md 第 5 节；规范"区块注册表：区块列表 / MySQL"）。
@@ -65,7 +70,7 @@ public final class ChunkRegistry {
     }
 
     /** 区块 → 占用信息（读无锁；写经 claimLock 串行化）。 */
-    private final Map<ChunkKey, ClaimInfo> claims = new ConcurrentHashMap<>();
+    private volatile Map<ChunkKey, ClaimInfo> claims = new ConcurrentHashMap<>();
 
     /** 已取得 EXIT_BEGIN 保护确认、等待最终提交的组。 */
     private final java.util.Set<UUID> exitFrozenGroups = ConcurrentHashMap.newKeySet();
@@ -79,6 +84,10 @@ public final class ChunkRegistry {
     /** 普通断连实际释放的完整 ownership 清单；只用于同客户端退出重连恢复。 */
     private final Map<UUID, DisconnectClaimRecovery> disconnectRecoveries =
             new HashMap<>();
+    /** 断连凭证反向索引，只在 claimLock 内访问，防止每次申请都扫描所有历史组。 */
+    private final Map<ChunkKey, Set<UUID>> recoveryGroups = new HashMap<>();
+    /** 孤儿组退出已核验、pending 元数据尚未落盘的短暂窗口也必须挡住五格内的新写者。 */
+    private final Map<ChunkKey, UUID> recoveryReservations = new HashMap<>();
 
     /** 写路径互斥锁：五格检查 + 登记必须是不可分割的整体。 */
     private final Object claimLock = new Object();
@@ -158,6 +167,9 @@ public final class ChunkRegistry {
                         other.regions().stream().anyMatch(region::overlaps))) return false;
             }
             // 预约不能侵入其他组正在使用的区块。先保持原组，交由正常合并解决冲突。
+            for (ChunkKey key : recoveryReservations.keySet()) {
+                if (immutable.stream().anyMatch(region -> region.protects(key))) return false;
+            }
             for (var entry : claims.entrySet()) {
                 if (!source.equals(entry.getValue().groupId())
                         && immutable.stream().anyMatch(region -> region.protects(entry.getKey()))) {
@@ -201,8 +213,13 @@ public final class ChunkRegistry {
      * 才授予（只登记目标区块本身；缓冲层不登记 —— 邻块仍可被本组后续申请）。
      */
     public ClaimResult tryClaim(ChunkKey key, UUID groupId) {
+        return tryClaim(key, groupId, () -> true);
+    }
+
+    /** 旧主排队中的申请必须在占用写锁内复核资格，否则合并可插在检查与授权之间。 */
+    public ClaimResult tryClaim(ChunkKey key, UUID groupId, BooleanSupplier authorized) {
         synchronized (claimLock) {
-            if (exitFrozenGroups.contains(groupId)) {
+            if (!authorized.getAsBoolean() || exitFrozenGroups.contains(groupId)) {
                 return ClaimResult.rejected(key, groupId);
             }
             ClaimInfo currentOwner = claims.get(key);
@@ -218,6 +235,14 @@ public final class ChunkRegistry {
             ClaimResult blocked = checkBlockedLocked(key, groupId);
             if (blocked != null) {
                 return blocked;
+            }
+            // 区块一旦重新分配，上一任的退出快照就不能再覆盖此后的存档。先耐久
+            // 作废旧凭证，避免“重新分配 → 正常释放 → 旧主恢复”绕过当前 owner 校验。
+            Set<UUID> previousOwners = recoveryGroups.get(key);
+            if (previousOwners != null) {
+                for (UUID previous : Set.copyOf(previousOwners)) {
+                    discardDisconnectRecoveryDurably(previous);
+                }
             }
             // 授予：登记目标区块（重复申请刷新占用时间，幂等）
             journal.appendPut(key, groupId);
@@ -242,6 +267,8 @@ public final class ChunkRegistry {
 
     /** 锁内的"目标 + 四邻"占用检查；被阻塞返回拒绝结果，可占返回 null。 */
     private ClaimResult checkBlockedLocked(ChunkKey key, UUID groupId) {
+        UUID recovering = recoveryReservations.get(key);
+        if (recovering != null && !recovering.equals(groupId)) return ClaimResult.rejected(key, recovering);
         // 目标区块本身：被其他组占用即拒绝
         ClaimInfo existing = claims.get(key);
         if (existing != null && !existing.groupId().equals(groupId)) {
@@ -249,6 +276,8 @@ public final class ChunkRegistry {
         }
         // 缓冲层（东西南北四邻）：任何一格被其他组占用即拒绝
         for (ChunkKey neighbor : key.neighbors4()) {
+            recovering = recoveryReservations.get(neighbor);
+            if (recovering != null && !recovering.equals(groupId)) return ClaimResult.rejected(neighbor, recovering);
             ClaimInfo info = claims.get(neighbor);
             if (info != null && !info.groupId().equals(groupId)) {
                 return ClaimResult.rejected(neighbor, info.groupId());
@@ -391,7 +420,7 @@ public final class ChunkRegistry {
                 }
             }
             int removedReceipts = removeReceiptsForGroupLocked(groupId);
-            boolean removedRecovery = disconnectRecoveries.remove(groupId) != null;
+            boolean removedRecovery = removeRecoveryLocked(groupId) != null;
             if (released > 0 || removedReceipts > 0 || removedRecovery) {
                 markDirtyLocked();
             }
@@ -424,31 +453,70 @@ public final class ChunkRegistry {
         synchronized (persistLock) {
             synchronized (claimLock) {
                 exitFrozenGroups.add(groupId);
-                Map<ChunkKey, ClaimInfo> removed = new HashMap<>();
-                for (Map.Entry<ChunkKey, ClaimInfo> entry : claims.entrySet()) {
-                    if (groupId.equals(entry.getValue().groupId())) {
-                        removed.put(entry.getKey(), entry.getValue());
-                    }
-                }
-                DisconnectClaimRecovery newRecovery = new DisconnectClaimRecovery(
-                        UUID.randomUUID(), groupId, removed.keySet(), groupMembers,
-                        System.currentTimeMillis());
-                // 一条 force 同时证明“这些权威 claim 被本次断连释放”和
-                // “仅该完整清单可被同客户端 EXIT_BEGIN 恢复”；空清单也要记录 tombstone。
-                journal.appendDisconnectRelease(newRecovery);
-                removed.keySet().forEach(claims::remove);
-                int removedReceipts = removeReceiptsForGroupLocked(groupId);
-                disconnectRecoveries.put(groupId, newRecovery);
-                // 新 recovery 即使区块清单为空也是需要 checkpoint 的状态变更。
-                markDirtyLocked();
+                released = disconnectLocked(groupId, Set.copyOf(claimsOf(groupId)), groupMembers);
                 exitFrozenGroups.remove(groupId);
-                released = removed.size();
             }
         }
         if (released > 0) {
             notifyOwnershipChanged(groupId);
         }
         return released;
+    }
+
+    /**
+     * 仅在重放退出事务后、开放网络前调用。原进程的组表已经消失，未被事务冻结的
+     * 普通占用按断连释放。旧组成员没有持久化证据，只保留原有的单主完整清单恢复资格。
+     * 按组写 WAL 后再删占用，失败的组不附加冻结标记，下轮启动重试不会误跳过它。
+     */
+    public int releaseOrphanedClaimsAtStartup() {
+        synchronized (persistLock) {
+            synchronized (claimLock) {
+                Map<UUID, Set<ChunkKey>> orphans = new HashMap<>();
+                claims.forEach((key, info) -> {
+                    if (!exitFrozenGroups.contains(info.groupId())) {
+                        orphans.computeIfAbsent(info.groupId(), ignored -> new HashSet<>()).add(key);
+                    }
+                });
+                int released = 0;
+                for (var entry : orphans.entrySet()) {
+                    released += disconnectLocked(entry.getKey(), entry.getValue(), Set.of(entry.getKey()));
+                }
+                return released;
+            }
+        }
+    }
+
+    /** 一帧同时记录断连释放及可恢复的完整清单，空清单也要留下凭证。 */
+    private int disconnectLocked(UUID group, Set<ChunkKey> chunks, Set<UUID> members) {
+        DisconnectClaimRecovery recovery = new DisconnectClaimRecovery(
+                UUID.randomUUID(), group, chunks, members, System.currentTimeMillis());
+        journal.appendDisconnectRelease(recovery);
+        chunks.forEach(claims::remove);
+        removeReceiptsForGroupLocked(group);
+        putRecoveryLocked(group, recovery);
+        markDirtyLocked();
+        return chunks.size();
+    }
+
+    private void putRecoveryLocked(UUID group, DisconnectClaimRecovery recovery) {
+        removeRecoveryLocked(group);
+        disconnectRecoveries.put(group, recovery);
+        for (ChunkKey key : recovery.chunks()) {
+            recoveryGroups.computeIfAbsent(key, ignored -> new HashSet<>()).add(group);
+        }
+    }
+
+    private DisconnectClaimRecovery removeRecoveryLocked(UUID group) {
+        DisconnectClaimRecovery recovery = disconnectRecoveries.remove(group);
+        if (recovery != null) {
+            for (ChunkKey key : recovery.chunks()) {
+                Set<UUID> owners = recoveryGroups.get(key);
+                owners.remove(group);
+                if (owners.isEmpty()) recoveryGroups.remove(key);
+                recoveryReservations.remove(key, group);
+            }
+        }
+        return recovery;
     }
 
     /**
@@ -512,23 +580,17 @@ public final class ChunkRegistry {
                 // 只信任服务端实际释放并耐久记录的清单；仍需复核期间是否被其他组
                 // 占用或形成四邻冲突，绝不能覆盖释放之后产生的新权威状态。
                 for (ChunkKey requested : recovery.chunks()) {
-                    ClaimInfo owner = claims.get(requested);
-                    if (owner != null && !groupId.equals(owner.groupId())) {
-                        throw new IllegalStateException(
-                                "孤儿组请求包含其他组占用: "
-                                        + requested.asString());
+                    ClaimResult blocked = checkBlockedLocked(requested, groupId);
+                    if (blocked != null) {
+                        throw new IllegalStateException("断连清单与当前占用或退出预约冲突: "
+                                + blocked.blockingChunk().asString());
                     }
-                    for (ChunkKey neighbor : requested.neighbors4()) {
-                        ClaimInfo neighborOwner = claims.get(neighbor);
-                        if (neighborOwner != null
-                                && !groupId.equals(neighborOwner.groupId())) {
-                            throw new IllegalStateException(
-                                    "孤儿组请求清单存在四邻冲突: "
-                                            + requested.asString() + " neighbor="
-                                            + neighbor.asString());
-                        }
+                    if (splitReservations.values().stream().anyMatch(reservation ->
+                            reservation.regions().stream().anyMatch(region -> region.protects(requested)))) {
+                        throw new IllegalStateException("断连清单与组分离预约冲突: " + requested.asString());
                     }
                 }
+                recovery.chunks().forEach(key -> recoveryReservations.put(key, groupId));
                 exitFrozenGroups.add(groupId);
                 return recovery.chunks();
             }
@@ -563,7 +625,7 @@ public final class ChunkRegistry {
                 for (ChunkKey key : manifestChunks) {
                     claims.put(key, new ClaimInfo(groupId, now));
                 }
-                disconnectRecoveries.remove(groupId);
+                removeRecoveryLocked(groupId);
                 exitFrozenGroups.add(groupId);
                 markDirtyLocked();
             }
@@ -577,7 +639,10 @@ public final class ChunkRegistry {
     /** EXIT_BEGIN 元数据未能落盘时撤销本轮内存冻结，不修改任何占用。 */
     public void cancelExitProtection(UUID groupId) {
         if (groupId != null) {
-            exitFrozenGroups.remove(groupId);
+            synchronized (claimLock) {
+                recoveryReservations.values().removeIf(groupId::equals);
+                exitFrozenGroups.remove(groupId);
+            }
         }
     }
 
@@ -591,12 +656,12 @@ public final class ChunkRegistry {
         }
         synchronized (claimLock) {
             DisconnectClaimRecovery recovery = disconnectRecoveries.get(groupId);
-            if (recovery == null) {
+            if (recovery == null || exitFrozenGroups.contains(groupId)) {
                 return false;
             }
             journal.appendConsumeDisconnectRecovery(
                     groupId, recovery.recoveryId());
-            if (disconnectRecoveries.remove(groupId, recovery)) {
+            if (removeRecoveryLocked(groupId) != null) {
                 markDirtyLocked();
                 return true;
             }
@@ -627,7 +692,7 @@ public final class ChunkRegistry {
                 }
                 int removedReceipts = removeReceiptsForGroupLocked(groupId);
                 DisconnectClaimRecovery removedRecovery =
-                        disconnectRecoveries.remove(groupId);
+                        removeRecoveryLocked(groupId);
                 if (!removed.isEmpty() || removedReceipts > 0
                         || removedRecovery != null) {
                     markDirtyLocked();
@@ -659,26 +724,52 @@ public final class ChunkRegistry {
             if (exitFrozenGroups.contains(from) || exitFrozenGroups.contains(to)) {
                 return 0;
             }
-            boolean hasClaims = claims.values().stream()
-                    .anyMatch(info -> from.equals(info.groupId()));
-            if (hasClaims) {
-                journal.appendMigrateGroup(from, to);
-            }
-            for (Map.Entry<ChunkKey, ClaimInfo> e : claims.entrySet()) {
-                if (from.equals(e.getValue().groupId())) {
-                    e.setValue(new ClaimInfo(to, System.currentTimeMillis()));
-                    migrated++;
-                }
-            }
-            if (migrated > 0) {
-                markDirtyLocked();
-            }
+            List<ChunkKey> moving = claimsOf(from);
+            migrateLocked(from, to, moving);
+            migrated = moving.size();
         }
         if (migrated > 0) {
             LOGGER.info("区块占用整组迁移: {} → {} ({} 个区块)", from, to, migrated);
             notifyOwnershipChanged(from);
         }
         return migrated;
+    }
+
+    /**
+     * 合并的唯一提交点。与 finishSplit 保持相同锁序（注册表 → 组表），同时防住
+     * 断线冻结、退出预约和角色重分配。正常的零区块组也可以合并，冲突则明确返回 null。
+     * prepareCommit 只构造并校验报文，绝不能在落盘前把它发给客户端。
+     */
+    public GroupTable.GroupInfo finishMerge(UUID source, UUID target, GroupTable groups,
+                                            Set<UUID> preparedSource, Predicate<UUID> unavailable,
+                                            BiConsumer<Set<UUID>, List<ChunkKey>> prepareCommit) {
+        GroupTable.GroupInfo result;
+        List<ChunkKey> moving;
+        synchronized (claimLock) {
+            if (source.equals(target) || isExitFrozen(source) || isExitFrozen(target)
+                    || splitReservations.values().stream().anyMatch(reservation ->
+                            source.equals(reservation.source()) || target.equals(reservation.source()))) {
+                return null;
+            }
+            moving = List.copyOf(claimsOf(source));
+            result = groups.mergeIntoPrimary(source, target, preparedSource, unavailable, members -> {
+                prepareCommit.accept(members, moving);
+                migrateLocked(source, target, moving);
+            });
+        }
+        if (result != null && !moving.isEmpty()) notifyOwnershipChanged(source);
+        return result;
+    }
+
+    /** 先构造完整新视图，再 force 一条整组迁移日志，最后一次性发布给无锁查询方。 */
+    private void migrateLocked(UUID from, UUID to, List<ChunkKey> moving) {
+        if (moving.isEmpty()) return;
+        Map<ChunkKey, ClaimInfo> updated = new ConcurrentHashMap<>(claims);
+        ClaimInfo next = new ClaimInfo(to, System.currentTimeMillis());
+        for (ChunkKey key : moving) updated.put(key, next);
+        journal.appendMigrateGroup(from, to);
+        claims = updated;
+        markDirtyLocked();
     }
 
     /**
@@ -766,7 +857,7 @@ public final class ChunkRegistry {
                 claims.put(e.getKey(), new ClaimInfo(e.getValue(), now));
             }
             releaseReceipts.putAll(recovered.releaseReceipts());
-            disconnectRecoveries.putAll(recovered.disconnectRecoveries());
+            recovered.disconnectRecoveries().forEach(this::putRecoveryLocked);
         }
         if (replayedJournal) {
             changeVersion.incrementAndGet();

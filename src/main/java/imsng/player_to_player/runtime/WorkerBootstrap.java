@@ -6,6 +6,7 @@ import imsng.player_to_player.core.*;
 import imsng.player_to_player.group.*;
 import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import net.fabricmc.loader.api.FabricLoader;
@@ -168,9 +169,20 @@ public final class WorkerBootstrap {
                     if (handler == null) throw new IllegalArgumentException("未支持的运行时推送: " + forwarded.type());
                     handler.handle(new RemoteControl(), forwarded);
                 }
-                case "authorize_socket" -> IDENTITIES.grant(message.json().get("port").getAsInt(),
-                        PlayerProfileWire.read(UUID.fromString(message.json().get("playerId").getAsString()),
-                                message.json().get("playerName").getAsString(), message.json().get("properties")));
+                case "authorize_socket" -> {
+                    UUID player = UUID.fromString(message.json().get("playerId").getAsString());
+                    var profile = PlayerProfileWire.read(player, message.json().get("playerName").getAsString(),
+                            message.json().get("properties"));
+                    int port = message.json().get("port").getAsInt();
+                    PresyncReceiver active = receiver;
+                    CompletableFuture<Void> ready = active == null
+                            ? CompletableFuture.completedFuture(null) : active.awaitPlayer(player);
+                    // 权限推送和预建隧道激活可先于本地发布到达。异步等待，不堵塞接收 COMMIT 的 IPC。
+                    return ready.orTimeout(4, TimeUnit.SECONDS).thenApply(ignored -> {
+                        IDENTITIES.grant(port, profile);
+                        return WorkerRpc.ok();
+                    });
+                }
                 case "exit_begin" -> {
                     return GroupRuntime.beginExitDrain(UUID.fromString(message.json().get("shutdownId").getAsString()))
                             .thenApply(manifest -> ControlMessage.of(MessageType.WORKER_EVENT, manifest.toJson()));
@@ -195,7 +207,8 @@ public final class WorkerBootstrap {
                 }
                 case "wake" -> { if (GroupRuntime.claims() != null) GroupRuntime.claims().wakeBlockedClaims(UUID.fromString(message.json().get("groupId").getAsString())); }
                 case "split_cancel" -> SplitMonitor.requestCancel(UUID.fromString(message.json().get("splitId").getAsString()));
-                case "presync_cancel" -> cancelPresync();
+                case "presync_cancel" -> cancelPresync(message.json().get("streamId").getAsString());
+                case "presync_commit" -> { return commitPresync(message.json()); }
                 case "dispose" -> RELEASE.countDown();
                 case "presync_send", "presync_receive" -> { return startPresync(message, op.equals("presync_send")); }
                 default -> throw new IllegalArgumentException("未知计算进程操作: " + op);
@@ -223,12 +236,28 @@ public final class WorkerBootstrap {
     }
 
     private static synchronized CompletionStage<ControlMessage> startPresync(ControlMessage message, boolean sending) {
-        if (presyncStream != null) return CompletableFuture.failedFuture(new IllegalStateException("已有预同步事务"));
+        if (presyncStream != null || receiver != null)
+            return CompletableFuture.failedFuture(new IllegalStateException("已有预同步事务"));
         MinecraftServer server = GroupRuntime.server();
         if (server == null || stopping) return CompletableFuture.failedFuture(new IllegalStateException("计算世界未就绪"));
         String id = message.json().get("streamId").getAsString();
+        Set<UUID> members = new HashSet<>();
+        for (var value : message.json().getAsJsonArray("sourceMembers")) {
+            if (!members.add(UUID.fromString(value.getAsString())))
+                throw new IllegalArgumentException("预同步迁移名单重复");
+        }
+        if (members.isEmpty()) throw new IllegalArgumentException("预同步迁移名单为空");
+        java.util.function.Consumer<String> progress = phase -> {
+            // 区块 ACK 只代表暂存完成，不能提前穿过模拟字段屏障。
+            if ("caught_up".equals(phase) || "switched".equals(phase)) return;
+            JsonObject event = new JsonObject(); event.addProperty("streamId", id); event.addProperty("phase", phase);
+            rpc.emit("presync_progress", event, null);
+        };
         WorkerStream stream = new WorkerStream(rpc, id);
+        PresyncReceiver local = sending ? null : new PresyncReceiver(stream,
+                server.getWorldPath(LevelResource.PLAYER_DATA_DIR), id, members, progress);
         presyncStream = stream; presyncId = id;
+        receiver = local;
         CompletableFuture<ControlMessage> future = new CompletableFuture<>();
         ThreadPools.startBlocking("worker-presync", () -> {
             try {
@@ -236,17 +265,8 @@ public final class WorkerBootstrap {
                 // 快照链承接时，在冻结和传输之前拒绝本次交接，让原组保持运行。
                 CompletableFuture.runAsync(() -> MetadataRuntime.assertTransferSafe(server),
                         GroupControlTasks.executor(server)).get();
-                java.util.function.Consumer<String> progress = phase -> {
-                    // 旧区块协议的终结标记只说明区块尾部到达，不能提前穿过新增字段屏障。
-                    if ("caught_up".equals(phase) || "switched".equals(phase)) return;
-                    JsonObject event = new JsonObject(); event.addProperty("streamId", id); event.addProperty("phase", phase);
-                    rpc.emit("presync_progress", event, null);
-                };
                 if (sending) new PresyncSender(stream, server, GroupRuntime.claims(), id, progress).run();
-                else {
-                    receiver = new PresyncReceiver(stream, server.getWorldPath(LevelResource.PLAYER_DATA_DIR), id, progress);
-                    receiver.run();
-                }
+                else local.run();
                 // 快照生成期间还可能进入不可迁移状态；源端此时已冻结，最终再检查一次。
                 CompletableFuture.runAsync(() -> MetadataRuntime.assertTransferSafe(server),
                         GroupControlTasks.executor(server)).get();
@@ -279,17 +299,53 @@ public final class WorkerBootstrap {
                 // 父进程先安装这个证据再上报终结阶段，不能复用启动时的旧 metadataVersion。
                 JsonObject terminal = confirmed.deepCopy();
                 terminal.addProperty("streamId", id); terminal.addProperty("phase", "caught_up");
+                synchronized (WorkerBootstrap.class) {
+                    if (presyncStream != stream || !stream.isOpen()) throw new IOException("预同步已取消");
+                    // 保留接收器直到中心服决定。此时游戏隧道接管流，不再允许取消逻辑误关它。
+                    presyncStream = null;
+                    if (sending) presyncId = null;
+                }
                 rpc.emit("presync_progress", terminal, null);
                 future.complete(ControlMessage.of(MessageType.WORKER_EVENT, confirmed));
-            } catch (Throwable error) { future.completeExceptionally(error); }
-            finally { synchronized (WorkerBootstrap.class) { if (presyncStream == stream) { presyncStream = null; presyncId = null; receiver = null; } } }
+            } catch (Throwable error) {
+                if (local != null) local.cancel();
+                synchronized (WorkerBootstrap.class) {
+                    if (presyncStream == stream || (local != null && receiver == local)) {
+                        presyncStream = null;
+                        presyncId = null;
+                        receiver = null;
+                    }
+                }
+                future.completeExceptionally(error);
+            }
         });
         return future;
     }
-    private static synchronized void cancelPresync() {
+
+    private static synchronized CompletionStage<ControlMessage> commitPresync(JsonObject json) {
+        PresyncReceiver local = receiver;
+        if (local == null || presyncStream != null || !json.get("streamId").getAsString().equals(presyncId))
+            throw new IllegalStateException("预同步提交没有对应的已准备事务");
+        Set<ChunkKey> inherited = new HashSet<>();
+        for (var value : json.getAsJsonArray("inheritedChunks")) inherited.add(ChunkKey.parse(value.getAsString()));
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                local.commit(inherited);
+            } catch (IOException failure) {
+                throw new CompletionException(failure);
+            }
+            synchronized (WorkerBootstrap.class) {
+                if (receiver == local) { receiver = null; presyncId = null; }
+            }
+            return WorkerRpc.ok();
+        }, ThreadPools.io());
+    }
+
+    private static synchronized void cancelPresync(String id) {
+        if (!id.equals(presyncId)) return;
         if (receiver != null) receiver.cancel();
         if (presyncStream != null) presyncStream.abort();
-        PresyncStore.clear();
+        else { receiver = null; presyncId = null; }
     }
 
     /** 子进程的业务服务只认识此接口；真实远端连接及唯一玩家会话留在父进程。 */

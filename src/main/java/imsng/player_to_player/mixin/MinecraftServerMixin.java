@@ -40,9 +40,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * <p>
  * <b>已知风险</b>：
  * <ul>
- *   <li>跳过后 {@code /forceload} 指定的强制区块在启动阶段不会恢复加载
- *       （原版在 prepareLevels 尾部处理）——本模组语义下服务端本就不 tick 区块，
- *       属可接受偏差，Phase 2+ 若需要可由注册表侧补偿；</li>
+ *   <li>组端启动时的显式强加载由 {@link GroupRuntime#tryAttach} 在初始化申请通道后恢复；</li>
  *   <li>首位玩家加入时出生点区块未预热，登录瞬间的区块由主客户端演算供给，
  *       这正是本模组的设计路径；</li>
  *   <li>prepareLevels 是 private 方法，mixin 注入不受访问级别限制，

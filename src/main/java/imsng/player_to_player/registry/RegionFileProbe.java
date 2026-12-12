@@ -1,6 +1,10 @@
 package imsng.player_to_player.registry;
 
-import java.nio.file.Files;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Objects;
@@ -11,10 +15,8 @@ import java.util.function.Predicate;
  * （CHUNK_CLAIM_RESPONSE 的 {@code hasServerData} 字段 —— 规范：有服务端数据的
  * 区块客户端向服务端请求区块数据，没有的由客户端按种子自行生成）。
  * <p>
- * Phase 1 采用轻量判定：仅检查对应维度的 region 目录下 {@code r.<rx>.<rz>.mca}
- * 文件是否存在且非空。不解析 MCA 头部的单区块偏移表 —— region 文件存在但恰好
- * 缺该区块的情况极少（32×32 区块一文件），误报的代价只是客户端多发一次
- * CHUNK_DATA_REQUEST（Phase 2 服务端按实际内容应答），可接受。
+ * 只读取目标槽位对应的四字节位置表，不解压区块。非零条目、损坏或不确定的结果
+ * 都必须走中心的权威读取；只有明确不存在才允许按种子生成。WAL 优先于物化中的文件。
  * <p>
  * 维度 → region 目录的映射按原版存档布局：
  * <pre>
@@ -42,22 +44,23 @@ public final class RegionFileProbe {
                 "durableDataProbe");
     }
 
-    /** 该区块在服务端存档中是否已有数据（region 文件存在且非空）。 */
+    /** true 表示需要请求服务端读取，可能还需等待原版存储确认。 */
     public boolean hasServerData(ChunkKey key) {
-        if (key != null && durableDataProbe.test(key)) {
-            return true;
-        }
+        Objects.requireNonNull(key);
+        if (durableDataProbe.test(key)) return true;
         Path regionDir = regionDirOf(key.dimension());
-        if (regionDir == null) {
-            return false;
-        }
-        // region 坐标 = 区块坐标 >> 5（每 region 文件 32×32 区块）
-        Path regionFile = regionDir.resolve("r." + (key.x() >> 5) + "." + (key.z() >> 5) + ".mca");
-        try {
-            return Files.isRegularFile(regionFile) && Files.size(regionFile) > 0;
-        } catch (Exception e) {
-            // 读取异常（权限/瞬时删除）按"无数据"处理：客户端会走种子生成，行为安全
-            return false;
+        if (regionDir == null) return true;
+        Path file = regionDir.resolve("r." + (key.x() >> 5) + "." + (key.z() >> 5) + ".mca");
+        // 原版位置表以 X 为低五位。按位与亦适用于负坐标，避免 Java 负余数。
+        int index = (key.x() & 31) + (key.z() & 31) * 32;
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            ByteBuffer location = ByteBuffer.allocate(4);
+            if (channel.size() < 8192 || channel.read(location, index * 4L) != 4) return true;
+            return location.getInt(0) != 0 || durableDataProbe.test(key);
+        } catch (NoSuchFileException missing) {
+            return durableDataProbe.test(key);
+        } catch (IOException | SecurityException uncertain) {
+            return true;
         }
     }
 
@@ -73,7 +76,9 @@ public final class RegionFileProbe {
                 return worldRoot.resolve("DIM1").resolve("region");
             default: {
                 int colon = dim.indexOf(':');
-                if (colon <= 0 || colon >= dim.length() - 1) {
+                if (colon <= 0 || colon >= dim.length() - 1
+                        || !dim.matches("[a-z0-9_.-]+:[a-z0-9_.-]+(/[a-z0-9_.-]+)*")
+                        || dim.contains("..") || dim.startsWith(".:")) {
                     return null; // 畸形维度标识（入站数据不可信）
                 }
                 // 数据包自定义维度：<world>/dimensions/<namespace>/<path>/region

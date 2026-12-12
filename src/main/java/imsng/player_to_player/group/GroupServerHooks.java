@@ -30,9 +30,8 @@ import java.util.UUID;
  *   <li><b>SERVER_STARTED</b>：客户端节点且组计划已预置 → {@link GroupRuntime#tryAttach}
  *       接管刚启动的集成服务端；</li>
  *   <li><b>SERVER_STOPPING</b>：解除接管（申请客户端/上行服务关停）；</li>
- *   <li><b>CHUNK_UNLOAD</b>：正常路径在 ChunkMap.scheduleUnload 的 save dependency
- *       中已经取得服务端释放 ACK，因此事件只做防御性校验；若仍持有 claim，说明屏障未
- *       覆盖到该卸载，立即使用同一可靠状态机补交并记录错误，不再 fire-and-forget；</li>
+ *   <li><b>CHUNK_UNLOAD</b>：正常路径在原版确认移除 holder 时已经捕获最终态，
+ *       若既未释放又无在途提交，使用同一可靠状态机补交；</li>
  *   <li><b>END_SERVER_TICK</b>：每 {@value #POS_REPORT_INTERVAL_TICKS} tick 把组内
  *       全部玩家（主 + 副）的位置经 PLAYER_POS_UPDATE 上报玩家表（规范"服务端
  *       保存所有玩家的坐标信息"）。</li>
@@ -126,6 +125,7 @@ public final class GroupServerHooks {
                         key.asString());
                 return;
             }
+            if (preUnloads.isReleasing(key)) return; // 原版已卸载，等待中心确认
             LOGGER.error("预卸载屏障未覆盖到 CHUNK_UNLOAD，启动防御性可靠提交: {}",
                     key.asString());
             preUnloads.begin(key, chunk.isUnsaved(),

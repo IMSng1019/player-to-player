@@ -196,6 +196,20 @@ class ChunkClaimClientReleaseTest {
         assertFalse(client.isClaimed(KEY));
     }
 
+    @Test
+    void definitiveMissingResponseInvalidatesTheOptimisticBaseline() throws Exception {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(claimResponse(true));
+        JsonObject missing = new JsonObject();
+        missing.addProperty("exists", false);
+        connection.responses.add(CompletableFuture.completedFuture(
+                ControlMessage.of(MessageType.CHUNK_DATA, missing)));
+        ChunkClaimClient client = new ChunkClaimClient(connection, GROUP_ID, 1, ignored -> {});
+        client.claimWithRetry(KEY).join();
+        assertTrue(client.fetchChunkData(KEY).get(5, TimeUnit.SECONDS).isEmpty());
+        assertTrue(client.requiresInitialWrite(KEY));
+    }
+
     private static CompletableFuture<ControlMessage> releaseAck(
             boolean released, boolean finalDataWritten) {
         JsonObject json = new JsonObject();

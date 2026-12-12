@@ -6,12 +6,9 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,21 +36,21 @@ import java.util.concurrent.ConcurrentHashMap;
  * （CHUNK_PROBE_REQUEST）无副作用。末地传送门无等待窗口（接触即传），
  * 无"提前"可言，由门控兜底，不在此处理。
  * <p>
- * 线程模型：{@link #onPlayerInPortal} 在服务器主线程（Entity tick 内），只做
+ * 线程模型：{@link #onEntityInPortal} 在服务器主线程（Entity tick 内），只做
  * 限速查表 + 坐标换算；探测请求异步，回调在 Netty 线程（只打触发信号，不阻塞）。
  */
 public final class PortalPreloader {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/portal");
 
-    /** 同一玩家两次预检的最小间隔（毫秒）：站在门里每 tick 都会触发事件，须限速。 */
+    /** 同一落点两次预检的最小间隔（毫秒）：站在门里每 tick 都会触发事件，须限速。 */
     private static final long PROBE_INTERVAL_MILLIS = 5_000;
 
     /** 目的地探测半径（区块）：落点区块 + 一圈（传送门搜索半径 16 格 ≈ 1 区块）。 */
     private static final int PROBE_RADIUS_CHUNKS = 1;
 
-    /** 限速表：玩家 UUID → 上次预检时刻。 */
-    private static final Map<UUID, Long> lastProbe = new ConcurrentHashMap<>();
+    /** 限速表：目的区块 → 上次预检时刻。 */
+    private static final Map<ChunkKey, Long> lastProbe = new ConcurrentHashMap<>();
 
     private PortalPreloader() {
     }
@@ -64,25 +61,17 @@ public final class PortalPreloader {
     }
 
     /**
-     * 玩家站进下界传送门（EntityPortalMixin 驱动，服务器主线程；
-     * 调用方已确认是被接管集成服务端上的 ServerPlayer）。
+     * 实体站进下界传送门（EntityPortalMixin 驱动，服务器主线程；
+     * 调用方已确认是被接管集成服务端上的实体）。
      */
-    public static void onPlayerInPortal(ServerPlayer player) {
+    public static void onEntityInPortal(Entity entity, ServerLevel from) {
         ControlConnection conn = GroupRuntime.conn();
         UUID groupId = GroupRuntime.activeGroupId();
         if (conn == null || !conn.isOpen() || groupId == null) {
             return;
         }
-        long now = System.currentTimeMillis();
-        Long last = lastProbe.get(player.getUUID());
-        if (last != null && now - last < PROBE_INTERVAL_MILLIS) {
-            return;
-        }
-        lastProbe.put(player.getUUID(), now);
-
         // 目的维度与坐标换算（原版规则：主世界↔下界按 coordinateScale 比值缩放，
         // 主世界 1.0 / 下界 8.0 —— 已用 javap 核实 DimensionType.coordinateScale()）
-        ServerLevel from = player.serverLevel();
         ResourceKey<Level> targetKey = from.dimension() == Level.NETHER
                 ? Level.OVERWORLD : Level.NETHER;
         ServerLevel target = from.getServer().getLevel(targetKey);
@@ -91,10 +80,15 @@ public final class PortalPreloader {
         }
         double scale = from.dimensionType().coordinateScale()
                 / target.dimensionType().coordinateScale();
-        BlockPos pos = player.blockPosition();
-        int destChunkX = ((int) Math.floor(pos.getX() * scale)) >> 4;
-        int destChunkZ = ((int) Math.floor(pos.getZ() * scale)) >> 4;
+        // 与原版传送门相同，先缩放实体的浮点坐标，再按目标世界边界截断并取整。
+        var pos = target.getWorldBorder().clampToBounds(entity.getX() * scale,
+                entity.getY(), entity.getZ() * scale);
+        int destChunkX = pos.getX() >> 4;
+        int destChunkZ = pos.getZ() >> 4;
         String dimension = targetKey.location().toString();
+        if (!shouldProbe(new ChunkKey(dimension, destChunkX, destChunkZ), net.minecraft.Util.getMillis())) {
+            return;
+        }
 
         // 落点区块 + 一圈的只读探测；任何一格被其他组占用 → 提前触发预连接/合并
         for (int dx = -PROBE_RADIUS_CHUNKS; dx <= PROBE_RADIUS_CHUNKS; dx++) {
@@ -102,8 +96,20 @@ public final class PortalPreloader {
                 probe(conn, groupId, new ChunkKey(dimension, destChunkX + dx, destChunkZ + dz));
             }
         }
-        LOGGER.debug("传送门预检: 玩家 {} → {} 区块({},{})",
-                player.getGameProfile().getName(), dimension, destChunkX, destChunkZ);
+        LOGGER.debug("传送门预检: {} → {} 区块({},{})",
+                entity.getUUID(), dimension, destChunkX, destChunkZ);
+    }
+
+    /** 物品流、矿车和玩家共用目的区块限速。硬上限避免大量一次性实体造成会话内泄漏。 */
+    static boolean shouldProbe(ChunkKey destination, long now) {
+        Long last = lastProbe.get(destination);
+        if (last != null && now - last < PROBE_INTERVAL_MILLIS) return false;
+        if (lastProbe.size() >= 1024) {
+            lastProbe.entrySet().removeIf(e -> now - e.getValue() >= PROBE_INTERVAL_MILLIS);
+            if (lastProbe.size() >= 1024) return false;
+        }
+        lastProbe.put(destination, now);
+        return true;
     }
 
     /** 单区块只读探测（异步；被其他组阻塞则打合并触发信号）。 */

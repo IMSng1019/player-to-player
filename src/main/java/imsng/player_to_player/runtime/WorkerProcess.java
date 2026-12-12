@@ -1,5 +1,6 @@
 package imsng.player_to_player.runtime;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
 import imsng.player_to_player.core.NodeContext;
@@ -440,14 +441,32 @@ public final class WorkerProcess {
         Session session = current; if (session == null) return;
         JsonObject json = new JsonObject(); json.addProperty("splitId", split.toString()); session.rpc.request("split_cancel", json);
     }
-    public static void cancelPresync() { Session session = current; if (session != null) session.rpc.request("presync_cancel", null); }
-    public static void runPresync(ReliableChannel channel, String id, boolean sending, Consumer<String> progress) throws Exception {
+    /** 所有终结消息都携带原事务号，迟到的 ABORT 不得清空下一笔预同步。 */
+    public static void cancelPresync(UUID id) {
+        Session session = current;
+        if (session == null) return;
+        JsonObject json = new JsonObject();
+        json.addProperty("streamId", id.toString());
+        session.rpc.request("presync_cancel", json);
+    }
+
+    public static CompletableFuture<Void> commitPresync(UUID id, JsonArray inheritedChunks) {
+        JsonObject json = new JsonObject();
+        json.addProperty("streamId", id.toString());
+        json.add("inheritedChunks", Objects.requireNonNull(inheritedChunks, "缺少中心服继承区块清单"));
+        return requireSession().rpc.request("presync_commit", json).thenApply(ignored -> null);
+    }
+
+    public static void runPresync(ReliableChannel channel, String id, boolean sending,
+                                  JsonArray sourceMembers, Consumer<String> progress) throws Exception {
         Session session = requireSession();
         if (session.streams.putIfAbsent(id, channel) != null) throw new IllegalStateException("重复预同步通道");
         session.progress.put(id, progress);
         try {
             JsonObject json = new JsonObject(); json.addProperty("streamId", id);
+            json.add("sourceMembers", sourceMembers);
             synchronizeMetadata().get();
+            if (!channel.isOpen() || session != current) throw new IOException("预同步通道或计算实例已失效");
             ControlMessage confirmed = session.rpc.request(sending ? "presync_send" : "presync_receive", json).get();
             session.metadataVersion = confirmed.json().get("metadataVersion").getAsLong();
             session.metadataTerm = confirmed.json().get("metadataTerm").getAsLong();

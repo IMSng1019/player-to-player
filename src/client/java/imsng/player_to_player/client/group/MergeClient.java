@@ -1,5 +1,6 @@
 package imsng.player_to_player.client.group;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.client.session.SwitchTelemetry;
 import imsng.player_to_player.client.session.WorldSession;
@@ -12,7 +13,6 @@ import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import imsng.player_to_player.runtime.WorkerProcess;
 import net.minecraft.client.Minecraft;
-import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.util.UUID;
@@ -31,6 +31,7 @@ public final class MergeClient {
 
     private static final class ActiveMerge {
         final UUID id, target, source;
+        final JsonArray sourceMembers;
         final boolean yielding, receiving;
         final AtomicBoolean aborted = new AtomicBoolean();
         final AtomicBoolean started = new AtomicBoolean();
@@ -40,8 +41,9 @@ public final class MergeClient {
         volatile ReliableChannel sync;
         volatile boolean commitReceived;
 
-        ActiveMerge(UUID id, UUID target, UUID source, UUID self) {
+        ActiveMerge(UUID id, UUID target, UUID source, UUID self, JsonArray sourceMembers) {
             this.id = id; this.target = target; this.source = source;
+            this.sourceMembers = sourceMembers;
             yielding = source.equals(self);
             receiving = target.equals(self);
         }
@@ -50,7 +52,7 @@ public final class MergeClient {
             aborted.set(true);
             if (tunnel != null) tunnel.close();
             if (sync != null) sync.abort();
-            if (yielding || receiving) WorkerProcess.cancelPresync();
+            if (!commitReceived && (yielding || receiving)) WorkerProcess.cancelPresync(id);
             committed.completeExceptionally(new IllegalStateException("合并已取消"));
             drained.completeExceptionally(new IllegalStateException("合并已取消"));
         }
@@ -81,7 +83,6 @@ public final class MergeClient {
         if (previous != null) previous.cancel();
         MergeTriggers.setConsumer(null);
         GroupHost.setPresyncHandler(null);
-        WorkerProcess.cancelPresync();
         lastTriggerAt = 0;
     }
 
@@ -106,7 +107,9 @@ public final class MergeClient {
                 source = uuid(msg.json(), "oldPrimaryClientId"), self = NodeContext.get().clientId();
         if (id == null || target == null || source == null || self == null
                 || !WorldSession.isCurrentConnection(conn) || active != null) return;
-        ActiveMerge merge = new ActiveMerge(id, target, source, self);
+        JsonArray sourceMembers = msg.json().getAsJsonArray("sourceMembers");
+        if (sourceMembers == null || sourceMembers.isEmpty()) return;
+        ActiveMerge merge = new ActiveMerge(id, target, source, self, sourceMembers);
         active = merge;
         SwitchTelemetry.begin("merge", id.toString());
         if (merge.receiving) {
@@ -168,7 +171,7 @@ public final class MergeClient {
                 throw new IllegalStateException("预建传输已失效");
             if (!WorkerProcess.isManagedWorld() || merge.aborted.get())
                 throw new IllegalStateException("原组运行时已失效");
-            WorkerProcess.runPresync(channel, merge.id.toString(), true,
+            WorkerProcess.runPresync(channel, merge.id.toString(), true, merge.sourceMembers,
                     phase -> progress(conn, merge, phase, true));
             if (merge.aborted.get()) return;
             // 接收器已读完区块尾部及双向元数据版本屏障，同一流随后只交给游戏隧道准备协议。
@@ -233,7 +236,7 @@ public final class MergeClient {
                     ready.addProperty("op", "presync_ready");
                     ready.addProperty("mergeId", merge.id.toString());
                     TcpTunnel.writeHeader(channel, ready.toString());
-                    WorkerProcess.runPresync(channel, merge.id.toString(), false, phase -> { });
+                    WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.sourceMembers, phase -> { });
                     if (merge.aborted.get()) return;
                     progress(conn, merge, "caught_up", true);
                     JsonObject tunnelHeader = JsonUtil.parseObject(TcpTunnel.readHeader(channel, 15));
@@ -262,7 +265,6 @@ public final class MergeClient {
         if (merge == null || merge.commitReceived) return;
         merge.cancel();
         if (merge.yielding) WorkerProcess.freeze(false);
-        if (merge.receiving) WorkerProcess.cancelPresync();
         GroupHost.setPresyncHandler(null);
         active = null;
         SwitchTelemetry.finish("merge_aborted");
@@ -292,14 +294,31 @@ public final class MergeClient {
                 return;
             }
         }
-        if (!merge.yielding) merge.committed.complete(null);
+        if (!merge.yielding && !merge.receiving) merge.committed.complete(null);
         if (merge.receiving) {
             NodeContext.get().setGroupId(group);
             GroupHost.setPresyncHandler(null);
-            WorkerProcess.wakeBlockedClaims(merge.source);
-            // 原主 B 不重登录；已有的被拒区块申请由权威归属变更通知唤醒。
-            SwitchTelemetry.finish("merge_received");
-            clearIfCurrent(merge);
+            // 新主先原子发布已提交的继承清单，再放行区块读取与迁移成员登录。
+            try {
+                WorkerProcess.commitPresync(merge.id, msg.json().getAsJsonArray("inheritedChunks"))
+                        .whenComplete((ignored, error) -> {
+                            synchronized (MergeClient.class) {
+                                if (active != merge) return;
+                                if (error != null) {
+                                    merge.committed.completeExceptionally(error);
+                                    LOGGER.error("合并 {} 已提交但发布继承数据失败，保持加载和登录门禁", merge.id, error);
+                                    return;
+                                }
+                                merge.committed.complete(null);
+                                WorkerProcess.wakeBlockedClaims(merge.source);
+                                SwitchTelemetry.finish("merge_received");
+                                clearIfCurrent(merge);
+                            }
+                        });
+            } catch (RuntimeException error) {
+                merge.committed.completeExceptionally(error);
+                LOGGER.error("合并 {} 无法发布继承数据，保持加载和登录门禁", merge.id, error);
+            }
         } else if (!merge.yielding) {
             NodeContext.get().setGroupId(group);
             NodeContext.get().setClientRole(ClientRole.SECONDARY);

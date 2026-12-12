@@ -2,66 +2,141 @@ package imsng.player_to_player.group;
 
 import imsng.player_to_player.registry.ChunkKey;
 import net.minecraft.nbt.CompoundTag;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
- * 预同步暂存库（Phase 3，规范"继承：……将原来两个主客户端已有的文件综合到新的
- * 组客户端再向服务端申请需要加载的区块"）。
- * <p>
- * 合并时让出方 A 把区块状态经 P2P 直接流式发给接管方 B（{@code PresyncReceiver}
- * 写入本库），<b>不占服务端下行带宽</b>；B 的集成服务端随后加载这些区块时，
- * {@code ChunkMapMixin} 的申请门控在"授予"之后<b>优先消费暂存数据</b>——
- * 它与服务端存档同源（A 的存盘上行与 P2P 镜像来自同一份 NBT）且省一次
- * CHUNK_DATA_REQUEST 往返。消费即移除（一次性），未被消费的条目随合并会话
- * 结束整体清空。
- * <p>
- * <b>容量上界</b>：{@value #MAX_STAGED_CHUNKS} 个区块。超限终止本次预同步，
- * 不再假定物理服必然已经持有同一版本而静默丢弃必需记录。
- * <p>
- * 线程模型：写入方是预同步接收线程（io 池），消费方是 B 集成服务端的区块
- * 加载链（Netty/io/主线程皆可能）——ConcurrentHashMap 单键原子操作，无外部锁。
+ * 每个计算进程只服务一个世界，同一时刻只能准备一笔接管。接收线程独占未提交的 NBT，
+ * 区块加载链只能从已发布表取数据。即便下一笔合并失败，前一次尚未消费的继承区块仍保留。
+ * 所有表操作共用类锁，唤醒 future 在锁外进行，避免加载回调与归属锁交叉等待。
  */
 public final class PresyncStore {
+    static final int MAX_STAGED_CHUNKS = 4096;
+    private static final Map<ChunkKey, CompoundTag> PUBLISHED = new HashMap<>();
+    private static Pending preparing;
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/presync-store");
+    private PresyncStore() { }
 
-    /** 暂存区块数上限：两组视距并集的量级为数千，超限说明流程异常。 */
-    private static final int MAX_STAGED_CHUNKS = 4096;
+    /** 接收器在发 ACK_TAIL 前登记等待门。之后中心服可能先回授予，再推送 COMMIT。 */
+    static final class Pending {
+        private final Map<ChunkKey, CompoundTag> chunks = new HashMap<>();
+        private final CompletableFuture<Void> publication = new CompletableFuture<>();
 
-    /** 暂存表：区块 → 反序列化后的 NBT（接收线程已完成解压与校验）。 */
-    private static final Map<ChunkKey, CompoundTag> STAGED = new ConcurrentHashMap<>();
+        void stage(ChunkKey key, CompoundTag tag) {
+            putBounded(chunks, key, tag);
+        }
 
-    private PresyncStore() {
+        boolean contains(ChunkKey key) {
+            return chunks.containsKey(key);
+        }
+
+        void updateTime(ChunkKey key, long lastUpdate) {
+            CompoundTag tag = chunks.get(key);
+            if (tag == null) throw new IllegalStateException("预同步时间增量缺少基线: " + key);
+            tag.putLong("LastUpdate", lastUpdate);
+        }
+
+        void prepare() {
+            synchronized (PresyncStore.class) {
+                if (preparing != null) throw new IllegalStateException("仍有未提交的预同步事务");
+                long additional = chunks.keySet().stream().filter(k -> !PUBLISHED.containsKey(k)).count();
+                if (additional + PUBLISHED.size() > MAX_STAGED_CHUNKS)
+                    throw new IllegalStateException("合并后的预同步暂存超限");
+                preparing = this;
+            }
+        }
+
+        void publish(Set<ChunkKey> inherited) {
+            synchronized (PresyncStore.class) {
+                if (preparing != this) throw new IllegalStateException("预同步事务已失效");
+                // 快照期间 A 可能已释放部分区块，甚至转给第三组，只能认可中心服提交清单。
+                // 清单中没有对应 NBT 的未生成区块仍走原来的中心服查询/生成流程。
+                for (ChunkKey key : inherited) {
+                    CompoundTag latest = chunks.get(key);
+                    if (latest == null) PUBLISHED.remove(key);
+                    else PUBLISHED.put(key, latest);
+                }
+                preparing = null;
+                chunks.clear();
+            }
+            publication.complete(null);
+        }
+
+        void discard() {
+            synchronized (PresyncStore.class) {
+                if (preparing == this) preparing = null;
+                chunks.clear();
+            }
+            // ABORT 未改变原归属，释放与本次合并无关的正常申请，让它们按中心服答复继续。
+            publication.complete(null);
+        }
+
+        void fail(Throwable error) {
+            // 中心服已提交而本地发布出错，保留门禁，禁止回退读取旧档或按种子生成。
+            publication.completeExceptionally(error);
+        }
     }
 
-    /** 暂存一个区块（预同步接收线程；同键覆盖 —— 增量追赶天然取最新）。 */
-    public static synchronized void put(ChunkKey key, CompoundTag tag) {
-        if (STAGED.size() >= MAX_STAGED_CHUNKS && !STAGED.containsKey(key)) {
+    public static synchronized CompletableFuture<Void> awaitPublication(ChunkKey key) {
+        return preparing != null && preparing.chunks.containsKey(key)
+                ? preparing.publication.copy() : CompletableFuture.completedFuture(null);
+    }
+
+    private static void putBounded(Map<ChunkKey, CompoundTag> table, ChunkKey key, CompoundTag tag) {
+        if (table.size() >= MAX_STAGED_CHUNKS && !table.containsKey(key))
             throw new IllegalStateException("预同步暂存超限，不能确认完整尾部: " + key.asString());
-        }
-        STAGED.put(key, tag);
+        table.put(key, tag);
     }
 
-    /** 消费一个暂存区块（加载门控调用；消费即移除）。无暂存返回 null。 */
+    static synchronized void put(ChunkKey key, CompoundTag tag) {
+        putBounded(PUBLISHED, key, tag);
+    }
+
     public static CompoundTag take(ChunkKey key) {
-        return STAGED.remove(key);
-    }
-
-    /** 当前暂存量（诊断/进度日志用）。 */
-    public static int size() {
-        return STAGED.size();
-    }
-
-    /** 整体清空（合并会话结束/中止、世界会话拆除时调用；幂等）。 */
-    public static void clear() {
-        int n = STAGED.size();
-        STAGED.clear();
-        if (n > 0) {
-            LOGGER.info("预同步暂存已清空: {} 个未消费区块", n);
+        CompoundTag tag;
+        synchronized (PresyncStore.class) {
+            tag = PUBLISHED.remove(key);
         }
+        if (tag != null) {
+            // 读取已完成但 FULL holder 还未交付时也可能退出或再次迁移。先登记未确认版本，
+            // 此后主线程新存盘会自然覆盖。上行内部做防御性复制，不能与 DataFixer 共享可变标签。
+            ChunkClaimClient claims = GroupRuntime.claims();
+            ChunkUploadService uploads = GroupRuntime.uploads();
+            if (claims != null && claims.isClaimed(key) && uploads != null) uploads.enqueue(key, tag);
+        }
+        return tag;
+    }
+
+    /** 中心服已经移交但 B 尚未实际读取的区块也属于 B，不能在再次迁移或退出时遗漏。 */
+    static synchronized Set<ChunkKey> includeUnconsumed(Set<ChunkKey> claimed) {
+        if (PUBLISHED.isEmpty()) return claimed;
+        Set<ChunkKey> keys = new HashSet<>(claimed);
+        keys.addAll(PUBLISHED.keySet());
+        return Set.copyOf(keys);
+    }
+
+    /** 非消费式快照。尾部成功之前仍允许原组恢复，不能提前摘掉其唯一副本。 */
+    static synchronized CompoundTag unconsumed(ChunkKey key) {
+        CompoundTag tag = PUBLISHED.get(key);
+        return tag == null ? null : tag.copy();
+    }
+
+    public static synchronized int size() {
+        return PUBLISHED.size();
+    }
+
+    /** 限世界实例拆除时使用，单笔事务取消只能调用自己的 discard。 */
+    public static void clear() {
+        Pending previous;
+        synchronized (PresyncStore.class) {
+            previous = preparing;
+            preparing = null;
+            PUBLISHED.clear();
+        }
+        if (previous != null) previous.fail(new IllegalStateException("预同步世界已关闭"));
     }
 }

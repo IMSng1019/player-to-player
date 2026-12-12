@@ -7,6 +7,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * 组客户端表（服务端，Phase 2；规范"组客户端：一个主客户端及其所属的副客户端"）。
@@ -17,8 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 表结构仍显式存 primaryClientId 字段，为 Phase 3 合并时"主客户端迁移、
  * groupId 延续"预留演化空间。
  * <p>
- * 线程模型：写路径以内部锁串行化（组创建/解散/成员迁移是复合操作），
- * 读走 ConcurrentHashMap 无锁。
+ * 线程模型：组表与反向索引使用同一把锁，查询不会观察到合并只更新了一半的索引。
  */
 public final class GroupTable {
 
@@ -122,19 +124,37 @@ public final class GroupTable {
 
     /** 查客户端所属组；无归属返回 null。 */
     public UUID groupOf(UUID clientId) {
-        return memberToGroup.get(clientId);
+        synchronized (lock) { return memberToGroup.get(clientId); }
     }
 
     /** 查组的主客户端；组不存在返回 null。 */
     public UUID primaryOf(UUID groupId) {
-        GroupInfo info = groups.get(groupId);
-        return info != null ? info.primaryClientId() : null;
+        synchronized (lock) {
+            GroupInfo info = groups.get(groupId);
+            return info != null ? info.primaryClientId() : null;
+        }
+    }
+
+    /**
+     * 记录申请入队时的组实例。旧主并组后即使再以相同 UUID 独立建组，旧队列里的
+     * 申请也不能得到授权。调用方须在区块注册表的写锁内复核，和合并使用相同锁序。
+     */
+    public BooleanSupplier primaryAuthority(UUID primary) {
+        synchronized (lock) {
+            GroupInfo expected = groups.get(primary);
+            if (expected == null || !primary.equals(expected.primaryClientId())) return () -> false;
+            return () -> {
+                synchronized (lock) { return expected == groups.get(primary); }
+            };
+        }
     }
 
     /** 组成员快照（防御性拷贝）；组不存在返回空集。 */
     public Set<UUID> membersOf(UUID groupId) {
-        GroupInfo info = groups.get(groupId);
-        return info != null ? Set.copyOf(info.members()) : Set.of();
+        synchronized (lock) {
+            GroupInfo info = groups.get(groupId);
+            return info != null ? Set.copyOf(info.members()) : Set.of();
+        }
     }
 
     /**
@@ -146,29 +166,40 @@ public final class GroupTable {
      * @return 合并后的组信息；任一组不存在或 newPrimary 不在两组成员内返回 null
      */
     public GroupInfo mergeGroups(UUID groupA, UUID groupB, UUID newPrimary) {
+        return mergeGroups(groupA, groupB, newPrimary, ignored -> {});
+    }
+
+    private GroupInfo mergeGroups(UUID groupA, UUID groupB, UUID newPrimary,
+                                  Consumer<Set<UUID>> beforePublish) {
         synchronized (lock) {
             GroupInfo a = groups.get(groupA);
             GroupInfo b = groups.get(groupB);
-            if (a == null || b == null) {
+            if (a == null || b == null || groupA.equals(groupB)) {
                 return null;
             }
             if (!a.members().contains(newPrimary) && !b.members().contains(newPrimary)) {
                 return null; // 新主必须来自合并双方（防状态漂移）
             }
-            // 摘除两旧组（含反向索引），组建新组
-            groups.remove(groupA);
-            groups.remove(groupB);
             GroupInfo merged = new GroupInfo(newPrimary, newPrimary,
                     ConcurrentHashMap.newKeySet());
             merged.members().addAll(a.members());
             merged.members().addAll(b.members());
-            groups.put(newPrimary, merged);
+            // 两组在此之前始终原样可用。预检和归属 WAL 任一个失败都不能拆掉旧组。
+            Set<UUID> members = Set.copyOf(merged.members());
+            beforePublish.accept(members);
+            // 接管方原本就能继续申请区块，保留它的组实例与已排队的合法申请；
+            // 仅让出方的授权立即失效。通知端拿到独立快照，不受后续加退组影响。
+            GroupInfo continuing = groups.get(newPrimary);
+            if (!groupA.equals(newPrimary)) groups.remove(groupA);
+            if (!groupB.equals(newPrimary)) groups.remove(groupB);
+            if (continuing != null) continuing.members().addAll(members);
+            else groups.put(newPrimary, merged);
             for (UUID member : merged.members()) {
                 memberToGroup.put(member, newPrimary);
             }
             LOGGER.info("组已合并: {} + {} → {} (主客户端 {}, {} 名成员)",
                     groupA, groupB, newPrimary, newPrimary, merged.members().size());
-            return merged;
+            return new GroupInfo(newPrimary, newPrimary, members);
         }
     }
 
@@ -182,6 +213,21 @@ public final class GroupTable {
             GroupInfo source = groups.get(sourceGroup);
             if (source == null || !source.members().equals(preparedSourceMembers)) return null;
             return mergeGroups(groupA, groupB, newPrimary);
+        }
+    }
+
+    /**
+     * 正式接管只允许两个现任主客户端之间的 A → B。退出预约也在本锁内发布，
+     * 所以截止到 WAL 落盘前，都能拦下准备阶段之后才发生的退出或成员变化。
+     * 调用方先持有注册表写锁，beforePublish 只做本次提交的预检与归属写入。
+     */
+    public GroupInfo mergeIntoPrimary(UUID source, UUID target, Set<UUID> preparedMembers,
+                                      Predicate<UUID> unavailable, Consumer<Set<UUID>> beforePublish) {
+        synchronized (lock) {
+            if (!source.equals(primaryOf(source)) || !target.equals(primaryOf(target))
+                    || !groups.get(source).members().equals(preparedMembers)
+                    || unavailable.test(source) || unavailable.test(target)) return null;
+            return mergeGroups(source, target, target, beforePublish);
         }
     }
 
@@ -230,7 +276,7 @@ public final class GroupTable {
 
     /** 组是否存在。 */
     public boolean exists(UUID groupId) {
-        return groups.containsKey(groupId);
+        synchronized (lock) { return groups.containsKey(groupId); }
     }
 
     /**
@@ -238,11 +284,13 @@ public final class GroupTable {
      * "其他的主客户端"）。防御性拷贝，调用方可自由过滤。
      */
     public Map<UUID, UUID> primariesSnapshot() {
-        Map<UUID, UUID> result = new java.util.HashMap<>();
-        for (GroupInfo info : groups.values()) {
-            result.put(info.groupId(), info.primaryClientId());
+        synchronized (lock) {
+            Map<UUID, UUID> result = new java.util.HashMap<>();
+            for (GroupInfo info : groups.values()) {
+                result.put(info.groupId(), info.primaryClientId());
+            }
+            return result;
         }
-        return result;
     }
 
     /** 清空全表（服务停止时调用）。 */

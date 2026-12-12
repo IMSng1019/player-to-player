@@ -22,6 +22,23 @@ class ChunkPreUnloadServiceTest {
             new ChunkKey("minecraft:overworld", -7, 0);
 
     @Test
+    void immediateReloadWaitsForOldAckAndUploadCleanupOnlyAtSameCoordinate() {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        AtomicInteger forgotten = new AtomicInteger();
+        ChunkPreUnloadService service = service(false, false, true,
+                new AtomicInteger(), new AtomicReference<>(), release, forgotten);
+        service.begin(KEY, true, this::snapshotFuture);
+        assertTrue(service.snapshotForTransfer(KEY) != null);
+        CompletableFuture<Integer> observed = service.awaitRelease(KEY).thenApply(v -> forgotten.get());
+        assertFalse(observed.isDone());
+        assertTrue(service.awaitRelease(new ChunkKey("minecraft:the_end", -7, 0)).isDone());
+        release.complete(null);
+        assertEquals(1, observed.join());
+        assertTrue(service.snapshotForTransfer(KEY) == null);
+        assertTrue(service.awaitRelease(KEY).isDone());
+    }
+
+    @Test
     void duplicateBeginSharesOneBarrierAndOneRelease() {
         CompletableFuture<Void> release = new CompletableFuture<>();
         AtomicInteger releaseCalls = new AtomicInteger();

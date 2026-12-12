@@ -8,6 +8,8 @@ import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
@@ -20,314 +22,382 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.projectile.ThrownEnderpearl;
-import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.level.GameRules;
+import net.minecraft.world.phys.BlockHitResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.WeakHashMap;
 
 /**
- * 末影珍珠特殊加载（主客户端侧，Phase 4；规范"末影珍珠"）。
- * <p>
- * 规范规则：珍珠经过的区块 ①被本组加载 → 正常演算；②被其他组加载 → "将末影
- * 珍珠的向量数据交给其他组客户端计算"；③未被加载但处于其他组加载区块的
- * 周围四格（缓冲层，本组永远申请不下来）→ 同样交给该组；④其余 → 抛出者计算
- * （原版语义：区块未加载则珍珠暂停）。整套方案的目的（规范原话）是
- * "使合并次数大量减少"——不为一颗过路珍珠触发预连接/合并。
- * <p>
- * 实现：
- * <ul>
- *   <li><b>出界检测</b>（{@link #onPearlTick}，ThrownEnderpearlMixin 每 tick 驱动）：
- *       珍珠下一 tick 将进入的区块不属于本组时，用 {@code CHUNK_PROBE_REQUEST}
- *       （只读探测，四邻检查天然覆盖规则③的缓冲层判定）问服务端归属 ——
- *       被其他组占用/缓冲 → 交接：珍珠 NBT 整体（位置/速度/Tags）经服务端转发给
- *       目标组，对方确认（handedOff=true）后本地 discard；探测/交接期间珍珠
- *       飞入未加载区块自然暂停，与原版行为一致，无需冻结逻辑；</li>
- *   <li><b>注入</b>（PEARL_HANDOFF 入站）：在对应维度重生成珍珠（UUID 重掷防碰撞，
- *       打 {@value #REMOTE_TAG} 记号 + 抛出者 UUID 记号 —— 用原版命令 Tag 而非
- *       附加数据结构，NBT 序列化天然携带）继续飞行；</li>
- *   <li><b>落点回报</b>（{@link #onRemoteHit}，ThrownEnderpearlMixin onHit 驱动）：
- *       远端珍珠落地 → PEARL_LANDED 经服务端回程给抛出者所在组；</li>
- *   <li><b>小型 tp</b>（PEARL_LANDED 入站）：规范"当末影珍珠落地后则看做一个小型
- *       的 tp 指令"——把抛出者传送到落点（可跨维度）+ 原版 5 点摔落伤害；落点
- *       属其他组时，加载门控/分离监视的既有机制接管合并或分离。</li>
- * </ul>
- * 线程模型：tick 检测在服务器主线程（只做矩形/查表 + 限速，微秒级）；探测与
- * 交接请求在 Netty/io 线程，实体操作一律回服务器主线程。
+ * 仅在受管服跨组交接。原版先完成该 tick 的碰撞与位移，再按真实位置选组。
+ * 两侧均等服务端裁决后才继续 tick，不强加载途经区块，也不重复飞行或碰撞。
+ * 实体与状态表只在所属 MC 主线程访问，压缩、解压与网络应答均不阻塞主线程。
  */
 public final class PearlHandoff {
-
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/pearl");
+    private static final int MAX_NBT = 64 * 1024;
+    private static final long RETRY_NANOS = 1_000_000_000L;
 
-    /** 远端注入珍珠的命令 Tag 记号（落地时据此回报而非本地传送）。 */
-    public static final String REMOTE_TAG = "p2p_remote_pearl";
+    // 原版命令标签随 NBT 保存。交接中若恰逢区块卸载，重载后必须先查原事务的结果。
+    private static final String OUT = "p2p_pearl_out:";
+    private static final String IN = "p2p_pearl_in:";
+    private static final String HOP = "p2p_pearl_hop:";
+    private static final String LIFE = "p2p_pearl_life:";
 
-    /** 抛出者 UUID 记号前缀（命令 Tag 随 NBT 序列化跨端携带）。 */
-    public static final String OWNER_TAG_PREFIX = "p2p_pearl_owner:";
-
-    /** 同一珍珠两次归属探测的最小间隔（毫秒）：探测在途/自由区块时不刷请求。 */
-    private static final long PROBE_INTERVAL_MILLIS = 1_000;
-
-    /** 珍珠 NBT 大小上限（与服务端 PearlHandlers 口径一致）。 */
-    private static final long MAX_PEARL_NBT_BYTES = 64 * 1024;
-
-    /** 探测限速表：珍珠实体 UUID → 上次探测时刻。 */
-    private static final Map<UUID, Long> probeCooldown = new ConcurrentHashMap<>();
-
-    /** 交接已在途的珍珠（防重复交接；主线程置位/摘除）。 */
-    private static final Map<UUID, Boolean> handingOff = new ConcurrentHashMap<>();
-
-    private PearlHandoff() {
+    private static final class State {
+        boolean busy;
+        long retryAt;
+        ChunkKey checked;
     }
 
-    /** 世界会话拆除时清理状态（幂等）。 */
+    // 用实体实例作弱键。卸载重建的同 UUID 实体不会继承旧实例的异步回调。
+    private static final Map<ThrownEnderpearl, State> STATES = new WeakHashMap<>();
+
+    private PearlHandoff() {}
+
     public static void reset() {
-        probeCooldown.clear();
-        handingOff.clear();
+        STATES.clear();
     }
 
-    // ------------------------------------------------------------ 出界检测（Mixin 入口）
-
-    /**
-     * 珍珠 tick 前的出界检测（服务器主线程，ThrownEnderpearlMixin 驱动；
-     * 调用方已确认 level 是被接管集成服务端的维度）。
-     */
-    public static void onPearlTick(ThrownEnderpearl pearl, ServerLevel level) {
-        if (pearl.getTags().contains(REMOTE_TAG)) {
-            return; // 远端注入的珍珠：本地正常演算，落点走 onRemoteHit 回报
+    /** tick HEAD。返回 true 时 Mixin 取消本次 tick，避免网络往返期间产生第二个落点。 */
+    public static boolean paused(ThrownEnderpearl pearl, ServerLevel level) {
+        State state = STATES.get(pearl);
+        if (state != null && state.busy) {
+            return true;
         }
-        ChunkClaimClient claims = GroupRuntime.claims();
-        ControlConnection conn = GroupRuntime.conn();
-        UUID groupId = GroupRuntime.activeGroupId();
-        if (claims == null || conn == null || !conn.isOpen() || groupId == null) {
-            return;
-        }
-        // 下一 tick 的位置（位置 + 速度）所在区块；仍属本组则无事发生
-        Vec3 next = pearl.position().add(pearl.getDeltaMovement());
-        String dimension = level.dimension().location().toString();
-        // floor 后右移 4 = 区块坐标（负坐标正确取整）
-        ChunkKey nextKey = new ChunkKey(dimension,
-                ((int) Math.floor(next.x)) >> 4, ((int) Math.floor(next.z)) >> 4);
-        if (claims.isClaimed(nextKey)) {
-            return; // 规则①：本组加载，正常
-        }
-        UUID pearlId = pearl.getUUID();
-        if (handingOff.containsKey(pearlId)) {
-            return; // 交接判定/在途：等结果
-        }
-        long now = System.currentTimeMillis();
-        Long last = probeCooldown.get(pearlId);
-        if (last != null && now - last < PROBE_INTERVAL_MILLIS) {
-            return;
-        }
-        probeCooldown.put(pearlId, now);
-        // 只读探测归属（四邻检查覆盖规则③的缓冲层）；期间珍珠进未加载区块自然暂停
-        JsonObject json = new JsonObject();
-        json.addProperty("dimension", nextKey.dimension());
-        json.addProperty("x", nextKey.x());
-        json.addProperty("z", nextKey.z());
-        json.addProperty("groupId", groupId.toString());
-        MinecraftServer server = level.getServer();
-        conn.request(ControlMessage.of(MessageType.CHUNK_PROBE_REQUEST, json))
-                .whenComplete((resp, err) -> {
-                    if (err != null || resp == null
-                            || resp.type() != MessageType.CHUNK_PROBE_RESPONSE
-                            || !JsonUtil.getBoolean(resp.json(), "blocked", false)) {
-                        return; // 规则④：自由区块（或探测失败）→ 抛出者保留计算
-                    }
-                    String blocking = JsonUtil.getString(resp.json(), "blockingGroup", "");
-                    try {
-                        UUID blockingGroup = UUID.fromString(blocking);
-                        if (!blockingGroup.equals(groupId)) {
-                            // 规则②/③：被其他组占用或处于其缓冲层 → 回主线程交接
-                            server.execute(() -> handOff(pearl, level, conn, blockingGroup));
-                        }
-                    } catch (IllegalArgumentException ignored) {
-                        // blockingGroup 非法（入站不可信）：按自由区块处理
-                    }
-                });
-    }
-
-    /** 交接一颗珍珠给目标组（服务器主线程：序列化 + 打记号；发送与确认转 io）。 */
-    private static void handOff(ThrownEnderpearl pearl, ServerLevel level,
-                                ControlConnection conn, UUID targetGroup) {
-        if (pearl.isRemoved() || handingOff.putIfAbsent(pearl.getUUID(), true) != null) {
-            return; // 已落地/已在交接
-        }
-        // 抛出者身份走命令 Tag（随 NBT 跨端携带；接收端玩家缺席时 Owner 字段解析不出）
-        Entity owner = pearl.getOwner();
-        UUID throwerUuid = owner != null ? owner.getUUID() : null;
-        String throwerName = owner instanceof ServerPlayer p
-                ? p.getGameProfile().getName() : "?";
-        if (throwerUuid != null) {
-            pearl.addTag(OWNER_TAG_PREFIX + throwerUuid);
-        }
-        CompoundTag tag = new CompoundTag();
-        if (!pearl.save(tag)) {
-            handingOff.remove(pearl.getUUID());
-            return; // 序列化失败（乘骑等边界）：保留本地珍珠
-        }
-        UUID pearlId = pearl.getUUID();
-        ThreadPools.io().execute(() -> {
-            byte[] gzip = ChunkUploadService.compress(tag);
-            if (gzip == null) {
-                handingOff.remove(pearlId);
-                return;
-            }
-            JsonObject json = new JsonObject();
-            json.addProperty("targetGroupId", targetGroup.toString());
-            json.addProperty("dimension", level.dimension().location().toString());
-            json.addProperty("throwerUuid", throwerUuid != null ? throwerUuid.toString() : "");
-            json.addProperty("throwerName", throwerName);
-            conn.request(ControlMessage.of(MessageType.PEARL_HANDOFF, json, gzip))
-                    .whenComplete((resp, err) -> {
-                        boolean handedOff = err == null && resp != null
-                                && resp.type() == MessageType.PEARL_HANDOFF
-                                && JsonUtil.getBoolean(resp.json(), "handedOff", false);
-                        MinecraftServer server = level.getServer();
-                        server.execute(() -> {
-                            handingOff.remove(pearlId);
-                            if (handedOff && !pearl.isRemoved()) {
-                                // 对方已接手：本地实体退场（先确认后丢弃，杜绝珍珠凭空消失）
-                                pearl.discard();
-                                LOGGER.info("珍珠已交接给组 {}（抛出者 {}）", targetGroup, throwerName);
-                            }
-                        });
-                    });
-        });
-    }
-
-    // ------------------------------------------------------------ 落点回报（Mixin 入口）
-
-    /**
-     * 远端珍珠落地（服务器主线程，ThrownEnderpearlMixin onHit HEAD 驱动）。
-     *
-     * @return true = 这是远端注入的珍珠，已回报落点，调用方应取消原版 onHit
-     *         （原版路径拿不到抛出者实体，只会白白 discard —— 由本方 discard 并回报）
-     */
-    public static boolean onRemoteHit(ThrownEnderpearl pearl, ServerLevel level) {
-        if (!pearl.getTags().contains(REMOTE_TAG)) {
+        UUID incoming = marker(pearl, IN);
+        UUID hop = incoming != null ? incoming : marker(pearl, OUT);
+        if (hop == null) {
             return false;
         }
         ControlConnection conn = GroupRuntime.conn();
-        // 抛出者 UUID 从命令 Tag 解出（注入时随 NBT 携带）
-        UUID throwerUuid = null;
-        for (String tag : pearl.getTags()) {
-            if (tag.startsWith(OWNER_TAG_PREFIX)) {
-                try {
-                    throwerUuid = UUID.fromString(tag.substring(OWNER_TAG_PREFIX.length()));
-                } catch (IllegalArgumentException ignored) {
-                    // 记号损坏：按无主处理
-                }
-                break;
-            }
+        if (conn != null && conn.isOpen() && (state == null || System.nanoTime() - state.retryAt >= 0)) {
+            State pending = STATES.computeIfAbsent(pearl, ignored -> new State());
+            requestDecision(pearl, level, conn, pending, hop, incoming != null,
+                    ControlMessage.of(MessageType.PEARL_HANDOFF, envelope("status", pearl.getUUID(), hop)));
         }
-        if (conn != null && conn.isOpen() && throwerUuid != null) {
-            JsonObject json = new JsonObject();
-            json.addProperty("throwerUuid", throwerUuid.toString());
-            json.addProperty("dimension", level.dimension().location().toString());
-            json.addProperty("x", pearl.getX());
-            json.addProperty("y", pearl.getY());
-            json.addProperty("z", pearl.getZ());
-            conn.send(ControlMessage.of(MessageType.PEARL_LANDED, json));
+        return true;
+    }
+
+    /** tick RETURN。命中、死亡、过门移除等原版行为都先发生，已消失的珍珠不会发起交接。 */
+    public static void afterTick(ThrownEnderpearl pearl, ServerLevel level) {
+        if (pearl.isRemoved() || pearl.level() != level || GroupRuntime.isTickFrozen() || GroupRuntime.isExitDraining()) {
+            return;
+        }
+        ChunkClaimClient claims = GroupRuntime.claims();
+        ControlConnection conn = GroupRuntime.conn();
+        UUID group = GroupRuntime.activeGroupId();
+        if (claims == null || conn == null || !conn.isOpen() || group == null) {
+            return;
+        }
+        ChunkKey key = keyOf(pearl, level);
+        if (claims.isClaimed(key)) {
+            return;
+        }
+        UUID previous = marker(pearl, HOP);
+        if (previous == null && !(pearl.getOwner() instanceof ServerPlayer)) {
+            return; // 无玩家归属的原版或模组珍珠由原服按原规则处理
+        }
+        State state = STATES.computeIfAbsent(pearl, ignored -> new State());
+        if (state.busy || (key.equals(state.checked) && System.nanoTime() - state.retryAt < 0)) {
+            return;
+        }
+        state.checked = key;
+        state.busy = true;
+        JsonObject probe = new JsonObject();
+        probe.addProperty("dimension", key.dimension());
+        probe.addProperty("x", key.x());
+        probe.addProperty("z", key.z());
+        probe.addProperty("groupId", group.toString());
+        conn.request(ControlMessage.of(MessageType.CHUNK_PROBE_REQUEST, probe))
+                .whenComplete((reply, error) -> level.getServer().execute(() -> {
+                    if (!current(pearl, level, state)) {
+                        return;
+                    }
+                    state.busy = false;
+                    state.retryAt = System.nanoTime() + RETRY_NANOS;
+                    if (error != null || reply == null || reply.type() != MessageType.CHUNK_PROBE_RESPONSE
+                            || !JsonUtil.getBoolean(reply.json(), "blocked", false)
+                            || !group.equals(GroupRuntime.activeGroupId()) || !key.equals(keyOf(pearl, level))
+                            || GroupRuntime.isTickFrozen() || GroupRuntime.isExitDraining()) {
+                        return;
+                    }
+                    UUID target = uuid(JsonUtil.getString(reply.json(), "blockingGroup", ""));
+                    if (target != null && !target.equals(group)) {
+                        begin(pearl, level, conn, state, key, target, previous);
+                    }
+                }));
+    }
+
+    private static void begin(ThrownEnderpearl pearl, ServerLevel level, ControlConnection conn,
+                              State state, ChunkKey key, UUID target, UUID previous) {
+        UUID hop = UUID.randomUUID();
+        JsonObject j = envelope("begin", pearl.getUUID(), hop);
+        j.addProperty("targetGroupId", target.toString());
+        j.addProperty("dimension", key.dimension());
+        j.addProperty("x", key.x());
+        j.addProperty("z", key.z());
+        if (previous != null) {
+            // 下一跳没有本地抛出者实体，由中心根据上一跳沿用原始身份。
+            j.addProperty("previousHop", previous.toString());
+        } else if (pearl.getOwner() instanceof ServerPlayer player && player.isAlive()) {
+            UUID member = canonical(player);
+            if (member == null) {
+                return;
+            }
+            j.addProperty("throwerUuid", member.toString());
+            if (level.getGameRules().getBoolean(GameRules.RULE_ENDER_PEARLS_VANISH_ON_DEATH)) {
+                UUID life = marker(player, LIFE);
+                if (life == null) {
+                    life = UUID.randomUUID();
+                    if (!player.addTag(LIFE + life)) {
+                        return;
+                    }
+                }
+                j.addProperty("life", life.toString());
+            }
+        } else {
+            return;
+        }
+        CompoundTag tag = new CompoundTag();
+        if (!pearl.save(tag) || !pearl.addTag(OUT + hop)) {
+            return;
+        }
+        state.busy = true;
+        ThreadPools.io().execute(() -> {
+            byte[] gzip = ChunkUploadService.compress(tag);
+            level.getServer().execute(() -> {
+                if (!current(pearl, level, state)) {
+                    return;
+                }
+                if (gzip == null || gzip.length > MAX_NBT || !conn.isOpen()
+                        || GroupRuntime.isTickFrozen() || GroupRuntime.isExitDraining()) {
+                    pearl.removeTag(OUT + hop);
+                    state.busy = false;
+                    return;
+                }
+                requestDecision(pearl, level, conn, state, hop, false,
+                        ControlMessage.of(MessageType.PEARL_HANDOFF, j, gzip));
+            });
+        });
+    }
+
+    /** 两端对同一结果取互补动作。网络异常时保留冻结标记，下一次可用 tick 仅查状态。 */
+    private static void requestDecision(ThrownEnderpearl pearl, ServerLevel level, ControlConnection conn,
+                                        State state, UUID hop, boolean incoming, ControlMessage request) {
+        state.busy = true;
+        conn.request(request).whenComplete((reply, error) -> level.getServer().execute(() -> {
+            if (!current(pearl, level, state)) {
+                return;
+            }
+            state.busy = false;
+            state.retryAt = System.nanoTime() + RETRY_NANOS;
+            if (error != null || reply == null || reply.type() != MessageType.PEARL_HANDOFF
+                    || !"result".equals(JsonUtil.getString(reply.json(), "phase", ""))
+                    || !hop.toString().equals(JsonUtil.getString(reply.json(), "transferId", ""))
+                    || !reply.json().has("handedOff") || !reply.json().get("handedOff").isJsonPrimitive()
+                    || !reply.json().getAsJsonPrimitive("handedOff").isBoolean()) {
+                return;
+            }
+            if (incoming != reply.json().get("handedOff").getAsBoolean()) {
+                pearl.discard();
+            } else {
+                pearl.removeTag((incoming ? IN : OUT) + hop);
+                state.checked = keyOf(pearl, level);
+            }
+        }));
+    }
+
+    private static boolean current(ThrownEnderpearl pearl, ServerLevel level, State state) {
+        return GroupRuntime.isManagedLevel(level) && !pearl.isRemoved()
+                && pearl.level() == level && STATES.get(pearl) == state;
+    }
+
+    /** 真实落点的方块、实体碰撞已经由 Projectile.onHit 处理完，玩家部分回原组执行。 */
+    public static boolean onRemoteHit(ThrownEnderpearl pearl, ServerLevel level) {
+        UUID hop = marker(pearl, HOP);
+        if (hop == null) {
+            return false;
+        }
+        ControlConnection conn = GroupRuntime.conn();
+        if (!pearl.isRemoved() && conn != null && conn.isOpen()) {
+            JsonObject hit = envelope("hit", pearl.getUUID(), hop);
+            hit.addProperty("dimension", level.dimension().location().toString());
+            hit.addProperty("x", pearl.getX());
+            hit.addProperty("y", pearl.getY());
+            hit.addProperty("z", pearl.getZ());
+            conn.send(ControlMessage.of(MessageType.PEARL_LANDED, hit));
         }
         pearl.discard();
         return true;
     }
 
-    // ------------------------------------------------------------ 入站处理
-
-    /** 注册入站 PEARL_HANDOFF / PEARL_LANDED 处理器（世界会话建立时挂接）。 */
+    /** 由 WorkerBootstrap 在组服启动时注册，每个 Worker JVM 一次。 */
     public static void register(HandlerRegistry reg) {
-        // 其他组交来的珍珠：在本组集成服务端重生成继续飞行
+        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
+            // 原版重生会复制命令标签。死亡时清除本次生命编号，防止迟到的落点传送新角色。
+            if (!alive && GroupRuntime.isManagedLevel(newPlayer.serverLevel())) {
+                UUID life = marker(newPlayer, LIFE);
+                if (life != null) {
+                    newPlayer.removeTag(LIFE + life);
+                }
+            }
+        });
         reg.on(MessageType.PEARL_HANDOFF, (conn, msg) -> {
-            MinecraftServer server = GroupRuntime.server();
-            byte[] gzip = msg.binary();
-            if (server == null || gzip == null || gzip.length == 0
-                    || gzip.length > MAX_PEARL_NBT_BYTES) {
+            if (!"offer".equals(JsonUtil.getString(msg.json(), "phase", ""))) {
                 return;
             }
-            String dimension = JsonUtil.getString(msg.json(), "dimension", "");
+            UUID id = uuid(JsonUtil.getString(msg.json(), "pearlId", ""));
+            UUID hop = uuid(JsonUtil.getString(msg.json(), "transferId", ""));
+            MinecraftServer server = GroupRuntime.server();
+            if (id == null || hop == null) {
+                return;
+            }
+            if (server == null || msg.binary().length == 0 || msg.binary().length > MAX_NBT) {
+                reject(conn, id, hop);
+                return;
+            }
             ThreadPools.io().execute(() -> {
-                CompoundTag tag;
                 try {
-                    tag = NbtIo.readCompressed(new ByteArrayInputStream(gzip),
-                            NbtAccounter.create(MAX_PEARL_NBT_BYTES));
-                } catch (Exception e) {
-                    LOGGER.warn("交接珍珠 NBT 解析失败，丢弃", e);
-                    return;
+                    CompoundTag tag = NbtIo.readCompressed(new ByteArrayInputStream(msg.binary()),
+                            NbtAccounter.create(MAX_NBT));
+                    server.execute(() -> prepare(server, conn, msg.json(), tag, id, hop));
+                } catch (Exception failure) {
+                    LOGGER.warn("珍珠交接载荷无效，拒绝接收 {}", id, failure);
+                    reject(conn, id, hop);
                 }
-                server.execute(() -> injectPearl(server, dimension, tag));
             });
         });
-
-        // 本组抛出的珍珠在远端落地：小型 tp（规范"看做一个小型的 tp 指令"）
         reg.on(MessageType.PEARL_LANDED, (conn, msg) -> {
             MinecraftServer server = GroupRuntime.server();
-            if (server == null) {
-                return;
+            if (server != null) {
+                server.execute(() -> land(server, msg.json()));
             }
-            String throwerRaw = JsonUtil.getString(msg.json(), "throwerUuid", "");
-            String dimension = JsonUtil.getString(msg.json(), "dimension", "");
-            double x = JsonUtil.getDouble(msg.json(), "x", Double.NaN);
-            double y = JsonUtil.getDouble(msg.json(), "y", Double.NaN);
-            double z = JsonUtil.getDouble(msg.json(), "z", Double.NaN);
-            if (throwerRaw.isEmpty() || dimension.isEmpty()
-                    || Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
-                return; // 入站不可信：字段不全丢弃
-            }
-            UUID throwerUuid;
-            try {
-                throwerUuid = UUID.fromString(throwerRaw);
-            } catch (IllegalArgumentException e) {
-                return;
-            }
-            server.execute(() -> {
-                ServerPlayer player = server.getPlayerList().getPlayer(throwerUuid);
-                if (player == null) {
-                    return; // 抛出者已下线：珍珠作废（与原版死亡后落地一致）
-                }
-                ServerLevel level = resolveLevel(server, dimension);
-                if (level == null) {
-                    return;
-                }
-                // 原版 onHit 语义：传送 + 5 点摔落伤害；落点属其他组时，随后的
-                // 区块申请被拒 → 预连接/合并，或渲染区无交集 → 分离，均由既有机制接管
-                player.teleportTo(level, x, y, z, player.getYRot(), player.getXRot());
-                player.hurt(player.damageSources().fall(), 5.0F);
-                LOGGER.info("珍珠落点 tp: 玩家 {} → {} ({}, {}, {})",
-                        throwerUuid, dimension, (int) x, (int) y, (int) z);
-            });
         });
     }
 
-    /** 重生成交接来的珍珠（服务器主线程）。 */
-    private static void injectPearl(MinecraftServer server, String dimension, CompoundTag tag) {
-        ServerLevel level = resolveLevel(server, dimension);
-        if (level == null) {
-            return;
-        }
-        Entity entity = EntityType.loadEntityRecursive(tag, level, e -> e);
-        if (!(entity instanceof ThrownEnderpearl pearl)) {
-            LOGGER.warn("交接载荷不是末影珍珠实体，丢弃（入站不可信）");
-            return;
-        }
-        pearl.setUUID(UUID.randomUUID()); // 防 UUID 撞车（对端 discard 与本端注入非原子）
-        pearl.addTag(REMOTE_TAG);
-        if (!level.addFreshEntity(pearl)) {
-            LOGGER.warn("交接珍珠注入失败: {}", dimension);
+    private static void prepare(MinecraftServer server, ControlConnection conn, JsonObject j,
+                                CompoundTag tag, UUID id, UUID hop) {
+        ThrownEnderpearl pearl = null;
+        try {
+            UUID target = uuid(JsonUtil.getString(j, "targetGroupId", ""));
+            ServerLevel level = resolveLevel(server, j);
+            if (!GroupRuntime.isManagedServer(server) || !conn.isOpen() || GroupRuntime.isTickFrozen()
+                    || GroupRuntime.isExitDraining() || target == null || !target.equals(GroupRuntime.activeGroupId())
+                    || level == null || !"minecraft:ender_pearl".equals(tag.getString("id"))
+                    || tag.contains("Passengers") || !id.equals(tag.getUUID("UUID"))) {
+                reject(conn, id, hop);
+                return;
+            }
+            // 只构造珍珠，拒绝通过通用实体树装载其他实体。保留原 UUID，由原版拦截冲突。
+            pearl = new ThrownEnderpearl(EntityType.ENDER_PEARL, level);
+            pearl.load(tag);
+            UUID previous = marker(pearl, HOP);
+            if (previous != null) {
+                pearl.removeTag(HOP + previous);
+            }
+            ChunkKey key = keyOf(pearl, level);
+            if (key.x() != JsonUtil.getInt(j, "x", Integer.MIN_VALUE)
+                    || key.z() != JsonUtil.getInt(j, "z", Integer.MIN_VALUE)
+                    || marker(pearl, IN) != null || marker(pearl, OUT) != null || marker(pearl, HOP) != null
+                    || !pearl.addTag(IN + hop) || !pearl.addTag(HOP + hop) || !level.addFreshEntity(pearl)) {
+                reject(conn, id, hop);
+                return;
+            }
+            JsonObject prepared = envelope("prepared", id, hop);
+            prepared.addProperty("accepted", true);
+            requestDecision(pearl, level, conn, STATES.computeIfAbsent(pearl, ignored -> new State()),
+                    hop, true, ControlMessage.of(MessageType.PEARL_HANDOFF, prepared));
+        } catch (RuntimeException failure) {
+            LOGGER.warn("珍珠注入失败 {}", id, failure);
+            if (pearl != null) {
+                pearl.discard();
+            }
+            reject(conn, id, hop);
         }
     }
 
-    /** 维度名 → ServerLevel（入站不可信：非法名返回 null）。 */
-    private static ServerLevel resolveLevel(MinecraftServer server, String dimension) {
+    private static void reject(ControlConnection conn, UUID id, UUID hop) {
+        JsonObject rejected = envelope("prepared", id, hop);
+        rejected.addProperty("accepted", false);
+        conn.request(ControlMessage.of(MessageType.PEARL_HANDOFF, rejected));
+    }
+
+    private static void land(MinecraftServer server, JsonObject j) {
+        UUID thrower = uuid(JsonUtil.getString(j, "throwerUuid", ""));
+        ServerLevel level = resolveLevel(server, j);
+        double x = JsonUtil.getDouble(j, "x", Double.NaN);
+        double y = JsonUtil.getDouble(j, "y", Double.NaN);
+        double z = JsonUtil.getDouble(j, "z", Double.NaN);
+        if (!GroupRuntime.isManagedServer(server) || GroupRuntime.isTickFrozen() || GroupRuntime.isExitDraining()
+                || level == null || thrower == null || !(Math.abs(x) <= 30_000_000
+                && Math.abs(z) <= 30_000_000 && Math.abs(y) <= 20_000_000)) {
+            return;
+        }
+        for (ServerPlayer player : level.players()) {
+            if (thrower.equals(canonical(player)) && player.isAlive() && !player.isRemoved()
+                    && (!j.has("life") || player.getTags().contains(LIFE + JsonUtil.getString(j, "life", "")))) {
+                new LandingPearl(level).apply(player, x, y, z);
+                return;
+            }
+        }
+    }
+
+    /**
+     * 不加入世界的临时实体。MISS 让 Projectile.onHit 跳过真实碰撞与游戏事件，
+     * ThrownEnderpearl.onHit 仍按 1.20.4 检查连接、同维度、睡眠，并执行末影螨、
+     * 下坐骑、重置摔落距离、传送和伤害等逻辑，避免自行复制原版规则。
+     */
+    private static final class LandingPearl extends ThrownEnderpearl {
+        LandingPearl(ServerLevel level) {
+            super(EntityType.ENDER_PEARL, level);
+        }
+
+        void apply(ServerPlayer player, double x, double y, double z) {
+            setOwner(player);
+            setPos(x, y, z);
+            super.onHit(BlockHitResult.miss(position(), Direction.UP, blockPosition()));
+        }
+    }
+
+    private static ServerLevel resolveLevel(MinecraftServer server, JsonObject j) {
+        ResourceLocation dimension = ResourceLocation.tryParse(JsonUtil.getString(j, "dimension", ""));
+        return dimension == null ? null : server.getLevel(ResourceKey.create(Registries.DIMENSION, dimension));
+    }
+
+    private static UUID canonical(ServerPlayer p) {
+        return LocalPermissions.canonicalMemberId(p.getUUID(), p.getGameProfile().getName());
+    }
+
+    private static JsonObject envelope(String phase, UUID id, UUID hop) {
+        JsonObject j = new JsonObject();
+        j.addProperty("phase", phase);
+        j.addProperty("pearlId", id.toString());
+        j.addProperty("transferId", hop.toString());
+        return j;
+    }
+
+    private static ChunkKey keyOf(ThrownEnderpearl pearl, ServerLevel level) {
+        return new ChunkKey(level.dimension().location().toString(), pearl.chunkPosition().x, pearl.chunkPosition().z);
+    }
+
+    private static UUID marker(Entity entity, String prefix) {
+        for (String tag : entity.getTags()) {
+            if (tag.startsWith(prefix)) {
+                return uuid(tag.substring(prefix.length()));
+            }
+        }
+        return null;
+    }
+
+    private static UUID uuid(String value) {
         try {
-            return server.getLevel(
-                    ResourceKey.create(Registries.DIMENSION, new ResourceLocation(dimension)));
-        } catch (Exception e) {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException malformed) {
             return null;
         }
     }

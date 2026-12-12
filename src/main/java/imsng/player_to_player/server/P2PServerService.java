@@ -19,8 +19,6 @@ import imsng.player_to_player.registry.RegionFileProbe;
 import imsng.player_to_player.registry.RegistryHandlers;
 import imsng.player_to_player.registry.RegistryMutationJournal;
 import imsng.player_to_player.registry.RegistryStore;
-import imsng.player_to_player.util.Quarantine;
-import imsng.player_to_player.world.WorldIdentity;
 import imsng.player_to_player.world.WorldIdentityMarker;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.server.MinecraftServer;
@@ -28,7 +26,6 @@ import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -118,8 +115,13 @@ public final class P2PServerService {
         // a2. 世界身份校验：本模组的运行期状态目录（chunk-journal/registry/exit-*）不随
         //     世界名分割，世界被替换/重置后旧 WAL 仍会被 RegionFileProbe 当作"服务端已有
         //     数据"，把旧世界区块下发给新世界。必须在这些状态被加载前完成识别与隔离。
-        quarantineStaleWorldState(paths, worldRoot,
-                server.getWorldData().getLevelName());
+        WorldIdentityMarker worldMarker;
+        try {
+            worldMarker = WorldIdentityMarker.bind(paths, worldRoot,
+                    server.getWorldData().getLevelName(), server.getWorldData().worldGenOptions().seed());
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("世界身份核验或旧状态隔离失败，停止加载 P2P 世界数据", failure);
+        }
 
         // b. 版本化不可变环境快照：排除表 = 管理员配置 + 实际存档的维度数据。
         //    管理器后台构建首版，随后 WatchService 变化监听 + 60 秒校验实时更新；
@@ -144,7 +146,7 @@ public final class P2PServerService {
         RegistryStore store = null;
         if (config.mysql != null && config.mysql.enabled) {
             try {
-                store = MysqlRegistryStore.connect(config.mysql);
+                store = MysqlRegistryStore.connect(config.mysql, worldMarker.registryNamespace);
                 LOGGER.info("区块注册表使用 MySQL 后端: {}", store.describe());
             } catch (Exception e) {
                 LOGGER.error("MySQL 注册表后端连接失败，回退 JSON 文件后端", e);
@@ -199,7 +201,7 @@ public final class P2PServerService {
         P2PBrokerHandlers.register(control, config);
         // 合并/分离协调器（Phase 3）：MERGE_REQUEST/PROGRESS + SPLIT_REQUEST
         MergeCoordinator merges = MergeCoordinator.register(
-                control, config, registry, groups, computes, players, permissions);
+                control, config, registry, groups, computes, players, permissions, chunkData);
         PrimaryExitHandoff exitHandoff = new PrimaryExitHandoff(config, groups, computes, players,
                 HelloHandler::connectionOf, permissions::push, merges::queueFollowers);
         merges.setExitHandoffGate(exitHandoff::isExiting);
@@ -380,9 +382,13 @@ public final class P2PServerService {
             recoveryAttempt++;
             try {
                 exits.recoverDurableState();
+                // 重启后原主进程已失联，组表为空。先保护待退出事务，再释放其余占用，
+                // 防止玩家重进时撞上永远无法建立预连接的旧组。
+                int orphaned = registry.releaseOrphanedClaimsAtStartup();
+                if (orphaned > 0) LOGGER.info("启动时耐久释放了 {} 个遗留区块占用", orphaned);
                 break;
             } catch (Exception e) {
-                LOGGER.error("恢复退出事务第 {} 次失败，1 秒后继续重试",
+                LOGGER.error("恢复退出事务或清理区块占用第 {} 次失败，1 秒后继续重试",
                         recoveryAttempt, e);
                 sleepUninterruptibly(1, TimeUnit.SECONDS);
             }
@@ -391,7 +397,7 @@ public final class P2PServerService {
         // 区块归属预检），再分组广播执行；CHAT_RELAY 全网分发。
         CommandChatHandlers.register(control, server, groups, players, registry, permissions);
         // 末影珍珠交接路由（Phase 4）：PEARL_HANDOFF 转发目标组 / PEARL_LANDED 回程抛出者组
-        PearlHandlers.register(control, groups);
+        PearlHandlers.register(control, groups, registry);
 
         // e. 断连清理：按 peerId 清玩家表/算力表/组表/在线映射，并释放其组的全部区块占用。
         //    Phase 1/2 约定 groupId == 主客户端 clientId（NodeContext.groupId 注释同款约定），
@@ -552,129 +558,6 @@ public final class P2PServerService {
         exclusions.addAll(EnvironmentPathPolicy.worldMetadataExclusions(
                 normalizedServerRoot, normalizedWorldRoot));
         return exclusions;
-    }
-
-    /**
-     * 世界身份变化时隔离陈旧的 P2P 运行期状态（服务端侧的世界身份校验）。
-     * <p>
-     * 背景：{@code chunk-journal/}、{@code registry/}、{@code exit-transactions/}、
-     * {@code exit-payloads/} 都在 {@code player-to-player/} 根下、<b>不随世界名分割</b>。
-     * 服务端换世界后才能辨识出旧的运行期状态：
-     * <ul>
-     *   <li>旧 WAL 里的区块会被 {@code RegionFileProbe.hasServerData} 判为"服务端已有数据"，
-     *       于是旧世界的区块被下发给新世界的客户端；</li>
-     *   <li>旧注册表的占用/回执记录属于已不存在的组。</li>
-     * </ul>
-     * 因此判为"换世界"时把这四个目录<b>整体隔离</b>（改名保留，绝不删除），并从空状态启动。
-     * <p>
-     * 判定纪律（不做"猜测式清理"，误清理会丢掉未物化到 MCA 的耐久数据 —— 客户端收到
-     * durable ACK 后已删除本地副本）：
-     * <ul>
-     *   <li>同世界判定用 {@link WorldIdentity#sameWorld}：身份哈希相等，或两侧种子都已知且
-     *       相等（跨版本升级时原版 DataFixer 会重写 {@code level.dat} 的生成设置结构，
-     *       结构哈希变化但世界没换 —— 只比哈希会把这类升级误判成换世界）；</li>
-     *   <li>标记缺失（本功能上线前的老部署）：<b>不隔离</b>，只 WARN —— 无标记时无法区分
-     *       "同一世界的既有状态"与"上一个世界的残留状态"；</li>
-     *   <li>标记口径版本不一致或当前世界身份无法确定：只 WARN，不隔离（不下结论）；
-     *       标记里的显式 {@code null} 字段同样按"无法比较"处理（不能让启动挂掉）；</li>
-     *   <li>反过来说，<b>同种子重建世界（删 region 保留 level.dat、从同世界备份还原）识别
-     *       不了</b>：这类操作要按文档手工隔离状态目录（见 HANDOFF §3 的一次性止血说明）。</li>
-     * </ul>
-     */
-    private static void quarantineStaleWorldState(P2PPaths paths, Path worldRoot,
-                                                  String worldName) {
-        Path levelDat = worldRoot.resolve("level.dat");
-        WorldIdentity.Snapshot current = WorldIdentity.snapshot(levelDat);
-        Path markerPath = paths.worldIdentityMarker();
-        WorldIdentityMarker previous = WorldIdentityMarker.read(markerPath);
-        long now = System.currentTimeMillis();
-
-        if (previous == null) {
-            if (current.known() && hasAnyRuntimeState(paths)) {
-                LOGGER.warn("检测到 P2P 运行期状态但缺少世界身份标记（首次启用世界身份校验）。"
-                        + "若世界刚被替换/重置过，请手工把 player-to-player/ 下的 chunk-journal、"
-                        + "registry、exit-transactions、exit-payloads 改名隔离，否则旧世界的区块"
-                        + "会被当作服务端已有数据下发");
-            }
-        } else if (!WorldIdentity.FORMAT_VERSION.equals(previous.formatVersion)) {
-            LOGGER.warn("世界身份标记口径为 {}（当前 {}），无法比较：保留运行期状态不动",
-                    previous.formatVersion, WorldIdentity.FORMAT_VERSION);
-        } else if (current.known() && WorldIdentity.relaxedBySeed(previous.snapshot(), current)) {
-            // 哈希不同但种子相同：升级重写 level.dat，或"同种子的另一份世界存档替换了本世界"。
-            // 两者都按同一世界处理（服务端误隔离会丢未物化到 MCA 的耐久区块），但必须留痕：
-            // 后者需要人工隔离运行期状态，且身份机制永远看不出来。
-            LOGGER.warn("世界身份哈希与标记不同但世界种子相同（种子={}）：按同一世界处理，"
-                            + "不隔离运行期状态。若你确实用**同种子的另一份存档**替换过世界，"
-                            + "请手工把 player-to-player/ 下的 chunk-journal、registry、"
-                            + "exit-transactions、exit-payloads 改名隔离，否则旧世界的区块/占用"
-                            + "会继续生效: 标记={} 当前={}",
-                    current.seed().orElse(null),
-                    WorldIdentity.shortId(previous.identityHash), current.shortId());
-        } else if (current.known() && !WorldIdentity.sameWorld(previous.snapshot(), current)) {
-            WorldIdentity.Snapshot recorded = previous.snapshot();
-            LOGGER.warn("世界身份已变化（标记={} 种子={} / 当前={} 种子={}），"
-                            + "隔离旧世界遗留的 P2P 运行期状态 —— 旧 WAL 会把旧世界区块当作"
-                            + "服务端已有数据下发，必须整体作废",
-                    recorded.shortId(), recorded.seed().orElse(null),
-                    current.shortId(), current.seed().orElse(null));
-            for (Path state : List.of(
-                    paths.durableChunkJournalDir(), paths.registryDir(),
-                    paths.exitTransactionsDir(), paths.exitPayloadsDir())) {
-                try {
-                    Path stale = Quarantine.quarantine(state, recorded.shortId(), now);
-                    if (stale != null) {
-                        LOGGER.warn("已隔离: {} → {}", state, stale);
-                    }
-                } catch (Exception e) {
-                    LOGGER.error("隔离陈旧状态目录失败（该目录可能仍影响新区块判定，请手工改名）: {}",
-                            state, e);
-                }
-            }
-            if (mysqlBackendConfigured()) {
-                LOGGER.warn("注意：注册表后端配置为 MySQL，它的占用记录不在这四个目录里 —— "
-                        + "换世界后请自行清理 MySQL 中的旧占用记录，否则该世界的区块会一直"
-                        + "被判为'被其他组占用'而无法加载");
-            }
-        }
-
-        if (!current.known()) {
-            LOGGER.warn("当前世界身份无法确定（{} 缺 WorldGenSettings/RandomSeed），"
-                    + "保留既有身份标记与运行期状态不动", levelDat);
-            return;
-        }
-        WorldIdentityMarker marker = new WorldIdentityMarker();
-        marker.formatVersion = WorldIdentity.FORMAT_VERSION;
-        marker.identityHash = current.identityHash();
-        marker.hasWorldSeed = current.seed().isPresent();
-        marker.worldSeed = current.seed().orElse(0L);
-        marker.worldName = worldName == null ? "" : worldName;
-        marker.recordedAtEpochMillis = now;
-        try {
-            marker.save(markerPath);
-            LOGGER.info("世界身份已记录: {} (identity={} 种子={})", markerPath,
-                    current.shortId(), current.seed().orElse(null));
-        } catch (Exception e) {
-            // 写不进去就意味着下次启动仍读旧标记：若这次刚判过"换世界"，下次会再隔离一遍
-            // 本次会话新建的状态目录（尚未物化到 MCA 的耐久区块会一起被改名）。
-            // 因此不能只说"不影响运行"——把后果写清楚，让管理员尽快修好权限/占用问题。
-            LOGGER.error("世界身份标记写入失败: {} —— 下次启动会按旧标记重新判定；"
-                    + "若本次刚判过换世界，本次会话新写入的运行期状态（含未物化到 MCA 的耐久区块）"
-                    + "会在下次启动时被再次隔离，请立即修复该文件的写入权限/占用", markerPath, e);
-        }
-    }
-
-    /** 四个运行期状态目录里是否已有内容（用于"首次启用身份校验"的提示）。 */
-    private static boolean hasAnyRuntimeState(P2PPaths paths) {
-        return Files.isDirectory(paths.durableChunkJournalDir())
-                || Files.isDirectory(paths.registryDir())
-                || Files.isDirectory(paths.exitTransactionsDir())
-                || Files.isDirectory(paths.exitPayloadsDir());
-    }
-
-    /** 注册表后端是否配置为 MySQL（其占用记录不在本地状态目录里，换世界需另行清理）。 */
-    private static boolean mysqlBackendConfigured() {
-        GlobalConfig config = NodeContext.get().config();
-        return config != null && config.mysql != null && config.mysql.enabled;
     }
 
     private static void sleepUninterruptibly(long duration, TimeUnit unit) {

@@ -60,7 +60,7 @@ public final class RegistryHandlers {
         ChunkReleaseExecutionTracker releaseTracker =
                 new ChunkReleaseExecutionTracker();
         reg.on(MessageType.CHUNK_CLAIM_REQUEST,
-                (conn, msg) -> handleClaim(conn, msg, registry, exits));
+                (conn, msg) -> handleClaim(conn, msg, registry, exits, groups));
         reg.on(MessageType.CHUNK_RELEASE,
                 (conn, msg) -> handleRelease(
                         conn, msg, registry, writeback, exits, releaseTracker));
@@ -76,22 +76,24 @@ public final class RegistryHandlers {
 
     private static void handleClaim(ControlConnection conn, ControlMessage msg,
                                     ChunkRegistry registry,
-                                    ExitTransactionHandlers exits) {
+                                    ExitTransactionHandlers exits, GroupTable groups) {
         ChunkKey key = parseKey(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         if (key == null || groupId == null || !groupId.equals(conn.peerId())) {
             conn.send(error(msg, "invalid_request", "dimension/x/z/groupId 缺失或非法"));
             return;
         }
+        // 请求入队时固定组实例，实际授权时再检查一次，防止合并前排队的旧主请求复活。
+        var authority = groups.primaryAuthority(groupId);
         // tryClaim 授予路径含 region 文件探测（磁盘 IO），整体转 io() 池执行后应答
         ThreadPools.io().execute(() -> {
             java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
                     new java.util.concurrent.atomic.AtomicReference<>();
             boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
-                resultRef.set(registry.tryClaim(key, groupId));
+                resultRef.set(registry.tryClaim(key, groupId, authority));
                 return true;
             });
-            if (!current || resultRef.get() == null) {
+            if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
                 conn.send(error(msg, "stale_session", "连接已被新会话替换或正在退出"));
                 return;
             }

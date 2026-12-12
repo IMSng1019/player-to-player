@@ -22,7 +22,8 @@ public final class EnvironmentPathPolicy {
      * stats、advancements 尚无独立完整持久化路径，不能仅为降负载在这里排除。
      */
     private static final List<String> WORLD_STATE_PATHS = List.of(
-            "level.dat", "level.dat_old", "session.lock", "playerdata");
+            "level.dat", "level.dat_old", "session.lock", "playerdata", "dimensions",
+            imsng.player_to_player.world.WorldIdentityMarker.INSTANCE_FILE);
 
     /**
      * 内置非环境路径。比较统一使用小写正斜杠形式，但清单键仍保留源文件原始大小写。

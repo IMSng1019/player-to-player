@@ -47,6 +47,9 @@ class PlayerDataEnvironmentExclusionTest {
         assertFalse(policy.includes("saves/actual-world/playerdata/player.dat"));
         assertTrue(policy.includes("saves/actual-world/serverconfig/config.json"));
         assertTrue(policy.includes("saves/actual-world/stats/player.json"));
+        assertFalse(policy.includes("saves/actual-world/dimensions/example/moon/region/r.0.0.mca"));
+        assertFalse(policy.includes("saves/actual-world/dimensions/example/caves/inner/poi/r.0.0.mca"));
+        assertTrue(policy.includes("saves/actual-world/datapacks/example/data/example/dimension/moon.json"));
     }
 
     @Test

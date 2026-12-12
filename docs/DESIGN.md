@@ -323,7 +323,8 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
 - 不改动原版存档格式与网络协议语义；Mixin 全部配置门控（关掉即回退原版行为）。
 - 不引入第三方依赖：Netty/GSON 用 MC 自带，加密用 JDK，HTTP 用 `java.net.http`。
 - Mojang 官方映射；`src/main` 不得引用客户端专用类。
-- 当前控制协议版本为 **v4**：`EXIT_COMMIT` 增加 `writtenChunks[]` 并取消新事务的
+- 当前控制协议为 **v10**，升级和存档隔离见[一致性说明](CONSISTENCY.md)。
+- v4 引入了以下退出与回执字段。`EXIT_COMMIT` 增加 `writtenChunks[]` 并取消新事务的
   preserveExisting 区块帧；`CHUNK_RELEASE` 增加稳定 `releaseId`，新增
   `CHUNK_RELEASE_RECEIPT_CONFIRM(29)`。这是显式的不向后兼容变更，v3/v4 节点握手时
   直接拒绝混连。
@@ -369,32 +370,26 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
   刻意不含 `DataVersion`/`LastPlayed`/内嵌玩家（每局都变，算进去会每次加入都误判）。
   两处落点：**客户端** `LocalWorldLauncher.prepareSave` 身份不一致即隔离旧存档（同级改名）
   并从服务端骨架重建，重建/校验通过的结论经 `GroupRuntime.GroupPlan` 镜像到 main 源集，
-  供加载门控使用；**服务端** `P2PServerService.quarantineStaleWorldState` 在世界身份标记
-  （`world-identity.json`）变化时隔离 `chunk-journal/registry/exit-*`。
-  判定纪律：标记缺失或身份无法确定时**只告警、不清理**（误清理会丢掉未物化到 MCA 的耐久数据）。
-- **门控（ChunkMapMixin.readChunk @RETURN）**：被接管维度的每次区块读都替换为
-  "先 CHUNK_CLAIM_REQUEST(20) 申请"的组合 future —— 授予+有服务端数据 →
-  CHUNK_DATA_REQUEST(25) 拉取权威 NBT（走原版 `upgradeChunkTag` 升级管线）；
-  授予+无数据 → 原 future（本地缓存/种子生成），**前提是 `GroupRuntime.isLocalWorldIdentityVerified()`**，
-  未校验时按无缓存处理（返回空 → 种子生成），杜绝读到别的世界的区块；被拒 → future 悬置，
-  `ChunkClaimClient` 每 `chunkClaimRetrySeconds` 秒重试（区块保持未加载，
-  拒绝信息里的 blockingGroup 是 Phase 3 预连接/合并的入口）。
+  仅用于识别存档来源。中心服通过 `WorldIdentityMarker.bind` 核对世界实例标记，
+  换档时隔离旧状态。未标记且存在非空运行目录时拒绝继续载入。
+- **加载门控**仅拦截 `scheduleChunkLoad` 的读盘调用。先等同坐标释放确认，再申请区块。
+  被拒时保持未加载并通知预连接。授予后等待涉及该区块的合并发布，优先取已提交的继承数据，
+  其次取中心的真实区块。明确无数据才按种子生成，禁用本地旧缓存回退。
+  `isExistingChunkFull` 为保存而做的本地探测不会再申请占用。
 - **实时上行（ChunkStorageMixin.write @HEAD 旁挂）**：`ChunkStorage.write` 是区块落盘
-  唯一咽喉（自动存盘/卸载存盘/停服 saveAll 殊途同归），凡原版写盘必上行
+  实时捕获点。最终写回由释放流程负责，其余正常存盘上行
   CHUNK_DATA_UPLOAD(24)——与原版 unsaved 脏标记语义对齐，天然去抖；
   `ChunkUploadService` 按区块合并 + 有界队列 + 单 io 工作线程，绝不反压主线程。
-- **预卸载屏障（ChunkMap.scheduleUnload HEAD）**：通过
-  `ChunkHolder.addSaveDependency` 把可靠 CHUNK_RELEASE future 接入原版卸载链。
-  区块先进入 PRE_UNLOAD；物理服正 ACK 前原版不能移除内存区块。服务端已有基线且
-  `unsaved=false`、无未确认快照时只释放 ownership；新生成、脏或未确认区块才在主线程
-  序列化最终 NBT。异常、断线、负 ACK 均保持屏障并无限重试。Fabric CHUNK_UNLOAD 只作
-  防御性兜底，不再承担正常最终序列化。
+- **预卸载屏障**在原版卸载回调内核对待卸载 holder 和原版存盘任务。
+  已重新启用或仍在变更的 holder 交给原版处理。确认卸载时在服务器线程捕获最终态，
+  原版可以清理内存。释放 ACK 到来前，同坐标新加载必须等待，预同步仍可取得在途快照。
+  新生成、脏、继承或未确认的区块需写回，已有中心基线的干净区块只发释放。
 - **原子写回释放**：服务端对同一 ChunkKey 的实时上行、退出写入与最终释放共用分片锁；
   CHUNK_RELEASE 在锁内严格执行“先查 `releaseId` 回执 → 最终 NBT 写回并 flush → 单条 WAL
   同时建立成功回执并删除 ownership → 解锁”。正 ACK 丢失或服务端重启后，相同操作直接
   重放原 ACK，不再次写 NBT，也不会因 ownership 已删除而永久卡住预卸载。迟到实时上传
   只能先于最终写回完成，或在释放后因所有权消失而被拒绝，不能覆盖最终态。
-- **回执回收**：客户端收到正释放 ACK 后立即完成 save dependency、允许本地卸载；随后在
+- **回执回收**：客户端收到正释放 ACK 后清理旧上传状态，允许该坐标再次申请。随后在
   后台可靠重试 `CHUNK_RELEASE_RECEIPT_CONFIRM(29)`。确认不增加卸载 RTT；服务端在内存删除
   回执并随周期 checkpoint 批量落盘，避免每次卸载增加第二次 fsync。服务端在释放请求进入
   IO 队列前按 `releaseId` 计数；即使 confirmation 已到达，也必须等该 ID 的所有已接收请求

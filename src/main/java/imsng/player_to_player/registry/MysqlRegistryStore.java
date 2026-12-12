@@ -38,7 +38,7 @@ public final class MysqlRegistryStore implements RegistryStore {
 
     /** 占用表：主键 (dimension, x, z) 保证同区块单占用与幂等覆盖。 */
     private static final String DDL = """
-            CREATE TABLE IF NOT EXISTS p2p_chunk_claims (
+            CREATE TABLE IF NOT EXISTS %s (
               dimension  VARCHAR(128) NOT NULL,
               x          INT NOT NULL,
               z          INT NOT NULL,
@@ -50,11 +50,19 @@ public final class MysqlRegistryStore implements RegistryStore {
     private final String jdbcUrl;
     private final String username;
     private final String password;
+    private final String table;
 
-    private MysqlRegistryStore(String jdbcUrl, String username, String password) {
+    private MysqlRegistryStore(String jdbcUrl, String username, String password, UUID namespace) {
         this.jdbcUrl = jdbcUrl;
         this.username = username;
         this.password = password;
+        this.table = tableName(namespace);
+    }
+
+    /** 表名仅使用内部 UUID 的固定十六进制表示，旧实例保留原表及其数据。 */
+    static String tableName(UUID namespace) {
+        return namespace == null ? "p2p_chunk_claims"
+                : "p2p_chunk_claims_" + namespace.toString().replace("-", "");
     }
 
     /**
@@ -64,13 +72,17 @@ public final class MysqlRegistryStore implements RegistryStore {
      * @throws SQLException 驱动缺失（"No suitable driver"）或连接/建表失败
      */
     public static MysqlRegistryStore connect(GlobalConfig.MysqlConfig config) throws SQLException {
+        return connect(config, null);
+    }
+
+    public static MysqlRegistryStore connect(GlobalConfig.MysqlConfig config, UUID namespace) throws SQLException {
         String url = config.jdbcUrl == null ? "" : config.jdbcUrl.trim();
         if (url.isEmpty()) {
             throw new SQLException("mysql.jdbcUrl 未配置");
         }
-        MysqlRegistryStore store = new MysqlRegistryStore(url, config.username, config.password);
+        MysqlRegistryStore store = new MysqlRegistryStore(url, config.username, config.password, namespace);
         try (Connection conn = store.open(); Statement st = conn.createStatement()) {
-            st.execute(DDL);
+            st.execute(DDL.formatted(store.table));
         }
         return store;
     }
@@ -84,7 +96,7 @@ public final class MysqlRegistryStore implements RegistryStore {
         Map<ChunkKey, UUID> result = new HashMap<>();
         try (Connection conn = open();
              PreparedStatement ps = conn.prepareStatement(
-                     "SELECT dimension, x, z, group_id FROM p2p_chunk_claims");
+                     "SELECT dimension, x, z, group_id FROM " + table);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
                 try {
@@ -106,10 +118,10 @@ public final class MysqlRegistryStore implements RegistryStore {
             conn.setAutoCommit(false); // 清空 + 重写必须原子，中途崩溃不能留半份快照
             try {
                 try (Statement clear = conn.createStatement()) {
-                    clear.executeUpdate("DELETE FROM p2p_chunk_claims");
+                    clear.executeUpdate("DELETE FROM " + table);
                 }
                 try (PreparedStatement insert = conn.prepareStatement(
-                        "INSERT INTO p2p_chunk_claims (dimension, x, z, group_id, claimed_at)"
+                        "INSERT INTO " + table + " (dimension, x, z, group_id, claimed_at)"
                                 + " VALUES (?, ?, ?, ?, ?)")) {
                     long now = System.currentTimeMillis();
                     for (Map.Entry<ChunkKey, UUID> e : snapshot.entrySet()) {

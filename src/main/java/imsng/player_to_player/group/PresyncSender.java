@@ -3,6 +3,7 @@ package imsng.player_to_player.group;
 import imsng.player_to_player.p2p.ReliableChannel;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
+import imsng.player_to_player.util.Sha256;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -36,7 +37,7 @@ import java.util.function.Consumer;
  *   <li><b>快照</b>：遍历本组占用区块，在<b>服务器主线程</b>按个数与时间预算
  *       分批序列化（NBT 生成后仅只读使用），gzip 与发送在后台工作线程。
  *       一批消费完再申请下一批，避免每块都独立排队或全量 NBT 同时驻留内存；
- *       单块序列化不可中断，时间预算是软上限。玩家数据一并快照；</li>
+ *       单块序列化不可中断，时间预算是软上限。玩家数据仅在冻结后传输；</li>
  *   <li><b>追赶</b>：SNAPSHOT_DONE / ACK_SNAPSHOT 握手后循环发送积累的增量，
  *       直至增量队列吃空（B 已接近同步）；</li>
  *   <li><b>切换尾部</b>：{@link GroupRuntime#setTickFrozen 冻结} A 的后续世界演算
@@ -73,6 +74,9 @@ public final class PresyncSender {
 
     /** 增量队列：分接器捕获的快照后写盘（主线程写，io 线程锁内摘取）。 */
     private final LinkedHashMap<ChunkKey, CompoundTag> deltas = new LinkedHashMap<>();
+    /** 只缓存本流最后一次实发的内容指纹，不跨会话复用，不能跳过 A→B→A 的最后一次 A。 */
+    private final Map<String, SentChunk> sent = new LinkedHashMap<>();
+    private record SentChunk(String digest, Long lastUpdate) { }
 
     /** 挂在分接器上的消费者（结束时摘除）。 */
     private final BiConsumer<ChunkKey, CompoundTag> tap = (key, tag) -> {
@@ -109,7 +113,7 @@ public final class PresyncSender {
         try {
             progress.accept("presync_started");
 
-            // ---- 1. 快照：占用区块 + 玩家数据 ----
+            // ---- 1. 快照：占用区块。玩家状态只发送冻结后的最终版本 ----
             Set<ChunkKey> snapshot = source.claimedChunks();
             LOGGER.info("预同步 {} 快照开始: {} 个区块", label, snapshot.size());
             SnapshotTiming snapshotTiming = new SnapshotTiming();
@@ -138,7 +142,6 @@ public final class PresyncSender {
                 // 延续现有未加载区块的服务端拉取路径；分项日志显式记下未实发数量，
                 // 不能把“占用区块数”误认为“完整世界状态已成功迁移的数量”。
             }
-            sendPlayerData(out, snapshotTiming);
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_SNAPSHOT_DONE);
             timing.mark("snapshot_sent");
             LOGGER.info("预同步 {} 快照发送分项: batches={} chunks={} skipped={} players={} gzip_bytes={}"
@@ -180,6 +183,10 @@ public final class PresyncSender {
             // 冻结是实例校验后的 volatile 控制标志，可直接设置；不把置位排进可超时
             // 队列，避免“等待已取消，迟到任务却又把世界冻结”的竞态。世界读取仍走主线程。
             source.setFrozen(true);
+            // 玩家背包的游标、合成格和打开的工作台不是普通 playerdata 的一部分。
+            // 在读取任何最终态之前用主线程验证，避免提交后丢失或重复物品。
+            CompletableFuture.runAsync(source::validateFrozen, source.executor())
+                    .get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             // 不能调用 saveAllChunks(true)：它等待 holder.chunkToSave，其中含等待
             // 他组归属的加载链；只有 COMMIT 才能解开该链，COMMIT 又在尾部之后。
             // 先发送旧存盘事件，再重采集内存最终态，避免旧 NBT 覆盖未保存修改。
@@ -191,12 +198,13 @@ public final class PresyncSender {
             SnapshotTiming tailTiming = new SnapshotTiming();
             sendFinalChunks(out, tailTiming);
             timing.mark("final_chunks_captured");
-            sendPlayerData(out, null); // 玩家最终态（位置/背包）也在尾部重发一次
+            sendPlayerData(out, null);
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_TAIL_DONE);
             awaitAck(in, PresyncProtocol.TYPE_ACK_TAIL);
             timing.finish("tail_ack");
-            LOGGER.info("预同步 {} 切换完成: 历史增量 {} / 最终完整区块 {}，冻结窗口 {} ms",
-                    label, tail.size(), tailTiming.chunks, (System.nanoTime() - freezeStart) / 1_000_000);
+            LOGGER.info("预同步 {} 切换完成: 历史增量 {} / 完整区块 {} / 复用已有内容 {}，冻结窗口 {} ms",
+                    label, tail.size(), tailTiming.chunks, tailTiming.reused,
+                    (System.nanoTime() - freezeStart) / 1_000_000);
             // 成功路径不解冻：A 即将关停集成服务端，冻结状态随 detach 一起清除
         } catch (Exception e) {
             timing.finish("failed");
@@ -283,15 +291,40 @@ public final class PresyncSender {
     private void compressAndWrite(DataOutputStream out, byte type, String key, CompoundTag tag,
                                   SnapshotTiming timing) throws IOException {
         long started = System.nanoTime();
-        byte[] gzip = ChunkUploadService.compress(tag);
+        boolean chunk = type == PresyncProtocol.TYPE_CHUNK;
+        Long stamp = null;
+        CompoundTag content = tag;
+        if (chunk && tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
+            // 原版每次序列化都会重写 LastUpdate。只拆这个字段，计划刻、方块实体等
+            // 其余任何字段的变化仍按整块发送。浅复制根节点避免修改存盘线程共享的标签。
+            stamp = tag.getLong("LastUpdate");
+            content = new CompoundTag();
+            for (String field : tag.getAllKeys()) {
+                if (!field.equals("LastUpdate")) content.put(field, tag.get(field));
+            }
+        }
+        byte[] gzip = ChunkUploadService.compress(content);
         if (timing != null) {
             timing.compressNanos += System.nanoTime() - started;
         }
         if (gzip == null) {
             throw new IOException("预同步 NBT 压缩失败: " + key);
         }
+        SentChunk current = chunk ? new SentChunk(Sha256.hex(gzip), stamp) : null;
+        SentChunk previous = sent.get(key);
+        if (chunk && previous != null && previous.digest.equals(current.digest)
+                && (stamp != null || previous.lastUpdate == null)) {
+            if (!current.equals(previous)) {
+                PresyncProtocol.writeStampedChunk(out, key, stamp, null);
+                sent.put(key, current);
+            }
+            if (timing != null) timing.reused++;
+            return;
+        }
         started = System.nanoTime();
-        PresyncProtocol.writeRecord(out, type, key, gzip);
+        if (stamp != null) PresyncProtocol.writeStampedChunk(out, key, stamp, gzip);
+        else PresyncProtocol.writeRecord(out, type, key, gzip);
+        if (chunk) sent.put(key, current);
         if (timing != null) {
             timing.writeNanos += System.nanoTime() - started;
             timing.compressedBytes += gzip.length;
@@ -310,6 +343,7 @@ public final class PresyncSender {
     private static final class SnapshotTiming {
         private int batches;
         private int chunks;
+        private int reused;
         private int players;
         private long queueNanos;
         private long captureNanos;
@@ -353,12 +387,15 @@ public final class PresyncSender {
         CompoundTag captureChunk(ChunkKey key);
         Map<String, CompoundTag> capturePlayers();
         void setFrozen(boolean frozen);
+        default void validateFrozen() { }
     }
 
     private record MinecraftSnapshotSource(MinecraftServer server, ChunkClaimClient claims)
             implements SnapshotSource {
         public Executor executor() { return GroupControlTasks.executor(server); }
-        public Set<ChunkKey> claimedChunks() { return claims.claimedSnapshot(); }
+        public Set<ChunkKey> claimedChunks() {
+            return PresyncStore.includeUnconsumed(claims.claimedSnapshot());
+        }
 
         private void requireCurrent() {
             if (!server.isSameThread() || GroupRuntime.server() != server
@@ -369,7 +406,14 @@ public final class PresyncSender {
 
         public CompoundTag captureChunk(ChunkKey key) {
             requireCurrent();
+            CompoundTag inherited = PresyncStore.unconsumed(key);
+            if (inherited != null) return inherited;
             if (!claims.isClaimed(key)) return null;
+            var releases = GroupRuntime.preUnloads();
+            if (releases != null) {
+                CompoundTag unloading = releases.snapshotForTransfer(key);
+                if (unloading != null) return unloading;
+            }
             for (ServerLevel level : server.getAllLevels()) {
                 if (!level.dimension().location().toString().equals(key.dimension())) continue;
                 LevelChunk chunk = level.getChunkSource().getChunkNow(key.x(), key.z());
@@ -389,13 +433,30 @@ public final class PresyncSender {
                     }
                 }
                 // 不读取正在 worldgen 线程修改的 ProtoChunk，也不请求加载任何新块。
-                return chunk == null ? null : ChunkSerializer.write(level, chunk);
+                if (chunk != null) return ChunkSerializer.write(level, chunk);
+                // 刚交给升级/加载链的继承区块尚无可访问的 FULL holder，此处只取未确认版本。
+                ChunkUploadService uploads = GroupRuntime.uploads();
+                return uploads == null ? null : uploads.latestUnacknowledged(key);
             }
             throw new IllegalStateException("预同步区块维度不存在: " + key.dimension());
         }
 
-        public Map<String, CompoundTag> capturePlayers() {
+        public void validateFrozen() {
             requireCurrent();
+            if (!GroupRuntime.isTickFrozen()) throw new IllegalStateException("预同步冻结已解除");
+            for (var player : server.getPlayerList().getPlayers()) {
+                // 任意模组菜单的临时槽语义未知。直接强制关闭可能让满背包中的物品落地，
+                // 而实体尚未纳入区块 NBT，因此保留菜单，等玩家完成交互再重新发起合并。
+                if (player.containerMenu != player.inventoryMenu
+                        || !player.inventoryMenu.getCarried().isEmpty()
+                        || !player.inventoryMenu.getCraftSlots().isEmpty()) {
+                    throw new IllegalStateException("玩家仍有未结算的容器或合成操作: " + player.getUUID());
+                }
+            }
+        }
+
+        public Map<String, CompoundTag> capturePlayers() {
+            validateFrozen();
             Map<String, CompoundTag> players = new LinkedHashMap<>();
             for (var player : server.getPlayerList().getPlayers()) {
                 players.put(player.getUUID().toString(), player.saveWithoutId(new CompoundTag()));

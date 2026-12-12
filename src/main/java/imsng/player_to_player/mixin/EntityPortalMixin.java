@@ -3,7 +3,7 @@ package imsng.player_to_player.mixin;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.PortalPreloader;
 import net.minecraft.core.BlockPos;
-import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -20,19 +20,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 借等待窗口先跑起来。不取消原版逻辑（探测纯旁路）；跨维度加载的正确性
  * 本就由区块申请门控保证，此处只负责规范要求的"提前"。
  * <p>
- * 门控顺序：先 instanceof ServerPlayer（滤掉客户端逻辑侧与非玩家实体，纳秒级），
- * 再 isManagedLevel（一次 volatile 读）；限速（5s/人）在 PortalPreloader 内。
+ * 仅在受管服务端维度探测。物品和矿车也可能跨维度，按落点合并重复探测。
  */
 @Mixin(Entity.class)
 public abstract class EntityPortalMixin {
 
-    /** 玩家站进下界传送门：目的维度落点提前探测（每 tick 触发，下游限速）。 */
+    /** 实体站进下界传送门：目的维度落点提前探测（每 tick 触发，下游限速）。 */
     @Inject(method = "handleInsidePortal(Lnet/minecraft/core/BlockPos;)V", at = @At("HEAD"))
     private void p2p$portalPreload(BlockPos portalPos, CallbackInfo ci) {
         Entity self = (Entity) (Object) this;
-        if (self instanceof ServerPlayer player
-                && GroupRuntime.isManagedLevel(player.serverLevel())) {
-            PortalPreloader.onPlayerInPortal(player);
+        if (self.level() instanceof ServerLevel from && GroupRuntime.isManagedLevel(from)
+                && !self.isOnPortalCooldown() && self.canChangeDimensions()) {
+            PortalPreloader.onEntityInPortal(self, from);
         }
     }
 }

@@ -536,7 +536,11 @@ public final class ChunkClaimClient {
             boolean validReply = failure == null && reply != null
                     && reply.type() == MessageType.CHUNK_CLAIM_RESPONSE;
             if (validReply && JsonUtil.getBoolean(reply.json(), "granted", false)) {
-                boolean hasServerData = JsonUtil.getBoolean(reply.json(), "hasServerData", false);
+                // 缺少探测结果时走实际读取，绝不默认为可重新生成。
+                boolean hasServerData = !reply.json().has("hasServerData")
+                        || !reply.json().get("hasServerData").isJsonPrimitive()
+                        || !reply.json().getAsJsonPrimitive("hasServerData").isBoolean()
+                        || reply.json().get("hasServerData").getAsBoolean();
                 serverDataKnown.put(key, hasServerData);
                 claimed.add(key);
                 denials.remove(key);
@@ -676,6 +680,8 @@ public final class ChunkClaimClient {
             }
             CompoundTag staged = PresyncStore.take(key);
             if (staged != null) {
+                // 中心已有的可能是合并前旧版本。接管后即使地形没有再次变脏也要交回最终态。
+                serverDataKnown.replace(key, false);
                 return CompletableFuture.completedFuture(Optional.of(staged));
             }
             pendingFetches.put(future, key);
@@ -721,7 +727,11 @@ public final class ChunkClaimClient {
                     }
                     if (resp != null && resp.type() == MessageType.CHUNK_DATA) {
                         try {
-                            if (!JsonUtil.getBoolean(resp.json(), "exists", false)) {
+                            if (!resp.json().has("exists") || !resp.json().get("exists").isJsonPrimitive()
+                                    || !resp.json().getAsJsonPrimitive("exists").isBoolean()) {
+                                throw new IllegalStateException("中心未明确返回区块存在性");
+                            }
+                            if (!resp.json().get("exists").getAsBoolean()) {
                                 completeFetch(future, Optional.empty()); // 服务端确认无数据 → 种子生成
                                 return;
                             }
@@ -749,8 +759,16 @@ public final class ChunkClaimClient {
         synchronized (lifecycleLock) {
             if (transferred) future.completeExceptionally(new ChunkLoadRetiredException());
             else if (shutdown) future.completeExceptionally(new IllegalStateException("组运行时已关停"));
-            else if (!pendingFetches.containsKey(future)) future.completeExceptionally(splitLoadCancelled());
-            else future.complete(result);
+            else {
+                ChunkKey key = pendingFetches.get(future);
+                if (key == null) {
+                    future.completeExceptionally(splitLoadCancelled());
+                    return;
+                }
+                // 实际读取可能纠正 region 提示。先撤销乐观基线，再开放生成和卸载。
+                if (result.isEmpty()) serverDataKnown.replace(key, false);
+                future.complete(result);
+            }
         }
     }
 

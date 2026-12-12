@@ -4,11 +4,14 @@ import imsng.player_to_player.p2p.P2PTransport;
 import imsng.player_to_player.p2p.ReliableChannel;
 import imsng.player_to_player.registry.ChunkKey;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.ListTag;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -40,7 +43,7 @@ class PresyncSenderTest {
         world.chunks.put(loaded, tag(loaded, 1));
         world.chunks.put(unknown, null); // 已获准但尚未生成；没有可读取的世界对象。
         try (Pair pair = new Pair()) {
-            var received = receive(pair);
+            var received = receive(pair, world);
             PresyncSender sender = new PresyncSender(pair.a, world, "tail-test", phase -> {
                 if (phase.equals("snapshot_done")) {
                     world.chunks.put(loaded, tag(loaded, 2));
@@ -52,7 +55,17 @@ class PresyncSenderTest {
                 }
             });
             sender.run();
-            received.get(5, TimeUnit.SECONDS);
+            var receiver = received.get(5, TimeUnit.SECONDS);
+            var waiting = PresyncStore.awaitPublication(loaded);
+            var login = receiver.awaitPlayer(UUID.fromString(world.playerId));
+            assertFalse(waiting.isDone());
+            assertFalse(login.isDone());
+            assertTrue(receiver.awaitPlayer(UUID.randomUUID()).isDone());
+            assertNull(PresyncStore.take(loaded));
+            assertFalse(Files.exists(players.resolve(world.playerId + ".dat")));
+            receiver.commit(Set.of(loaded, newlyLoaded, unknown));
+            waiting.join();
+            login.join();
 
             assertTrue(world.frozen, "成功后保持冻结，直到权威 COMMIT/ABORT");
             assertEquals(2, PresyncStore.take(loaded).getInt("revision"));
@@ -65,10 +78,12 @@ class PresyncSenderTest {
     @Test
     void unloadAfterInitialSnapshotStillSendsTheLastSavedRevision() throws Exception {
         ChunkKey key = new ChunkKey("minecraft:overworld", 4, 5);
+        ChunkKey occupied = new ChunkKey("minecraft:overworld", -1, -2);
         TestWorld world = new TestWorld();
         world.chunks.put(key, tag(key, 1));
+        world.chunks.put(occupied, tag(occupied, 1));
         try (Pair pair = new Pair()) {
-            var received = receive(pair);
+            var received = receive(pair, world);
             PresyncSender sender = new PresyncSender(pair.a, world, "unload-tail", phase -> {
                 if (phase.equals("snapshot_done")) {
                     // A 在初始快照后保存 v2 并释放该块；B 仍暂存 v1，必须得到最后更新。
@@ -77,8 +92,67 @@ class PresyncSenderTest {
                 }
             });
             sender.run();
-            received.get(5, TimeUnit.SECONDS);
+            received.get(5, TimeUnit.SECONDS).commit(Set.of(key, occupied));
             assertEquals(2, PresyncStore.take(key).getInt("revision"));
+        }
+    }
+
+    @Test
+    void abortDoesNotOverwritePlayerOrClearPreviousUnconsumedHandoff() throws Exception {
+        TestWorld world = new TestWorld();
+        Path official = players.resolve(world.playerId + ".dat");
+        Files.writeString(official, "existing");
+        ChunkKey previous = new ChunkKey("minecraft:overworld", 11, 12);
+        ChunkKey key = new ChunkKey("minecraft:overworld", -1, -5);
+        PresyncStore.put(previous, tag(previous, 71));
+        world.chunks.put(key, tag(key, 4));
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            new PresyncSender(pair.a, world, "abort-after-ack", phase -> { }).run();
+            var receiver = received.get(5, TimeUnit.SECONDS);
+            assertEquals("existing", Files.readString(official));
+            var login = receiver.awaitPlayer(UUID.fromString(world.playerId));
+            var claim = PresyncStore.awaitPublication(key);
+            receiver.cancel();
+            receiver.cancel();
+            assertThrows(java.io.IOException.class, () -> receiver.commit(Set.of(key)));
+            assertTrue(login.isCompletedExceptionally());
+            claim.join();
+            assertEquals("existing", Files.readString(official));
+            try (var files = Files.list(players)) {
+                assertEquals(java.util.List.of(official), files.toList());
+            }
+            assertNull(PresyncStore.take(key));
+            assertEquals(Set.of(previous), PresyncStore.includeUnconsumed(Set.of()));
+            PresyncStore.unconsumed(previous).putInt("revision", 99);
+            assertEquals(71, PresyncStore.take(previous).getInt("revision"));
+        }
+    }
+
+    @Test
+    void timeOnlyTailRestoresFinalTimestampAndDropsReleasedChunk() throws Exception {
+        TestWorld world = new TestWorld();
+        ChunkKey key = new ChunkKey("minecraft:overworld", -9, -6);
+        ChunkKey released = new ChunkKey("minecraft:overworld", 5, 3);
+        CompoundTag before = tag(key, 10);
+        before.putLong("LastUpdate", 700);
+        world.chunks.put(key, before);
+        world.chunks.put(released, tag(released, 7));
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            new PresyncSender(pair.a, world, "time-only", phase -> {
+                if ("snapshot_done".equals(phase)) {
+                    var after = before.copy();
+                    after.putLong("LastUpdate", 712);
+                    world.chunks.put(key, after);
+                    world.chunks.remove(released);
+                }
+            }).run();
+            received.get(5, TimeUnit.SECONDS).commit(Set.of(key));
+            assertEquals(700, before.getLong("LastUpdate"), "不能改动原存盘线程的 NBT");
+            assertNull(PresyncStore.take(released));
+            assertEquals(Set.of(key), PresyncStore.includeUnconsumed(Set.of()));
+            assertEquals(712, PresyncStore.take(key).getLong("LastUpdate"));
         }
     }
 
@@ -89,7 +163,7 @@ class PresyncSenderTest {
         world.chunks.put(key, tag(key, 1));
         world.failFrozenCapture = true;
         try (Pair pair = new Pair()) {
-            var received = receive(pair);
+            var received = receive(pair, world);
             PresyncSender sender = new PresyncSender(pair.a, world, "failed-tail", ignored -> { });
             assertThrows(Exception.class, sender::run);
             assertFalse(world.frozen, "提交前失败须恢复原组");
@@ -99,10 +173,13 @@ class PresyncSenderTest {
         }
     }
 
-    private CompletableFuture<Void> receive(Pair pair) {
-        return CompletableFuture.runAsync(() -> {
+    private CompletableFuture<PresyncReceiver> receive(Pair pair, TestWorld world) {
+        return CompletableFuture.supplyAsync(() -> {
             try {
-                new PresyncReceiver(pair.b, players, "receiver", ignored -> { }).run();
+                var receiver = new PresyncReceiver(pair.b, players, "receiver",
+                        Set.of(UUID.fromString(world.playerId)), ignored -> { });
+                receiver.run();
+                return receiver;
             } catch (Exception error) {
                 throw new CompletionException(error);
             }
@@ -128,7 +205,19 @@ class PresyncSenderTest {
             if (frozen && failFrozenCapture) throw new IllegalStateException("模拟最终序列化失败");
             return chunks.get(key);
         }
-        public Map<String, CompoundTag> capturePlayers() { return Map.of(playerId, new CompoundTag()); }
+        public Map<String, CompoundTag> capturePlayers() {
+            ChunkKey occupied = chunks.entrySet().stream().filter(entry -> entry.getValue() != null)
+                    .findFirst().orElseThrow().getKey();
+            CompoundTag tag = new CompoundTag();
+            tag.putUUID("UUID", UUID.fromString(playerId));
+            tag.putString("Dimension", occupied.dimension());
+            ListTag pos = new ListTag();
+            pos.add(DoubleTag.valueOf(occupied.x() * 16 + 15.75));
+            pos.add(DoubleTag.valueOf(65));
+            pos.add(DoubleTag.valueOf(occupied.z() * 16 + 15.75));
+            tag.put("Pos", pos);
+            return Map.of(playerId, tag);
+        }
         public void setFrozen(boolean value) { frozen = value; }
     }
 
