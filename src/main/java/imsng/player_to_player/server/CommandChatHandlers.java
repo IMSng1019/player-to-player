@@ -248,6 +248,9 @@ public final class CommandChatHandlers {
         if (plan.kind() == ConsoleCommandRouting.Kind.REJECT) {
             return CompletableFuture.completedFuture("P2P 指令未执行: " + plan.message());
         }
+        if (plan.teleport() != null) {
+            return forwardTeleport(plan.teleport(), source.getTextName(), FORWARD_PERMISSION_CAP, null);
+        }
         if (plan.command().length() > MAX_COMMAND_LENGTH) {
             return CompletableFuture.completedFuture("P2P 指令展开后过长，未执行");
         }
@@ -387,7 +390,8 @@ public final class CommandChatHandlers {
             if (teleport.rejection() != null) {
                 replyMessage(conn, msg, teleport.rejection());
             } else {
-                forwardTeleport(conn, msg, teleport, playerName, realPermission);
+                forwardTeleport(teleport, playerName, realPermission, conn)
+                        .thenAccept(text -> replyMessage(conn, msg, text));
             }
             return;
         }
@@ -429,18 +433,10 @@ public final class CommandChatHandlers {
      * 回执在真正移动玩家前已经写“已传送”，本路径避免把排队或执行失败当成功。
      * 规划时已结算执行源位置、朝向和目标身份，所以接收端使用无实体虚拟源即可。
      */
-    private void forwardTeleport(ControlConnection conn, ControlMessage msg,
-                                 TeleportCommandRouting.Plan plan, String sourceName,
-                                 int permission) {
-        UUID primary = groups.primaryOf(plan.groupId());
-        ControlConnection target = primary == null ? null : HelloHandler.connectionOf(primary);
-        if (target == null || !target.isOpen() || !ConnectionIdentity.supportsCommandRouting(primary)) {
-            replyMessage(conn, msg, "被传送玩家所在组当前不可执行指令，未执行");
-            return;
-        }
+    private CompletableFuture<String> forwardTeleport(TeleportCommandRouting.Plan plan, String sourceName,
+                                                       int permission, ControlConnection origin) {
         if (plan.command().length() > MAX_COMMAND_LENGTH) {
-            replyMessage(conn, msg, "传送指令展开后过长，未执行");
-            return;
+            return CompletableFuture.completedFuture("传送指令展开后过长，未执行");
         }
         JsonObject forward = new JsonObject();
         forward.addProperty("execute", true);
@@ -449,19 +445,28 @@ public final class CommandChatHandlers {
         forward.addProperty("permissionLevel", Math.min(FORWARD_PERMISSION_CAP, permission));
         forward.addProperty("origin", false);
         forward.addProperty("dimension", plan.dimension());
-        CommandAggregator aggregator = new CommandAggregator(1,
-                text -> replyMessage(conn, msg, text));
+        if (plan.destination() != null) {
+            forward.addProperty("teleportChunk", plan.destination().asString());
+            forward.addProperty("teleportPlayer", plan.playerId().toString());
+        }
+        // 合并时物理控制连接保持，玩家的所属组以及运行该组的 worker 可能改变。
+        // 目标玩家重登后必须取消旧指令，避免把上次登录的传送意图带到下一次会话。
+        ControlConnection session = HelloHandler.connectionOf(plan.playerId());
         LOGGER.info("TP 指令下放: /{} -> 组 {}", plan.command(), plan.groupId());
-        target.request(ControlMessage.of(MessageType.COMMAND_RELAY, forward))
-                .whenComplete((reply, error) -> {
-                    boolean executed = error == null && reply != null
-                            && reply.type() == MessageType.COMMAND_RELAY
-                            && JsonUtil.getBoolean(reply.json(), "executed", false);
-                    String text = error != null ? "传送执行组未在规定时间内应答，执行结果未确认"
-                            : reply == null ? "传送执行组没有返回结果"
-                            : JsonUtil.getString(reply.json(), "message", "");
-                    aggregator.record(false, executed, text);
-                });
+        return TeleportDispatch.send(() -> {
+            UUID group = groups.groupOf(plan.playerId());
+            UUID primary = group == null ? null : groups.primaryOf(group);
+            ControlConnection target = primary == null ? null : HelloHandler.connectionOf(primary);
+            if (session == null || !session.isOpen() || session != HelloHandler.connectionOf(plan.playerId())
+                    || (origin != null && !origin.isOpen()) || target == null || !target.isOpen()
+                    || !ConnectionIdentity.supportsCommandRouting(primary)) {
+                JsonObject failure = new JsonObject();
+                failure.addProperty("message", "传送会话已失效或组当前不可执行指令，未执行");
+                return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ERROR, failure));
+            }
+            // 每次 RPC 会写入独立请求编号，不能共用上一条消息的 JSON。
+            return target.request(ControlMessage.of(MessageType.COMMAND_RELAY, forward.deepCopy()));
+        });
     }
 
     /**

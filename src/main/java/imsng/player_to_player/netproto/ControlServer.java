@@ -62,11 +62,15 @@ public final class ControlServer implements HandlerRegistry {
     private volatile boolean started;
 
     /**
+     * 中心和中转共用本进程的监听地址。可用 {@code -Dp2p.bindAddress=127.0.0.1}
+     * 限制到本机，供多实例和限速转发使用。未设置时保持原来的全网卡监听。
+     * 显式传入地址的计算进程 IPC 不受这个选项影响。
+     *
      * @param port 监听端口（服务端控制面 {@code GlobalConfig.controlPort}，
      *             中转面 {@code GlobalConfig.relayPort}）
      */
     public ControlServer(int port) {
-        this(null, port);
+        this(System.getProperty("p2p.bindAddress"), port);
     }
 
     public ControlServer(String bindAddress, int port) {

@@ -18,17 +18,21 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 /**
  * 指令全量上链的客户端半边（规范"服务器的指令处理"；口径见
@@ -68,6 +72,10 @@ public final class CommandRelayClient {
 
     /** 转发执行的权限钳制（与服务端 FORWARD_PERMISSION_CAP 口径一致）。 */
     private static final int FORWARD_PERMISSION_CAP = 2;
+
+    /** 每次有效重询刷新同一列的票。中心取消、超时或改投新组后，旧组不再续票。 */
+    private static final TicketType<ChunkPos> TELEPORT_LOADING = TicketType.create(
+            "player_to_player:teleport_loading", Comparator.comparingLong((ChunkPos p) -> p.toLong()), 40);
 
     /** 令牌桶容量（突发额度）：连续敲几条指令不该被限速。 */
     private static final int TOKEN_BURST = 12;
@@ -381,8 +389,20 @@ public final class CommandRelayClient {
             }
             MinecraftServer server = GroupRuntime.server();
             String command = JsonUtil.getString(msg.json(), "command", "").trim();
-            if (server == null || command.isEmpty() || command.length() > MAX_COMMAND_LENGTH) {
+            if (command.isEmpty() || command.length() > MAX_COMMAND_LENGTH) {
                 reply(conn, msg, false, "指令不可执行");
+                return;
+            }
+            TeleportTarget target;
+            try {
+                target = TeleportTarget.parse(msg.json());
+            } catch (IllegalArgumentException malformed) {
+                reply(conn, msg, false, "传送玩家或目标区块无效");
+                return;
+            }
+            if (server == null) {
+                if (target != null) conn.send(pendingTeleport(msg));
+                else reply(conn, msg, false, "指令不可执行");
                 return;
             }
             boolean origin = JsonUtil.getBoolean(msg.json(), "origin", false);
@@ -393,7 +413,7 @@ public final class CommandRelayClient {
             int permission = Math.max(0, Math.min(FORWARD_PERMISSION_CAP,
                     JsonUtil.getInt(msg.json(), "permissionLevel", 0)));
             server.execute(() -> execute(server, conn, msg, command, origin,
-                    sourceUuid, sourceName, dimension, permission));
+                    sourceUuid, sourceName, dimension, permission, target));
         });
     }
 
@@ -401,7 +421,30 @@ public final class CommandRelayClient {
     private static void execute(MinecraftServer server, ControlConnection conn,
                                 ControlMessage msg, String command, boolean origin,
                                 UUID sourceUuid, String sourceName, String dimension,
-                                int permission) {
+                                int permission, TeleportTarget target) {
+        if (target != null) {
+            ChunkKey key = target.chunk();
+            ServerLevel level = resolveLevel(server, key.dimension());
+            if (level == null) {
+                reply(conn, msg, false, "目标维度不存在，未执行传送");
+                return;
+            }
+            ChunkClaimClient claims = GroupRuntime.claims();
+            var source = level.getChunkSource();
+            boolean active = GroupRuntime.isManagedServer(server) && !GroupRuntime.isExitDraining()
+                    && GroupRuntime.canSimulate() && claims != null;
+            if (!prepareTeleport(active, server.getPlayerList().getPlayer(target.player()) != null,
+                    () -> claims.isClaimed(key), () -> source.getChunkNow(key.x(), key.z()) != null,
+                    () -> {
+                        // 仅申请目标列 FULL。原生异步加载会按需触发认领和合并，
+                        // 不用同步 getChunk 卡住主线程，也不提前改变玩家位置。
+                        ChunkPos pos = new ChunkPos(key.x(), key.z());
+                        source.addRegionTicket(TELEPORT_LOADING, pos, 0, pos);
+                    })) {
+                conn.send(pendingTeleport(msg));
+                return;
+            }
+        }
         if (GroupRuntime.isExitDraining()) {
             // 退出事务冻结期：本组的认领会被注册表直接拒绝（exitFrozenGroups），
             // 执行指令只会撞上"门控无限重试"的忙等面 —— 干净跳过并说明
@@ -486,6 +529,43 @@ public final class CommandRelayClient {
             return null; // 尚未接入 claim 客户端：由服务端预检负责（不应发生）
         }
         return CommandRouting.verifyOwnedChunks(keys, claims::isClaimed);
+    }
+
+    /** 只接受完整的中心落点提示。缺半边不能退回普通指令路径，否则会绕过加载检查。 */
+    record TeleportTarget(UUID player, ChunkKey chunk) {
+        static TeleportTarget parse(JsonObject json) {
+            if (!json.has("teleportChunk") && !json.has("teleportPlayer")) return null;
+            String raw = JsonUtil.getString(json, "teleportChunk", "");
+            String id = JsonUtil.getString(json, "teleportPlayer", "");
+            ChunkKey key = ChunkKey.parse(raw);
+            UUID player = UUID.fromString(id);
+            // 原版合法水平坐标为 [-30000000, 30000000)，负边界所在列仍有效。
+            if (!player.toString().equalsIgnoreCase(id) || !key.asString().equals(raw)
+                    || key.x() < -1_875_000 || key.x() >= 1_875_000
+                    || key.z() < -1_875_000 || key.z() >= 1_875_000
+                    || !key.dimension().equals(JsonUtil.getString(json, "dimension", ""))
+                    || ResourceLocation.tryParse(key.dimension()) == null) {
+                throw new IllegalArgumentException("非法传送目标");
+            }
+            return new TeleportTarget(player, key);
+        }
+    }
+
+    /** 切换期旧组不再为已转移的玩家制造需求，中心重询当前组。只有授权与 FULL 同时成立才能执行。 */
+    static boolean prepareTeleport(boolean active, boolean present, BooleanSupplier claimed,
+                                   BooleanSupplier full, Runnable ticket) {
+        if (!active || !present) return false;
+        if (claimed.getAsBoolean() && full.getAsBoolean()) return true;
+        ticket.run();
+        return false;
+    }
+
+    /** 仅在尚未调用原版命令时返回可重试状态，执行后即使失败也沿用普通终态回执。 */
+    static ControlMessage pendingTeleport(ControlMessage msg) {
+        JsonObject out = new JsonObject();
+        out.addProperty("executed", false);
+        out.addProperty("teleportPending", true);
+        return msg.reply(MessageType.COMMAND_RELAY, out, null);
     }
 
     /** 维度名 → ServerLevel；非法/不存在返回 null。 */

@@ -3,6 +3,7 @@ package imsng.player_to_player.server;
 import com.mojang.brigadier.ParseResults;
 import com.mojang.brigadier.context.CommandContextBuilder;
 import com.mojang.brigadier.context.ParsedArgument;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.PlayerTable;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.coordinates.Coordinates;
@@ -26,9 +27,11 @@ import java.util.function.Function;
  * 移动玩家，后续区块认领、预同步、合并仍由现有加载门控负责。</p>
  */
 final class TeleportCommandRouting {
-    record Plan(UUID groupId, String command, String dimension, String rejection) {
+    /** playerId 始终指被移动的玩家。只有落点已确定的计划才可提前检查目的区块的归属。 */
+    record Plan(UUID groupId, String command, String dimension, String rejection,
+                UUID playerId, ChunkKey destination) {
         static Plan reject(String message) {
-            return new Plan(null, null, null, message);
+            return new Plan(null, null, null, message, null, null);
         }
     }
 
@@ -94,7 +97,7 @@ final class TeleportCommandRouting {
             if (targetGroup.equals(destinationGroup)) {
                 // 同组仍让原版从当前实体读取位置、维度和朝向，不引入 1Hz 玩家表的延迟。
                 return new Plan(targetGroup, "teleport " + target.playerName() + " "
-                        + destination.playerName(), sourceDimension, null);
+                        + destination.playerName(), sourceDimension, null, target.playerId(), null);
             }
             Vec3 position = new Vec3(destination.x(), destination.y(), destination.z());
             if (!validPosition(position) || ResourceLocation.tryParse(destination.dimension()) == null) {
@@ -105,7 +108,8 @@ final class TeleportCommandRouting {
             // 明确给出绝对坐标，也不会让 execute in 的下界坐标缩放污染落点。
             String forwarded = "execute in " + destination.dimension() + " run teleport "
                     + target.playerName() + " " + position(position);
-            return new Plan(targetGroup, forwarded, destination.dimension(), null);
+            return new Plan(targetGroup, forwarded, destination.dimension(), null, target.playerId(),
+                    destinationChunk(destination.dimension(), position));
         }
         Vec3 position = ((Coordinates) location.getResult()).getPosition(source);
         if (!validPosition(position) || ResourceLocation.tryParse(sourceDimension) == null) {
@@ -123,7 +127,14 @@ final class TeleportCommandRouting {
             }
             forwarded += " " + number(angles.y) + " " + number(angles.x);
         }
-        return new Plan(targetGroup, forwarded, sourceDimension, null);
+        return new Plan(targetGroup, forwarded, sourceDimension, null, target.playerId(),
+                destinationChunk(sourceDimension, position));
+    }
+
+    /** 使用展开后指令的同一落点，先按原版向下取整。直接强转会把 -0.01 错算到区块 0。 */
+    private static ChunkKey destinationChunk(String dimension, Vec3 position) {
+        BlockPos block = BlockPos.containing(position);
+        return new ChunkKey(dimension, block.getX() >> 4, block.getZ() >> 4);
     }
 
     private static boolean validPosition(Vec3 position) {

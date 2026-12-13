@@ -1,6 +1,7 @@
 package imsng.player_to_player.server;
 
 import com.mojang.brigadier.CommandDispatcher;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.PlayerTable;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandBuildContext;
@@ -70,6 +71,8 @@ class TeleportCommandRoutingTest {
     void implicitPlayerDestinationResolvesDifferentGroupAndDimension() {
         var plan = plan("tp Bob");
         assertEquals(GROUP_A, plan.groupId());
+        assertEquals(ALICE, plan.playerId());
+        assertEquals(new ChunkKey(NETHER, 187, 250), plan.destination());
         assertEquals(NETHER, plan.dimension());
         assertEquals("execute in minecraft:the_nether run teleport Alice 3000.0 70.0 4000.0",
                 plan.command());
@@ -79,6 +82,8 @@ class TeleportCommandRoutingTest {
     void explicitMovedPlayerRunsOnTheirGroupEvenWhenSenderIsElsewhere() {
         var plan = plan("teleport Bob Alice");
         assertEquals(GROUP_B, plan.groupId());
+        assertEquals(BOB, plan.playerId());
+        assertEquals(new ChunkKey(OVERWORLD, 6, 12), plan.destination());
         assertEquals(OVERWORLD, plan.dimension());
         assertTrue(plan.command().startsWith("execute in minecraft:overworld run teleport Bob"));
         assertTrue(plan.command().endsWith("100.0 64.0 200.0"));
@@ -116,8 +121,23 @@ class TeleportCommandRoutingTest {
     }
 
     @Test
+    void crossGroupAndExplicitCoordinatesFloorNegativePositionsBeforeChunkConversion() {
+        // 远端档案的精确小数和 Brigadier 求出的坐标必须采用同一规则，避免预加载相邻错误区块。
+        var crossGroup = plan("tp Bob", -0.01, 70, -16.01);
+        assertEquals(new ChunkKey(NETHER, -1, -2), crossGroup.destination());
+        var explicit = plan("tp Bob -16.0 70 -0.1");
+        assertEquals(BOB, explicit.playerId());
+        assertEquals(new ChunkKey(OVERWORLD, -1, -1), explicit.destination());
+        var relative = plan("tp Bob ~-116.01 ~ ~-200.01");
+        assertEquals(new ChunkKey(OVERWORLD, -2, -1), relative.destination());
+    }
+
+    @Test
     void missingPlayersAndInvalidDestinationCoordinatesAreRejected() {
-        assertNotNull(plan("tp Missing Bob").rejection());
+        var rejected = plan("tp Missing Bob");
+        assertNotNull(rejected.rejection());
+        assertNull(rejected.playerId());
+        assertNull(rejected.destination());
         assertNotNull(plan("tp Alice Missing").rejection());
         assertNotNull(plan("tp Bob", Double.NaN, 70, 0).rejection());
         assertNotNull(plan("tp Bob", 30_000_001, 70, 0).rejection());

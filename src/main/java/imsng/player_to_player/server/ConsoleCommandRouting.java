@@ -19,7 +19,13 @@ final class ConsoleCommandRouting {
     enum Kind { LOCAL, FORWARD, REJECT }
 
     record Decision(Kind kind, UUID groupId, String command, String dimension,
-                    List<ChunkKey> ownedChunks, String message) {
+                    List<ChunkKey> ownedChunks, String message, TeleportCommandRouting.Plan teleport) {
+        /** 非传送决策与拒绝结果均不携带可执行的传送计划。 */
+        Decision(Kind kind, UUID groupId, String command, String dimension,
+                 List<ChunkKey> ownedChunks, String message) {
+            this(kind, groupId, command, dimension, ownedChunks, message, null);
+        }
+
         static Decision local() {
             return new Decision(Kind.LOCAL, null, null, null, List.of(), "");
         }
@@ -59,7 +65,7 @@ final class ConsoleCommandRouting {
         if (teleport != null) {
             return teleport.rejection() != null ? Decision.reject(teleport.rejection())
                     : new Decision(Kind.FORWARD, teleport.groupId(), teleport.command(),
-                            teleport.dimension(), List.of(), "");
+                            teleport.dimension(), List.of(), "", teleport);
         }
         String rawTarget = text(parse, "target");
         if (rawTarget == null || rawTarget.startsWith("@")) {

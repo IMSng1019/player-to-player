@@ -60,6 +60,7 @@ class ConsoleCommandRoutingTest {
         assertEquals(ConsoleCommandRouting.Kind.FORWARD, decision.kind());
         assertEquals(GROUP_A, decision.groupId());
         assertEquals("gamemode creative Alice", decision.command());
+        assertNull(decision.teleport());
     }
 
     @Test
@@ -68,6 +69,8 @@ class ConsoleCommandRoutingTest {
         assertEquals(ConsoleCommandRouting.Kind.FORWARD, decision.kind());
         assertEquals(GROUP_A, decision.groupId());
         assertEquals("execute in minecraft:overworld run teleport Alice 101.0 64.0 198.0", decision.command());
+        assertEquals(ALICE, decision.teleport().playerId());
+        assertEquals(new ChunkKey(DIMENSION, 6, 12), decision.teleport().destination());
     }
 
     @Test
@@ -95,6 +98,8 @@ class ConsoleCommandRoutingTest {
         var decision = plan("tp Alice Bob", GROUP_A, Map.of());
         assertEquals(ConsoleCommandRouting.Kind.FORWARD, decision.kind());
         assertEquals("teleport Alice Bob", decision.command());
+        assertEquals(ALICE, decision.teleport().playerId());
+        assertNull(decision.teleport().destination(), "同组玩家的实时位置应由原版实体解析");
     }
 
     @Test
@@ -103,11 +108,16 @@ class ConsoleCommandRoutingTest {
         assertEquals(ConsoleCommandRouting.Kind.FORWARD, decision.kind());
         assertEquals(GROUP_A, decision.groupId());
         assertTrue(decision.command().contains("6000.0 70.0 6000.0"));
+        assertEquals(ALICE, decision.teleport().playerId());
+        assertEquals(new ChunkKey(DIMENSION, 375, 375), decision.teleport().destination());
         assertDoesNotThrow(() -> Commands.validateParseResults(dispatcher.parse(decision.command(), source())));
     }
 
     @Test
     void selectorsAndUnknownPlayersAreRejectedInsteadOfBroadcast() {
+        var rejected = plan("tp Alice Missing", GROUP_B, Map.of());
+        assertEquals(ConsoleCommandRouting.Kind.REJECT, rejected.kind());
+        assertNull(rejected.teleport());
         assertEquals(ConsoleCommandRouting.Kind.REJECT,
                 plan("gamemode creative @a", GROUP_B, Map.of()).kind());
         assertEquals(ConsoleCommandRouting.Kind.REJECT,

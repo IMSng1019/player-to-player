@@ -219,9 +219,9 @@ class SplitMonitorProcessSmokeTest {
                         if (phase.equals("prepare")) {
                             prepareAt.compareAndSet(0, System.currentTimeMillis());
                             try {
-                                Path runtime = WorkerProcess.currentDirectory();
-                                if (Files.isRegularFile(runtime.resolve("split-probe-diagnostics.json")))
-                                    Files.copy(runtime.resolve("split-probe-diagnostics.json"), root.resolve("before-prepare-runtime.json"),
+                                Path diagnostics = latestDiagnostics(WorkerProcess.currentDirectory());
+                                if (diagnostics != null)
+                                    Files.copy(diagnostics, root.resolve("before-prepare-runtime.json"),
                                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                                 writeStoredCoverage(root.resolve("before-prepare-store.json"), chunkData, scenario, rejectedUploads);
                             } catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
@@ -246,7 +246,7 @@ class SplitMonitorProcessSmokeTest {
                             response.addProperty("phase", phase.equals("commit") || phase.equals("source_ready") ? "committed" :
                                     phase.equals("cancel") ? "cancelled" : "prepared");
                             if (phase.equals("prepare")) {
-                                try { Files.writeString(WorkerProcess.currentDirectory().resolve("split-probe-depart"), message.json().toString()); }
+                                try { publishSignal("split-probe-depart", message.json()); }
                                 catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
                             } else if (phase.equals("commit")) {
                                 committed.complete(message.json().deepCopy());
@@ -259,7 +259,7 @@ class SplitMonitorProcessSmokeTest {
                                 response.addProperty("sourceResumed", true);
                                 JsonObject resume = new JsonObject();
                                 resume.addProperty("playerData", java.util.Base64.getEncoder().encodeToString(saved));
-                                try { Files.writeString(WorkerProcess.currentDirectory().resolve("split-probe-resume"), resume.toString()); }
+                                try { publishSignal("split-probe-resume", resume); }
                                 catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
                                 sourceReady.complete(message.json().deepCopy());
                             } else if (phase.equals("cancel")) {
@@ -305,6 +305,9 @@ class SplitMonitorProcessSmokeTest {
                 fullReadiness = JsonUtil.parseObject(Files.readString(fullReady));
             }
             JsonObject request = prepared.get(scenario.holdBoundaryClaim() ? 15 : scenario.observationSeconds(), TimeUnit.SECONDS);
+            // prepare 发生在十秒距离判定之后，至少应有一帧完整诊断，不能靠跳过采集消除竞态。
+            var captured = JsonUtil.parseObject(Files.readString(root.resolve("before-prepare-runtime.json")));
+            assertTrue(captured.has("trackedClaims"), "分离准备前的运行状态采集不完整");
             // 穿过父进程和实际独立 Fabric 子服的回环 IPC，孤立组不应返回任何真实等待项。
             assertTrue(WorkerProcess.mergeContacts(remote, UUID.randomUUID()).get(10, TimeUnit.SECONDS).isEmpty());
             if (!realChunks) {
@@ -431,8 +434,8 @@ class SplitMonitorProcessSmokeTest {
             Path log = failedFolder.resolve("runtime/worker-console.log");
             String output = Files.exists(log) ? new String(Files.readAllBytes(log), java.nio.charset.Charset.forName(
                     System.getProperty("native.encoding", "UTF-8"))) : "无计算进程日志";
-            Path diagnostics = failedFolder.resolve("runtime/primary/split-probe-diagnostics.json");
-            String state = Files.isRegularFile(diagnostics) ? Files.readString(diagnostics) : "无运行状态快照";
+            Path diagnostics = latestDiagnostics(failedFolder.resolve("runtime/primary"));
+            String state = diagnostics != null ? Files.readString(diagnostics) : "无运行状态快照";
             throw new AssertionError("距离分离探针失败，目录=" + root + "\n"
                     + output.substring(Math.max(0, output.length() - 18000)) + "\n运行状态：" + state, failure);
         } finally {
@@ -441,6 +444,22 @@ class SplitMonitorProcessSmokeTest {
                 WorkerProcess.retireAfterTransfer(context.groupId()).get(15, TimeUnit.SECONDS);
             closeWorker();
         }
+    }
+
+    /** 只读已发布的逐秒快照。文件名按补零的 tick 数排序，未写完的临时文件不参加选择。 */
+    private static Path latestDiagnostics(Path working) throws java.io.IOException {
+        if (!Files.isDirectory(working)) return null;
+        try (var files = Files.list(working)) {
+            return files.filter(file -> file.getFileName().toString().matches("split-probe-diagnostics-[0-9]{10}[.]json"))
+                    .max(Path::compareTo).orElse(null);
+        }
+    }
+
+    /** 子进程以文件出现为信号，父进程须先关闭完整 JSON，再一次性发布。 */
+    private static void publishSignal(String name, JsonObject contents) throws java.io.IOException {
+        Path working = WorkerProcess.currentDirectory();
+        Path temporary = Files.writeString(working.resolve(name + ".tmp"), contents.toString());
+        Files.move(temporary, working.resolve(name), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static ChunkKey key(ControlMessage message) {
@@ -943,7 +962,12 @@ class SplitMonitorProcessSmokeTest {
                                 island.add("statusAndTicketLevel", histogram); islands.add(island);
                             }
                             output.add("eightNeighborClaimIslands", islands);
-                            java.nio.file.Files.writeString(working.resolve("split-probe-diagnostics.json"), output.toString());
+                            // Windows 上父进程 Files.copy 打开的源文件可能暂时禁止写入和替换。
+                            // 每秒一个不可变快照，先关闭临时文件再发布。探针运行时间有上限。
+                            var name = String.format(java.util.Locale.ROOT, "split-probe-diagnostics-%%010d.json",
+                                    server.getTickCount());
+                            var temporary = java.nio.file.Files.writeString(working.resolve("split-probe-diagnostics.tmp"), output.toString());
+                            java.nio.file.Files.move(temporary, working.resolve(name), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                         } catch (Exception failure) { throw new IllegalStateException("分离探针状态采集失败", failure); }
                     }
                 }

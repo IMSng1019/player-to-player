@@ -242,9 +242,9 @@ public final class TcpTunnel {
             InputStream socketIn = socket.getInputStream();
             OutputStream socketOut = socket.getOutputStream();
             ThreadPools.startBlocking("tunnel-pump", () -> pump(socketIn, channel.outputStream(),
-                    label + " tcp→p2p", teardown));
+                    label + " tcp→p2p", teardown, null));
             ThreadPools.startBlocking("tunnel-pump", () -> pump(channel.inputStream(), socketOut,
-                    label + " p2p→tcp", teardown));
+                    label + " p2p→tcp", teardown, socket));
             LOGGER.info("隧道 {} 已建立（{} ↔ 可靠通道）", label, socket.getRemoteSocketAddress());
         } catch (IOException e) {
             LOGGER.warn("隧道 {} 泵启动失败: {}", label, e.toString());
@@ -253,7 +253,8 @@ public final class TcpTunnel {
     }
 
     /** 单向字节泵（专用阻塞线程）：EOF/异常触发整体拆除。 */
-    private static void pump(InputStream in, OutputStream out, String label, Runnable teardown) {
+    private static void pump(InputStream in, OutputStream out, String label, Runnable teardown,
+                             Socket tcpDestination) {
         byte[] buffer = new byte[PUMP_BUFFER_BYTES];
         try {
             int n;
@@ -263,6 +264,10 @@ public final class TcpTunnel {
                     out.flush();
                 }
             }
+            // 可靠流读尽且已将尾帧写入 TCP 后，先向本地 MC 交付 EOF，让它立即处理离线。
+            // 只半关闭这个写方向；反向 FIN 及在途帧仍由 teardown 中的可靠通道确认和重传。
+            // 分离时对端可能已经离线，若先等反向 FIN 确认，原组会白白冻结整个等待窗口。
+            if (tcpDestination != null) tcpDestination.shutdownOutput();
             LOGGER.debug("泵 {} 读到 EOF，正常结束", label);
         } catch (IOException e) {
             LOGGER.debug("泵 {} 终止: {}", label, e.toString());

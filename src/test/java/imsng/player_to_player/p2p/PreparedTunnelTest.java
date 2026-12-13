@@ -14,6 +14,31 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PreparedTunnelTest {
     @Test
+    void localGameSeesCompleteTailAndEofWhileReverseFinStillAwaitsAck() throws Exception {
+        try (Pair pair = new Pair(); ServerSocket lan = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            var terminated = new CompletableFuture<Void>();
+            TcpTunnel.bridgeToLocalPort(pair.host, lan.getLocalPort(), "split", () -> terminated.complete(null));
+            lan.setSoTimeout(5000);
+            try (Socket game = lan.accept()) {
+                game.setSoTimeout(5000);
+                // 覆盖多个泵缓冲区、首个 FIN 丢失再重发。对端确认去程 FIN 后即离线，
+                // 主端回程 FIN 收不到 ACK，仍应及时向本地游戏交付全部尾帧及 EOF。
+                byte[] tail = new byte[48 * 1024 + 17];
+                new java.util.Random(17).nextBytes(tail);
+                pair.a.dropFirstFin = true;
+                pair.b.dropFirstFin = true;
+                pair.client.outputStream().write(tail);
+                pair.client.close();
+                assertArrayEquals(tail, game.getInputStream().readNBytes(tail.length));
+                game.setSoTimeout(1500);
+                assertEquals(-1, game.getInputStream().read(), "本地断线不应等待反向 FIN 超时");
+                assertFalse(terminated.isDone(), "可靠通道必须继续等待未确认的尾帧");
+                terminated.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     void opensRemoteLanOnlyAfterLocalMinecraftConnectsAndBridgesUnmodifiedBytes() throws Exception {
         try (Pair pair = new Pair(); ServerSocket lan = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             AtomicInteger terminated = new AtomicInteger();
