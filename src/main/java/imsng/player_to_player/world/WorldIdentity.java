@@ -33,12 +33,12 @@ import java.util.Optional;
  * 存在意义（缺陷背景见 {@code docs/plans/2026-10-14-world-identity-mismatch-corruption.md}）：
  * 世界文件夹键只有 {@code IP+世界名}，服务端换世界/重置世界后客户端仍会复用同一份本地
  * {@code data/<世界名>/}，于是玩家看到的是旧世界、退出时又把旧区块上行覆盖服务端 MCA。
- * 本类给出"这两份 level.dat 是不是同一个世界"的可比对依据。
+ * 本类只判断两份 level.dat 的生成参数是否一致。复用计算缓存还须校验世界实例和恢复代次。
  *
  * <h2>身份输入为什么是这两个字段</h2>
  * <ul>
  *   <li>{@code Data.WorldGenSettings} —— 种子、{@code generate_features}、奖励箱与三个维度的
- *       生成器设置全部在其中，是"同一世界"的充分依据；</li>
+ *       生成器设置全部在其中。不同存档也可能使用完全相同的参数；</li>
  *   <li>旧存档缺失该复合标签时回退 {@code Data.RandomSeed}（+ 可选的 {@code Data.Generator}）。</li>
  * </ul>
  * <b>刻意不包含</b> {@code Data.DataVersion}、{@code LastPlayed}、{@code Time}、内嵌玩家等：

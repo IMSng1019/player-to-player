@@ -10,7 +10,6 @@ import imsng.player_to_player.server.GroupTable;
 import imsng.player_to_player.server.HelloHandler;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
-import imsng.player_to_player.world.WorldIdentity;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.*;
@@ -19,15 +18,12 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.GameRules;
-import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.*;
 
 /**
@@ -69,38 +65,12 @@ public final class MetadataService implements AutoCloseable {
 
     public MetadataService(MinecraftServer server, GroupTable groups, ChunkRegistry registry,
                            imsng.player_to_player.registry.PlayerTable players,
-                           HandlerRegistry handlers, Path directory) throws IOException {
+                           HandlerRegistry handlers, MetadataStore recovered) {
         this.server = server;
         this.groups = groups;
         this.registry = registry;
         this.players = players;
-        CompoundTag imported = new CompoundTag();
-        Path level = server.getWorldPath(LevelResource.ROOT).resolve("level.dat");
-        if (Files.isRegularFile(level)) imported = NbtIo.readCompressed(level, NbtAccounter.create(64L * 1024 * 1024)).getCompound("Data");
-        // 仅首次导入读磁盘保留未知字段，运行中始终从内存采集。
-        imported.merge(MetadataRuntime.capture(server));
-        imported.remove("Player");
-        CompoundTag root = new CompoundTag();
-        root.put("Data", imported);
-        String worldId = WorldIdentity.ofLevelData(root).orElseThrow(() -> new IOException("无法确定元数据世界身份"));
-        store = MetadataStore.open(directory.resolve(worldId), worldId, imported);
-        // 管理员停服后启用的数据包等启动配置已由当前Minecraft成功加载；将它们作为
-        // 本次启动的新权威配置提交。运行中的计算实例遇到差异必须重启，不能仅修改镜像。
-        CompoundTag startup = new CompoundTag();
-        for (String field : imported.getAllKeys()) {
-            if (MetadataFieldPolicy.ownership(field) == MetadataAdapter.Ownership.STARTUP
-                    && !Objects.equals(imported.get(field), store.snapshot().data().get(field))) {
-                startup.put(field, Objects.requireNonNull(imported.get(field)).copy());
-            }
-        }
-        if (!startup.isEmpty()) {
-            var before = store.snapshot();
-            store.commit(before.worldId(), before.version(), before.term(), UUID.randomUUID().toString(), startup, Set.of());
-        }
-        MetadataRuntime.apply(server, store.snapshot().data());
-        // Time 是中心计划事件逻辑时钟，恢复时中心需要恢复它；计算组不应用此字段。
-        server.getWorldData().overworldData().setGameTime(store.snapshot().data().getLong("Time"));
-        MetadataRuntime.setCommittedData(server, store.snapshot().data());
+        this.store = recovered;
         schedules = new MetadataSchedules(this, server, groups, registry);
         publishedSnapshot = store.snapshot();
         checkpoints = new MetadataCheckpointWriter(ThreadPools.io(), patch -> {
@@ -180,6 +150,7 @@ public final class MetadataService implements AutoCloseable {
         String id = JsonUtil.getString(request, "worldId", "");
         MetadataSnapshot snapshot = publishedSnapshot;
         if (!(initial && id.isEmpty()) && !snapshot.worldId().equals(id)) throw new IllegalArgumentException("世界身份不匹配");
+        if (!initial && !snapshot.lineage().matches(request)) throw new IllegalArgumentException("世界实例或恢复代次已改变");
         if (!initial && JsonUtil.getLong(request, "term", -1) != snapshot.term()) throw new StaleTerm();
     }
 
@@ -208,7 +179,8 @@ public final class MetadataService implements AutoCloseable {
         MetadataSnapshot latest = publishedSnapshot;
         // 补丁历史仍由写锁保护。在途写入期间用协议已有的完整快照回退，不读取尚未
         // 发布的版本，也不等待持锁的压缩/force；随后新补丁会继续按版本顺序广播。
-        if (checkpoints.isPending() || JsonUtil.getLong(request.json(), "term", -1) != latest.term()) {
+        if (!latest.lineage().matches(request.json()) || checkpoints.isPending()
+                || JsonUtil.getLong(request.json(), "term", -1) != latest.term()) {
             snapshot(connection, request);
             return;
         }
@@ -573,12 +545,16 @@ public final class MetadataService implements AutoCloseable {
         if (c == null || !c.isOpen()) return;
         json.addProperty("action", action);
         json.addProperty("worldId", store.snapshot().worldId());
+        store.snapshot().lineage().putInto(json);
         json.addProperty("term", store.snapshot().term());
         c.send(ControlMessage.of(MessageType.METADATA_EVENT, json));
     }
 
+    JsonObject eventHeader() { return header(publishedSnapshot); }
+
     static JsonObject header(MetadataSnapshot snapshot) {
         JsonObject header = new JsonObject();
+        snapshot.lineage().putInto(header);
         header.addProperty("worldId", snapshot.worldId());
         header.addProperty("version", snapshot.version());
         header.addProperty("term", snapshot.term());
@@ -656,7 +632,10 @@ public final class MetadataService implements AutoCloseable {
         try {
             if (!closed) {
                 finishCheckpoints(true);
-                commitData(collect(), UUID.randomUUID().toString(), true);
+                // 最终标记和完整尾部写入同一条强制落盘的 WAL，随后才允许原版保存对应标记。
+                CompoundTag finalData = collect();
+                MetadataRecovery.seal(finalData);
+                commitData(finalData, UUID.randomUUID().toString(), false);
             }
             checkpoints.close(); // 最终采样先耐久完成，随后才允许关闭 WAL 文件句柄。
         } catch (IOException error) {

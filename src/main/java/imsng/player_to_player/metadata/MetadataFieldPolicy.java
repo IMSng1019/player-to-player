@@ -1,7 +1,6 @@
 package imsng.player_to_player.metadata;
 
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.Tag;
 
 import java.util.Map;
 import java.util.Set;
@@ -44,13 +43,13 @@ public final class MetadataFieldPolicy {
 
     /**
      * 启动前以权威快照整体替换全局字段，避免缓存残留和已删除 Boss 血条复活。
-     * 已有存档的模拟时钟及 Player 属独立生命周期，不受全局快照覆盖；新存档采用初始 Time。
+     * Player 属于独立玩家通道。冷启动时以中心当前 Time 建立模拟时钟基准，
+     * 避免离线缓存里的旧时间影响接管；已经运行的组仍各自推进 Time。
      */
     public static CompoundTag startupData(CompoundTag local, CompoundTag authority) {
         CompoundTag result = authority.copy();
         result.remove("Player");
         if (local.contains("Player")) result.put("Player", local.get("Player").copy());
-        if (local.contains("Time", Tag.TAG_ANY_NUMERIC)) result.putLong("Time", local.getLong("Time"));
         return result;
     }
 

@@ -33,6 +33,10 @@ public final class WorldIdentityMarker {
 
     /** 旧版标记缺此字段，升级时仅一次沿用旧版的生成信息判定。 */
     public String instanceId;
+    /** 同一个存档从历史备份重建运行状态时重新分配，不能再使用此前的客户端缓存。 */
+    public UUID recoveryId;
+    /** 仅本次恢复生效，禁止把人工消歧的选择持久化成永久覆盖策略。 */
+    public transient boolean preferJournal;
     /** 0 表示未使用存档实例标识的旧版。新版丢失 instanceId 时不能退回种子比较。 */
     public int instanceFormat;
     /** 旧版升级仍用原 MySQL 表。另开世界时持久化独立表后缀，避免读取上个世界的占用。 */
@@ -138,10 +142,30 @@ public final class WorldIdentityMarker {
         } else {
             instance = requireUuid(readRequired(local, String.class), local);
         }
+        // 人工恢复必须在任何区块 WAL、注册表和退出事务打开前完成。只接收当前实例的
+        // 一次性指令，既不能让上个世界的指令作用于新世界，也不从共享环境读取它。
+        Path request = paths.root().resolve("recovery.txt");
+        boolean restore = false;
+        boolean preferJournal = false;
+        if (!Files.notExists(request, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS) || Files.size(request) > 256
+                    || previous == null || !instance.equals(previous.instanceId)
+                    || (previous.hasWorldSeed && previous.worldSeed != liveSeed))
+                throw new IOException("恢复指令无效或不属于当前世界 " + request);
+            String action = Files.readString(request).strip();
+            restore = action.equals("restore-world " + instance);
+            preferJournal = action.equals("use-journal " + instance);
+            if (!restore && !preferJournal) throw new IOException("恢复指令格式或实例不匹配 " + request);
+            if (preferJournal) {
+                // 管理员明确采用日志时也保留被舍弃的原文件，防止后续自动保存覆盖后无法追查。
+                Files.copy(worldRoot.resolve("level.dat"), paths.root().resolve("level-before-recovery-" + UUID.randomUUID() + ".dat"));
+            }
+        }
         long now = System.currentTimeMillis();
         UUID namespace = previous == null ? UUID.randomUUID() : previous.registryNamespace;
+        UUID recovery = previous == null ? null : previous.recoveryId;
         if (previous != null) {
-            boolean replaced = previous.instanceId != null && !instance.equals(previous.instanceId);
+            boolean replaced = restore || (previous.instanceId != null && !instance.equals(previous.instanceId));
             if (previous.hasWorldSeed) {
                 replaced |= previous.worldSeed != liveSeed;
             } else if (previous.instanceId == null) {
@@ -150,6 +174,7 @@ public final class WorldIdentityMarker {
             }
             if (replaced) {
                 namespace = UUID.randomUUID();
+                recovery = null;
                 String label = previous.instanceId == null ? previous.snapshot().shortId()
                         : previous.instanceId.substring(0, 8);
                 for (Path state : states) {
@@ -166,6 +191,8 @@ public final class WorldIdentityMarker {
         marker.instanceFormat = 1;
         marker.registryNamespace = namespace;
         marker.instanceId = instance;
+        marker.recoveryId = recovery == null ? UUID.randomUUID() : recovery;
+        marker.preferJournal = preferJournal;
         marker.formatVersion = WorldIdentity.FORMAT_VERSION;
         marker.identityHash = current.identityHash();
         marker.hasWorldSeed = true;
@@ -173,6 +200,11 @@ public final class WorldIdentityMarker {
         marker.worldName = worldName == null ? "" : worldName;
         marker.recordedAtEpochMillis = now;
         marker.save(global);
+        if (restore || preferJournal) {
+            Files.move(request, paths.root().resolve("recovery-" + UUID.randomUUID() + ".done"));
+            LOGGER.warn("已归档一次性恢复指令，恢复代次={}，操作={}", marker.recoveryId,
+                    restore ? "从世界存档重新导入" : "以现有日志为准");
+        }
         return marker;
     }
 

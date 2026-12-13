@@ -2,7 +2,9 @@
 
 ## 升级与存档
 
-控制协议升级为 **v11**。中心服、中转服和所有玩家端应同时更新。新增 `MERGE_CHECKPOINT(114)`、`MERGE_STATUS(115)` 和 `IDLE_TICKETS(116)`，合并决定带有双方核对的传输摘要。请勿直接用旧程序打开已由 v11 写入的世界日志，旧程序无法识别新记录，可能将其当作损坏尾部截断。需要回退时恢复升级前的完整备份。
+当前控制协议为 **v12**。中心服、中转服和所有玩家端应同时更新。v12 使用独立服专用的 MetadataStartupMixin 和 MetadataStorageMixin 保护原始存档，增加世界实例及恢复代次校验，详见[元数据与回档](WORLD_METADATA.md)。
+
+v11 新增 `MERGE_CHECKPOINT(114)`、`MERGE_STATUS(115)` 和 `IDLE_TICKETS(116)`，合并决定带有双方核对的传输摘要。请勿直接用旧程序打开已由 v11 写入的世界日志，旧程序无法识别新记录，可能将其当作损坏尾部截断。需要回退时恢复升级前的完整备份。
 
 主 Mixin 清单在 v10 的基础上新增 `EntityManagerAccess`、`EntityStorageMixin`、`LevelStateAccess`、`PoiManagerAccess`、`SectionStorageAccess`、`TicketAccess`、`TicketClockAccess`。调整了传送门、区块读写和全局 tick 注入点。未修改 `fabric.mod.json` 或模组版本号。此前 v10 已新增 `FrozenInteractionMixin` 并移除 `ChunkHolderSaveDependencyAccess`。
 
@@ -48,7 +50,7 @@
 
 ## 区块加载对照与分离
 
-各端应统一更新。控制协议保持 v11，消息编号和 `fabric.mod.json` 未变。`CHUNK_CLAIM_REQUEST` 的 `forward` 用于同一连接内的队列排序。`IDLE_TICKETS` 的 `reviewInherited` 和 `idleTerrain` 用于复核中心已经持久化的继承地形。字段均可省略。新增 `MinecartMovementMixin`、`ChunkSerializerMixin` 和 `LevelChunkAccess`，调整了区块卸载、距离管理和世界暂停判断。
+各端应统一更新。该阶段控制协议保持 v11，消息编号和 `fabric.mod.json` 未变。`CHUNK_CLAIM_REQUEST` 的 `forward` 用于同一连接内的队列排序。`IDLE_TICKETS` 的 `reviewInherited` 和 `idleTerrain` 用于复核中心已经持久化的继承地形。字段均可省略。新增 `MinecartMovementMixin`、`ChunkSerializerMixin` 和 `LevelChunkAccess`，调整了区块卸载、距离管理和世界暂停判断。
 
 使用 Java 17 和单机真实 Fabric 计算进程，控制端使用内存区块存储和生产注册表。种子 42，视距与模拟距离均为 10。两名玩家从区块 (32,34) 出发，主端传送至 (0,-1)，普通 FULL 边缘的一次授权延迟 14 秒。统计每阶段发到控制端的申请次数，恢复后等待完整 FULL、保存链就绪和占用数稳定。每轮各自重新生成同种子地形，重载时使用该轮最终写回的数据。
 

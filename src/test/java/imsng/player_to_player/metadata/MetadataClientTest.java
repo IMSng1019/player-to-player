@@ -14,12 +14,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class MetadataClientTest {
     private static MetadataSnapshot snapshot(long seed) {
         CompoundTag data = new CompoundTag(); CompoundTag generation = new CompoundTag(); generation.putLong("seed", seed);
+        new MetadataLineage(UUID.randomUUID(), UUID.randomUUID()).putInto(data);
         data.put("WorldGenSettings", generation); CompoundTag root = new CompoundTag(); root.put("Data", data);
         return new MetadataSnapshot(WorldIdentity.ofLevelData(root).orElseThrow(), 3, 2, data);
     }
     @Test void freshSnapshotRequestChecksWorldIdentityAndKeepsNbtTypes() throws Exception {
         MetadataSnapshot snapshot = snapshot(44);
-        var connection = new ReplyConnection(ControlMessage.of(MessageType.METADATA_SNAPSHOT, new JsonObject(),
+        JsonObject header = new JsonObject();
+        MetadataLineage.require(snapshot.data()).putInto(header);
+        var connection = new ReplyConnection(ControlMessage.of(MessageType.METADATA_SNAPSHOT, header,
                 MetadataWire.encode(MetadataWire.snapshotToTag(snapshot))));
         assertEquals(snapshot, MetadataClient.requestSnapshot(connection, snapshot.worldId()).join());
         assertEquals(snapshot.worldId(), connection.request.json().get("worldId").getAsString());
@@ -34,7 +37,9 @@ class MetadataClientTest {
     }
     @Test void rejectsEnvelopeIdentityThatDoesNotMatchGenerationData() throws Exception {
         MetadataSnapshot inconsistent = new MetadataSnapshot("other-world", 3, 2, snapshot(44).data());
-        var connection = new ReplyConnection(ControlMessage.of(MessageType.METADATA_SNAPSHOT, new JsonObject(),
+        JsonObject header = new JsonObject();
+        MetadataLineage.require(inconsistent.data()).putInto(header);
+        var connection = new ReplyConnection(ControlMessage.of(MessageType.METADATA_SNAPSHOT, header,
                 MetadataWire.encode(MetadataWire.snapshotToTag(inconsistent))));
         assertThrows(CompletionException.class, () -> MetadataClient.requestSnapshot(connection, "").join());
     }

@@ -8,14 +8,14 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 元数据规则不启动游戏，直接覆盖玩家隔离、启动约束及版本重放的重要边界。 */
 class MetadataFieldPolicyTest {
     @Test
-    void startupSnapshotKeepsIndependentPlayerAndExistingSimulationClock() {
+    void startupSnapshotKeepsIndependentPlayerAndRestoresAuthorityClock() {
         CompoundTag old = new CompoundTag();
         CompoundTag player = new CompoundTag(); player.putString("Inventory", "private");
         old.put("Player", player); old.putLong("Time", 8000); old.putLong("DayTime", 1);
         CompoundTag snapshot = new CompoundTag(); snapshot.putLong("Time", 10); snapshot.putLong("DayTime", 9000);
         snapshot.put("Player", new CompoundTag()); snapshot.putString("UnknownModField", "retained");
         CompoundTag merged = MetadataFieldPolicy.startupData(old, snapshot);
-        assertEquals(8000, merged.getLong("Time"));
+        assertEquals(10, merged.getLong("Time"));
         assertEquals(player, merged.getCompound("Player"));
         assertEquals(9000, merged.getLong("DayTime"));
         assertEquals("retained", merged.getString("UnknownModField"));

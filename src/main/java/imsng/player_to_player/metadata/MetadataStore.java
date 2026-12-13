@@ -72,6 +72,16 @@ public final class MetadataStore implements AutoCloseable {
 
     /** 首次升级导入原版 Data；已有存储时 imported 完全不参与恢复。 */
     public static MetadataStore open(Path directory, String worldId, CompoundTag imported) throws IOException {
+        return open(directory, worldId, imported, null);
+    }
+
+    @FunctionalInterface
+    interface Startup {
+        CompoundTag reconcile(CompoundTag recovered, boolean existing) throws IOException;
+    }
+
+    /** 在文件锁内核对存档和完整 WAL，拒绝冲突时不能提前递增任期或写入新检查点。 */
+    static MetadataStore open(Path directory, String worldId, CompoundTag imported, Startup startup) throws IOException {
         Objects.requireNonNull(directory, "directory");
         // 提前校验参数，禁止创建了目录以后才发现身份无效。
         MetadataSnapshot initial = new MetadataSnapshot(worldId, 0, 1, imported);
@@ -120,7 +130,12 @@ public final class MetadataStore implements AutoCloseable {
             } catch (ArithmeticException exception) {
                 throw new IOException("元数据任期已耗尽", exception);
             }
-            MetadataSnapshot next = new MetadataSnapshot(worldId, store.current.version(), nextTerm, store.current.data());
+            CompoundTag previous = store.current.data();
+            CompoundTag data = startup == null ? previous : startup.reconcile(previous.copy(), existing || hasJournal);
+            long version = store.current.version();
+            // 离线编辑与启动状态一起进入新的完整锚点，不能复用一个版本号表示两份数据。
+            if (!previous.equals(data)) version = Math.addExact(version, 1);
+            MetadataSnapshot next = new MetadataSnapshot(worldId, version, nextTerm, data);
             // 任期先在固定 WAL 文件中 force，不能依赖检查点 rename 的目录项已经落盘。
             store.appendAnchor(next);
             store.current = next;

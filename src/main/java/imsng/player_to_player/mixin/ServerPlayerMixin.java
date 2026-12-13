@@ -4,6 +4,9 @@ import com.mojang.authlib.GameProfile;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.ChunkTimestamps;
+import imsng.player_to_player.metadata.MetadataClient;
+import net.minecraft.nbt.CompoundTag;
 import imsng.player_to_player.group.LoginAnchorPolicy;
 import imsng.player_to_player.group.LoginLoadGuard;
 import net.minecraft.server.MinecraftServer;
@@ -45,6 +48,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerMixin {
+    /** 统一覆盖普通玩家存盘、预同步快照和退出兜底文件，防止各条发送路径重复换算。 */
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void player_to_player$saveVehicleTime(CompoundTag player, CallbackInfo ci) {
+        if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
+            ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
+        }
+    }
 
     @Unique
     private static final Logger player_to_player$LOGGER =

@@ -23,6 +23,7 @@ public final class EnvironmentPathPolicy {
      */
     private static final List<String> WORLD_STATE_PATHS = List.of(
             "level.dat", "level.dat_old", "session.lock", "playerdata", "dimensions",
+            imsng.player_to_player.metadata.MetadataFiles.CACHE_IDENTITY,
             imsng.player_to_player.world.WorldIdentityMarker.INSTANCE_FILE);
 
     /**

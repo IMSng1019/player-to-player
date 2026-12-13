@@ -34,7 +34,8 @@ public final class MetadataEvents {
                 boolean notStarted = true;
                 try {
                     var snapshot = MetadataClient.snapshot();
-                    if (snapshot == null || !snapshot.worldId().equals(JsonUtil.getString(message.json(), "worldId", ""))
+                    if (snapshot == null || !snapshot.lineage().matches(message.json())
+                            || !snapshot.worldId().equals(JsonUtil.getString(message.json(), "worldId", ""))
                             || snapshot.term() != JsonUtil.getLong(message.json(), "term", -1)) {
                         throw new IllegalStateException("事件属于旧世界或旧任期");
                     }

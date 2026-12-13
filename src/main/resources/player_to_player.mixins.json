@@ -40,6 +40,10 @@
 		"ThrownEnderpearlMixin",
 		"WorkerLoginMixin"
 	],
+	"server": [
+		"MetadataStartupMixin",
+		"MetadataStorageMixin"
+	],
 	"injectors": {
 		"defaultRequire": 1
 	},

@@ -10,6 +10,7 @@ import imsng.player_to_player.group.PlayerStateFiles;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.metadata.MetadataClient;
 import imsng.player_to_player.metadata.MetadataFiles;
+import imsng.player_to_player.metadata.MetadataLineage;
 import imsng.player_to_player.world.WorldIdentity;
 import imsng.player_to_player.runtime.WorkerProcess;
 import imsng.player_to_player.client.env.EnvironmentPreflightClient;
@@ -48,12 +49,10 @@ public final class LocalWorldLauncher {
     /**
      * 已完成全部磁盘准备、可以直接在客户端主线程打开的本地世界。
      *
-     * @param worldIdentity 本地存档与服务端骨架已对齐的世界身份哈希（见
-     *                      {@link WorldIdentity}）；空串 = 服务端 level.dat 无法给出身份，
-     *                      此时本地存档是从骨架重建的全新副本，仍属"已对齐"，但不得
-     *                      从旧的本地磁盘缓存回退读
+     * @param worldIdentity 已核对的生成哈希（见 {@link WorldIdentity}）
+     * @param lineage 本次玩家数据所属的世界实例及恢复代次，子服启动前还须再次核对
      */
-    public record PreparedWorld(Path savesRoot, String saveName, String worldIdentity,
+    public record PreparedWorld(Path savesRoot, String saveName, String worldIdentity, MetadataLineage lineage,
                                 Path worldFolder, Path environment, String worldPath) {
     }
 
@@ -80,8 +79,10 @@ public final class LocalWorldLauncher {
 
         if (WorkerProcess.isRunning()) throw new IOException("旧计算进程尚未退出，禁止改写运行存档元数据");
         String identity;
+        MetadataLineage lineage;
         try {
             var snapshot = MetadataClient.requestSnapshot(connection, "").get(20, java.util.concurrent.TimeUnit.SECONDS);
+            lineage = snapshot.lineage();
             identity = MetadataFiles.prepareSave(envWorldDir, saveDir, snapshot, System.currentTimeMillis());
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt(); throw new IOException("世界元数据准备被中断", interrupted);
@@ -94,7 +95,7 @@ public final class LocalWorldLauncher {
                 saveDir, WorldIdentity.shortId(identity));
         WorldConfig.updateWorldIdentity(paths.worldConfig(worldFolder), identity);
         SwitchTelemetry.mark("local_save_prepared");
-        return new PreparedWorld(savesRoot, saveName, identity, worldFolder, environment, worldPath);
+        return new PreparedWorld(savesRoot, saveName, identity, lineage, worldFolder, environment, worldPath);
     }
 
     /**
@@ -108,7 +109,7 @@ public final class LocalWorldLauncher {
             try {
                 if (!WorldSession.isCurrentConnection(conn)) return;
                 int gamePort = WorkerProcess.start(world.worldFolder(), world.environment(), world.worldPath(),
-                        world.savesRoot(), world.saveName(), world.worldIdentity(), groupId, conn,
+                        world.savesRoot(), world.saveName(), world.worldIdentity(), world.lineage(), groupId, conn,
                         WorldSession.runtimeProperties(),
                         EnvironmentPreflightClient.prepared().environments().primaryManifest(),
                         EnvironmentPreflightClient.prepared().info().runtimeHash(), phase -> {

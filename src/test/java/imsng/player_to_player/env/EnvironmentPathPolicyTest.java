@@ -37,6 +37,7 @@ class EnvironmentPathPolicyTest {
         assertTrue(policy.includes("mods/example.jar"));
         assertFalse(policy.includes("world/level.dat"));
         assertFalse(policy.includes("WORLD/LEVEL.DAT_OLD"));
+        assertFalse(policy.includes("world/.p2p-cache-identity"));
         assertTrue(policy.includes("config/level.dat"));
     }
 

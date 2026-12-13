@@ -17,6 +17,7 @@ import java.util.concurrent.CompletionException;
  */
 public final class MetadataClient {
     private static volatile MetadataSnapshot current;
+    private static final SimulationClock CLOCK = new SimulationClock();
     private static volatile boolean ready;
     private static volatile boolean connected;
     private static boolean runtimeApplied;
@@ -34,6 +35,8 @@ public final class MetadataClient {
 
     private MetadataClient() { }
     public static MetadataSnapshot snapshot() { return current; }
+    /** 本组绝对时间戳加此值即为中心时钟域的时间戳。断线期间仍用最后的有效偏移保存尾部。 */
+    public static long centerTimeOffset() { return CLOCK.offset(); }
     public static boolean isSimulationReady() { return ready && connected; }
     public static synchronized void setRestartListener(java.util.function.Consumer<java.util.Set<String>> listener) {
         restartListener = java.util.Objects.requireNonNull(listener);
@@ -42,6 +45,7 @@ public final class MetadataClient {
     /** 新计算实例必须先冻结，旧缓存即使版本看似一致也不能直接开放演算。 */
     public static synchronized void initialize(MetadataSnapshot snapshot) throws IOException {
         MetadataFiles.validateIdentity(snapshot);
+        CLOCK.reset();
         generation++;
         current = snapshot;
         ready = false;
@@ -85,8 +89,7 @@ public final class MetadataClient {
     }
 
     private static CompletableFuture<ReceivedSnapshot> requestCatchupFrame(ControlConnection connection, MetadataSnapshot base) {
-        JsonObject json = new JsonObject(); json.addProperty("worldId", base.worldId());
-        json.addProperty("term", base.term()); json.addProperty("version", base.version());
+        JsonObject json = MetadataService.header(base);
         return connection.request(ControlMessage.of(MessageType.METADATA_CATCHUP, json)).thenCompose(reply -> {
             // 换任期不能拼接旧日志；窗口不足的服务端也直接回完整快照。
             if ("metadata_stale_term".equals(JsonUtil.getString(reply.json(), "code", "")))
@@ -94,6 +97,7 @@ public final class MetadataClient {
             try {
                 if (reply.type() == MessageType.METADATA_SNAPSHOT)
                     return CompletableFuture.completedFuture(decodeSnapshot(reply, base.worldId()));
+                if (!base.lineage().matches(reply.json())) return requestSnapshotFrame(connection, base.worldId());
                 var patches = MetadataCatchup.decode(base, reply);
                 return CompletableFuture.completedFuture(new ReceivedSnapshot(base,
                         JsonUtil.getLong(reply.json(), "sampledAtMillis", System.currentTimeMillis()), true, patches));
@@ -106,6 +110,11 @@ public final class MetadataClient {
             MinecraftServer server = GroupRuntime.server();
             if (server == null) return; // 启动期间的推送由 ready 后完整快照补齐。
             try {
+                MetadataSnapshot active = current;
+                if (active == null || !active.lineage().matches(message.json())) {
+                    failAndSynchronize(server, connection);
+                    return;
+                }
                 MetadataPatch patch = MetadataWire.patchFromTag(MetadataWire.decode(message.binary()));
                 long sampledAt = JsonUtil.getLong(message.json(), "sampledAtMillis", System.currentTimeMillis());
                 GroupControlTasks.executor(server).execute(() -> applyPatch(server, connection, patch, sampledAt));
@@ -203,12 +212,18 @@ public final class MetadataClient {
 
     private static void installRuntime(MinecraftServer server, MetadataSnapshot incoming, long sampledAt) {
         MetadataSnapshot before = current;
+        // 回档后版本可能更小，必须先检查存档代次，再处理迟到版本。
+        if (before != null && !before.lineage().equals(incoming.lineage()))
+            throw new MetadataRestartRequiredException(java.util.Set.of("worldInstance"));
         if (before == null || !before.worldId().equals(incoming.worldId()))
             throw new IllegalStateException("不能把不同世界元数据应用到运行实例");
         if (incoming.term() < before.term() || (incoming.term() == before.term() && incoming.version() < before.version()))
             return; // 请求期间已收到更高版本推送，禁止迟到响应回拨。
         if (!runtimeApplied || incoming.term() != before.term() || incoming.version() != before.version()) {
-            MetadataRuntime.apply(server, incoming.data(), sampledAt);
+            var data = incoming.data();
+            MetadataRuntime.apply(server, data, sampledAt);
+            if (data.contains("Time", net.minecraft.nbt.Tag.TAG_LONG))
+                CLOCK.sample(data.getLong("Time"), server.getWorldData().overworldData().getGameTime());
             runtimeApplied = true;
         }
         current = incoming;
@@ -238,12 +253,12 @@ public final class MetadataClient {
     }
 
     private static CompletableFuture<Void> acknowledge(ControlConnection connection, MetadataSnapshot snapshot) {
-        JsonObject json = new JsonObject(); json.addProperty("worldId", snapshot.worldId());
-        json.addProperty("version", snapshot.version()); json.addProperty("term", snapshot.term());
+        JsonObject json = MetadataService.header(snapshot);
         return connection.request(ControlMessage.of(MessageType.METADATA_ACK, json)).thenAccept(reply -> {
             if ("metadata_stale_term".equals(JsonUtil.getString(reply.json(), "code", "")))
                 throw new CompletionException(new StaleTermAcknowledgement());
-            if (reply.type() != MessageType.METADATA_ACK || !JsonUtil.getBoolean(reply.json(), "accepted", false))
+            if (reply.type() != MessageType.METADATA_ACK || !snapshot.lineage().matches(reply.json())
+                    || !JsonUtil.getBoolean(reply.json(), "accepted", false))
                 throw new CompletionException(new IOException("服务端拒绝元数据版本确认"));
         });
     }

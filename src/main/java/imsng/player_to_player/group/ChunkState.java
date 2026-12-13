@@ -4,6 +4,7 @@ import imsng.player_to_player.mixin.EntityManagerAccess;
 import imsng.player_to_player.mixin.LevelStateAccess;
 import imsng.player_to_player.mixin.PoiManagerAccess;
 import imsng.player_to_player.mixin.SectionStorageAccess;
+import imsng.player_to_player.metadata.MetadataClient;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -163,6 +164,7 @@ public final class ChunkState {
         ChunkTickets.capture(level, pos, state);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
         terrain.put(KEY, state);
+        if (GroupRuntime.isManagedLevel(level)) ChunkTimestamps.shift(terrain, MetadataClient.centerTimeOffset());
         return terrain;
     }
 
@@ -305,6 +307,9 @@ public final class ChunkState {
     public static void install(ServerLevel level, ChunkPos pos, Optional<CompoundTag> terrain) {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程安装状态");
         terrain.ifPresent(tag -> validate(pos, tag));
+        if (GroupRuntime.isManagedLevel(level)) {
+            terrain.ifPresent(tag -> ChunkTimestamps.shift(tag, -MetadataClient.centerTimeOffset()));
+        }
         CompoundTag state = terrain.map(tag -> tag.getCompound(KEY)).orElseGet(CompoundTag::new);
         var pending = new ArrayList<BlockEventData>();
         for (Tag raw : state.getList(EVENTS, Tag.TAG_COMPOUND)) {

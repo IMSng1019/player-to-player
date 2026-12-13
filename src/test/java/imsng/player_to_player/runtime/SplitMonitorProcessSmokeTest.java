@@ -8,6 +8,7 @@ import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.core.NodeMode;
 import imsng.player_to_player.env.EnvironmentScanner;
 import imsng.player_to_player.metadata.MetadataSnapshot;
+import imsng.player_to_player.metadata.MetadataLineage;
 import imsng.player_to_player.metadata.MetadataWire;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.group.ChunkDeltaBatch;
@@ -93,6 +94,7 @@ class SplitMonitorProcessSmokeTest {
         context.setPlayerName("SplitHost");
         // 沿用既有真实 worker 冒烟的三维度原版元数据，避免探针另造不同世界配置。
         MetadataSnapshot metadata = WorkerProcessSmokeTest.metadataFixture();
+        MetadataLineage lineage = MetadataLineage.require(metadata.data());
         byte[] snapshot = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         UUID sourceGroup = context.groupId();
         var playerData = new java.util.concurrent.ConcurrentHashMap<String, byte[]>();
@@ -137,9 +139,11 @@ class SplitMonitorProcessSmokeTest {
                 byte[] binary = null;
                 switch (message.type()) {
                     case METADATA_SNAPSHOT_REQUEST, METADATA_CATCHUP -> {
+                        lineage.putInto(response);
                         type = MessageType.METADATA_SNAPSHOT; binary = snapshot;
                     }
                     case METADATA_ACK, METADATA_EVENT -> {
+                        lineage.putInto(response);
                         type = MessageType.METADATA_ACK; response.addProperty("accepted", true);
                     }
                     case CHUNK_CLAIM_REQUEST -> {

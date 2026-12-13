@@ -221,7 +221,7 @@ class MetadataProcessSmokeTest {
             // 两组建立时已经推进过任期，版本0不在当前连续补丁窗口内；单独验证服务端
             // 回退完整快照，而不是让一次成功的近距离补齐掩盖日志窗口不足的恢复路径。
             assertTrue(gapState.version() > 0);
-            JsonObject oldHistory = new JsonObject();
+            JsonObject oldHistory = MetadataService.header(gapState);
             oldHistory.addProperty("worldId", gapState.worldId());
             oldHistory.addProperty("term", gapState.term());
             oldHistory.addProperty("version", 0L);
@@ -310,6 +310,54 @@ class MetadataProcessSmokeTest {
             try { center.getOutputStream().write("stop\n".getBytes(StandardCharsets.UTF_8)); center.getOutputStream().flush(); }
             catch (IOException ignored) { }
             stopProcess(center);
+        }
+        verifyRecoveryAfterStop(centerRoot);
+    }
+
+    /** 从真实停服产生的档案验证离线修改，并复现同实例旧备份配上新日志的冲突。 */
+    private void verifyRecoveryAfterStop(Path center) throws Exception {
+        Path level = center.resolve("world/level.dat");
+        byte[] backup = Files.readAllBytes(level);
+        var data = NbtIo.readCompressed(level, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+        var fields = data.getCompound("Data");
+        assertTrue(fields.contains(MetadataRecovery.DISK_TOKEN));
+        fields.putLong("DayTime", 12345L);
+        fields.putString("example:unregistered", "retained");
+        NbtIo.writeCompressed(data, level);
+        Path status = center.resolve("metadata-smoke-status.json");
+        Files.move(status, root.resolve("previous-status.json"));
+        Files.move(center.resolve("console.log"), root.resolve("first-boot.log"));
+        Files.move(center.resolve("metadata-split-probe"), root.resolve("completed-split"));
+        Process reboot = launchCenter(center);
+        try {
+            waitUntil("离线修改后重新启动", Duration.ofSeconds(120), () -> {
+                if (!reboot.isAlive()) throw new IllegalStateException(tail(center.resolve("console.log")));
+                return Files.isRegularFile(status);
+            });
+            assertEquals(12345L, JsonUtil.readFile(status, JsonObject.class).get("dayTime").getAsLong());
+        } finally {
+            if (reboot.isAlive()) {
+                reboot.getOutputStream().write("stop\n".getBytes(StandardCharsets.UTF_8));
+                reboot.getOutputStream().flush();
+            }
+            stopProcess(reboot);
+        }
+        var saved = NbtIo.readCompressed(level, net.minecraft.nbt.NbtAccounter.unlimitedHeap()).getCompound("Data");
+        assertEquals("retained", saved.getString("example:unregistered"));
+        assertEquals(12345L, saved.getLong("DayTime"));
+        assertNotEquals(fields.getString(MetadataRecovery.DISK_TOKEN), saved.getString(MetadataRecovery.DISK_TOKEN));
+        Files.move(status, root.resolve("offline-status.json"));
+        Files.move(center.resolve("console.log"), root.resolve("offline-boot.log"));
+        Files.copy(level, root.resolve("after-edit.dat"));
+        Files.write(level, backup);
+        Process conflict = launchCenter(center);
+        try {
+            assertTrue(conflict.waitFor(120, TimeUnit.SECONDS), "旧备份冲突未停止启动");
+            assertFalse(Files.exists(status));
+            assertTrue(tail(center.resolve("console.log")).contains("recovery.txt"));
+            assertArrayEquals(backup, Files.readAllBytes(level), "遇到回档冲突时原版关闭流程也不能覆盖原件");
+        } finally {
+            if (conflict.isAlive()) conflict.destroyForcibly();
         }
     }
 
@@ -508,8 +556,8 @@ class MetadataProcessSmokeTest {
         MetadataSnapshot snapshot() throws Exception { return MetadataClient.requestSnapshot(remote, "").get(15, TimeUnit.SECONDS); }
         ControlMessage commandRequest(String command) throws Exception {
             MetadataSnapshot snapshot = snapshot();
-            JsonObject json = new JsonObject();
-            json.addProperty("worldId", snapshot.worldId()); json.addProperty("baseVersion", snapshot.version());
+            JsonObject json = MetadataService.header(snapshot);
+            json.addProperty("baseVersion", snapshot.version());
             json.addProperty("term", snapshot.term()); json.addProperty("operationId", UUID.randomUUID().toString());
             json.addProperty("action", "command"); json.addProperty("command", command);
             json.addProperty("permission", 2); json.addProperty("source", "MetadataSmoke");

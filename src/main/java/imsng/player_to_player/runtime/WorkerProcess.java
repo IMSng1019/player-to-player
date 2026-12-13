@@ -172,13 +172,13 @@ public final class WorkerProcess {
                             String saveName, String identity, UUID group, ControlConnection remote,
                             Map<String, String> properties, EnvironmentManifest primaryManifest,
                             String runtimeHash) throws Exception {
-        return start(worldFolder, environment, worldPath, savesRoot, saveName, identity, group, remote,
+        return start(worldFolder, environment, worldPath, savesRoot, saveName, identity, null, group, remote,
                 properties, primaryManifest, runtimeHash, phase -> { });
     }
 
     /** 启动阶段进度交给宿主显示；公共运行层不引用任何客户端界面类。 */
     public static int start(Path worldFolder, Path environment, String worldPath, Path savesRoot,
-                            String saveName, String identity, UUID group, ControlConnection remote,
+                            String saveName, String identity, MetadataLineage prepared, UUID group, ControlConnection remote,
                             Map<String, String> properties, EnvironmentManifest primaryManifest,
                             String runtimeHash, Consumer<String> progress) throws Exception {
         Path runtimeRoot = worldFolder.resolve("runtime");
@@ -223,9 +223,10 @@ public final class WorkerProcess {
             try (ServerSocket reserve = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { gamePort = reserve.getLocalPort(); }
             Map<String, String> localProperties = new HashMap<>(properties);
             // 安装之后、真正打开世界之前再获取一次，避免环境预检/角色选举期间的元数据变化
-            // 被旧启动参数覆盖。Player 和本地模拟 Time 由安装器保留。
+            // 被旧启动参数覆盖。若已安装玩家，禁止跨世界或跨恢复代次启动。Time 取最新快照。
             MetadataSnapshot metadata = MetadataClient.requestSnapshot(remote, identity).get(20, TimeUnit.SECONDS);
-            MetadataFiles.prepareSave(environment.resolve(worldPath), session.saveDirectory, metadata, System.currentTimeMillis());
+            MetadataFiles.prepareSave(environment.resolve(worldPath), session.saveDirectory, metadata,
+                    System.currentTimeMillis(), prepared);
             applyMetadataProperties(localProperties, metadata);
             localProperties.put("p2p.local-port", Integer.toString(gamePort));
             startupPhase(startup, progress, "worker_install_begin");

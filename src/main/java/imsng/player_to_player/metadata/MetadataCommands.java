@@ -87,7 +87,7 @@ public final class MetadataCommands {
             source.callback().onResult(false, 0);
             return 0;
         }
-        JsonObject request = new JsonObject();
+        JsonObject request = MetadataService.header(snapshot);
         request.addProperty("action", "command");
         request.addProperty("worldId", snapshot.worldId());
         request.addProperty("term", snapshot.term());

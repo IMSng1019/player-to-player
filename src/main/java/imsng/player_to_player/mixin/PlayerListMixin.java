@@ -1,6 +1,9 @@
 package imsng.player_to_player.mixin;
 
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.ChunkTimestamps;
+import imsng.player_to_player.metadata.MetadataClient;
+import net.minecraft.nbt.CompoundTag;
 import imsng.player_to_player.group.LoginLoadGuard;
 import net.minecraft.network.Connection;
 import net.minecraft.server.level.ServerPlayer;
@@ -10,6 +13,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 登录窗口（P0-3 诊断/兜底）的权威开启点。
@@ -27,6 +31,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListMixin {
+
+    /** 登录时 load 返回的 RootVehicle 随后会单独交给 loadEntityRecursive，先还原载具的本地时间。 */
+    @Inject(method = "load", at = @At("RETURN"))
+    private void player_to_player$restoreVehicleTime(ServerPlayer player, CallbackInfoReturnable<CompoundTag> cir) {
+        if (GroupRuntime.isManagedLevel(player.serverLevel())) {
+            ChunkTimestamps.shiftVehicle(cir.getReturnValue(), -MetadataClient.centerTimeOffset());
+        }
+    }
 
     @Inject(
             method = "placeNewPlayer(Lnet/minecraft/network/Connection;"

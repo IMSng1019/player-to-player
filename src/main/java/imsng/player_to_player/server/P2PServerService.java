@@ -118,9 +118,11 @@ public final class P2PServerService {
         //     世界名分割，世界被替换/重置后旧 WAL 仍会被 RegionFileProbe 当作"服务端已有
         //     数据"，把旧世界区块下发给新世界。必须在这些状态被加载前完成识别与隔离。
         WorldIdentityMarker worldMarker;
+        imsng.player_to_player.metadata.MetadataStore recovered;
         try {
             worldMarker = WorldIdentityMarker.bind(paths, worldRoot,
                     server.getWorldData().getLevelName(), server.getWorldData().worldGenOptions().seed());
+            recovered = imsng.player_to_player.metadata.MetadataRecovery.open(server, worldMarker, paths.metadataDir());
         } catch (java.io.IOException failure) {
             throw new IllegalStateException("世界身份核验或旧状态隔离失败，停止加载 P2P 世界数据", failure);
         }
@@ -173,12 +175,8 @@ public final class P2PServerService {
 
         // c/d. 控制服务器 + 全部消息处理器
         ControlServer control = new ControlServer(config.controlPort);
-        try {
-            worldMetadata = new imsng.player_to_player.metadata.MetadataService(
-                    server, groups, registry, players, control, paths.metadataDir());
-        } catch (java.io.IOException error) {
-            throw new IllegalStateException("权威世界元数据恢复失败，拒绝开放控制服务", error);
-        }
+        worldMetadata = new imsng.player_to_player.metadata.MetadataService(
+                server, groups, registry, players, control, recovered);
         // 权限下发（Phase 4 收口）：物理服务端 ops 名单是唯一权威，按"组 → 组成员"
         // 把真实等级推给该组主客户端，由它在自己的集成服务端精确落权。
         PermissionRelay permissions = new PermissionRelay(server, groups);

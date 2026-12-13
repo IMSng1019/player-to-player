@@ -90,21 +90,22 @@ public final class MetadataRuntime {
     public static synchronized void registerAdapter(MetadataAdapter adapter) {
         Objects.requireNonNull(adapter);
         for (String field : adapter.fields()) {
-            if (MetadataFieldPolicy.ownership(field) != MetadataAdapter.Ownership.PRESERVED)
+            if (field.startsWith("__p2p") || field.equals(MetadataRecovery.DISK_TOKEN)
+                    || MetadataFieldPolicy.ownership(field) != MetadataAdapter.Ownership.PRESERVED)
                 throw new IllegalArgumentException("字段已有原版或模组适配器: " + field);
         }
         for (String field : adapter.fields()) MetadataFieldPolicy.registerField(field, adapter.ownership());
         ADAPTERS.add(adapter);
     }
 
-    /** 创建启动 Data，先隔离独立玩家/模拟时钟，再允许扩展准备自己的派生字段。 */
+    /** 创建启动 Data，扩展准备各自的派生字段后，重新校验独立玩家与本次启动时钟。 */
     public static CompoundTag startupData(CompoundTag localData, CompoundTag authority) {
         CompoundTag result = MetadataFieldPolicy.startupData(localData, authority);
         for (MetadataAdapter adapter : ADAPTERS) adapter.applyStartup(result, authority.copy());
         // 扩展也不得越过玩家数据和模拟时钟的边界。
         result.remove("Player");
         if (localData.contains("Player")) result.put("Player", localData.get("Player").copy());
-        if (localData.contains("Time", Tag.TAG_ANY_NUMERIC)) result.putLong("Time", localData.getLong("Time"));
+        if (authority.contains("Time", Tag.TAG_LONG)) result.putLong("Time", authority.getLong("Time"));
         return result;
     }
 
@@ -127,10 +128,8 @@ public final class MetadataRuntime {
         finally { CAPTURING.set(wasCapturing); }
         data.remove("Player");
         RuntimeState state = state(server);
-        for (String key : state.mirror.getAllKeys()) {
-            if (MetadataFieldPolicy.ownership(key) == MetadataAdapter.Ownership.PRESERVED && !data.contains(key))
-                data.put(key, state.mirror.get(key).copy());
-        }
+        MetadataOriginalData.preserve(data, state.mirror);
+        data.remove(MetadataRecovery.DISK_TOKEN);
         for (MetadataAdapter adapter : ADAPTERS) {
             CompoundTag extension = adapter.capture(server);
             for (String key : extension.getAllKeys()) {
@@ -416,6 +415,8 @@ public final class MetadataRuntime {
                 CompoundTag result = authority.copy();
                 for (String key : new ArrayList<>(result.getAllKeys()))
                     if (key.startsWith("__p2p")) result.remove(key);
+                // 仅中心原版存档持有配对标记。计算端不能将其变成另一个世界的恢复依据。
+                if (NodeContext.get().isServer()) MetadataRecovery.stamp(result, authority);
                 result.remove("Player");
                 if (original.contains("Player")) result.put("Player", original.get("Player").copy());
                 if (!NodeContext.get().isServer() && original.contains("Time"))

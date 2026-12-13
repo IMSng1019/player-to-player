@@ -114,9 +114,7 @@ final class MetadataSchedules {
             // 先durable移除队列并登记可能执行，再派发；重启不会重复非幂等函数。
             service.commitData(data, UUID.randomUUID().toString(), false);
             MetadataRuntime.replaceScheduled(server, remaining);
-            JsonObject message = new JsonObject();
-            message.addProperty("worldId", WorldId.current());
-            message.addProperty("term", MetadataService.term());
+            JsonObject message = service.eventHeader();
             message.addProperty("action", "function");
             message.addProperty("invocationId", invocation);
             message.addProperty("function", (type.endsWith("function_tag") ? "#" : "") + callback.getString("Name"));
@@ -153,10 +151,8 @@ final class MetadataSchedules {
                     service.commitData(result, UUID.randomUUID().toString(), false);
                     if (!accepted) MetadataRuntime.replaceScheduled(server, result.getList("ScheduledEvents", Tag.TAG_COMPOUND));
                     else {
-                        JsonObject confirmed = new JsonObject();
+                        JsonObject confirmed = service.eventHeader();
                         confirmed.addProperty("action", "invocation_confirmed");
-                        confirmed.addProperty("worldId", WorldId.current());
-                        confirmed.addProperty("term", MetadataService.term());
                         confirmed.addProperty("invocationId", invocation);
                         connection.send(ControlMessage.of(MessageType.METADATA_EVENT, confirmed));
                     }
@@ -179,12 +175,5 @@ final class MetadataSchedules {
             if (((CompoundTag) entry).getLong("TriggerTime") <= gameTime) return collector.collect();
         }
         return null;
-    }
-
-    private static final class WorldId {
-        static String current() {
-            CompoundTag root = new CompoundTag(); root.put("Data", MetadataService.committedData());
-            return imsng.player_to_player.world.WorldIdentity.ofLevelData(root).orElseThrow();
-        }
     }
 }

@@ -85,17 +85,21 @@ class WorkerProcessSmokeTest {
         var returnTickets = new java.util.concurrent.atomic.AtomicBoolean();
         var attempted = new CompletableFuture<JsonObject>();
         MetadataSnapshot metadata = metadataFixture();
+        MetadataLineage lineage = MetadataLineage.require(metadata.data());
         byte[] metadataBytes = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         AtomicInteger metadataAcks = new AtomicInteger();
         ControlConnection remote = new ControlConnection() {
             public void send(ControlMessage message) { }
             public CompletableFuture<ControlMessage> request(ControlMessage message) {
                 if (message.type() == MessageType.METADATA_SNAPSHOT_REQUEST) {
-                    return CompletableFuture.completedFuture(message.reply(MessageType.METADATA_SNAPSHOT, new JsonObject(), metadataBytes));
+                    JsonObject header = new JsonObject();
+                    lineage.putInto(header);
+                    return CompletableFuture.completedFuture(message.reply(MessageType.METADATA_SNAPSHOT, header, metadataBytes));
                 }
                 if (message.type() == MessageType.METADATA_ACK) {
                     metadataAcks.incrementAndGet();
                     JsonObject ack = new JsonObject(); ack.addProperty("accepted", true);
+                    lineage.putInto(ack);
                     return CompletableFuture.completedFuture(message.reply(MessageType.METADATA_ACK, ack, null));
                 }
                 if (message.type() == MessageType.IDLE_TICKETS && returnTickets.get()) {
@@ -285,6 +289,7 @@ class WorkerProcessSmokeTest {
             data.getCompound("DataPacks").getList("Enabled", 8)
                     .removeIf(pack -> pack.getAsString().equals("fabric-gametest-api-v1"));
         }
+        new MetadataLineage(UUID.randomUUID(), UUID.randomUUID()).putInto(data);
         var root = new net.minecraft.nbt.CompoundTag(); root.put("Data", data);
         return new MetadataSnapshot(imsng.player_to_player.world.WorldIdentity.ofLevelData(root).orElseThrow(), 4, 2, data);
     }

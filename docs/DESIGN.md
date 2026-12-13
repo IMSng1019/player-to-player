@@ -329,7 +329,7 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
 - 不改动原版存档格式与网络协议语义；Mixin 全部配置门控（关掉即回退原版行为）。
 - 不引入第三方依赖：Netty/GSON 用 MC 自带，加密用 JDK，HTTP 用 `java.net.http`。
 - Mojang 官方映射；`src/main` 不得引用客户端专用类。
-- 当前控制协议为 **v11**，升级和存档隔离见[一致性说明](CONSISTENCY.md)。
+- 当前控制协议为 **v12**，升级和存档隔离见[一致性说明](CONSISTENCY.md)。
 - v4 引入了以下退出与回执字段。`EXIT_COMMIT` 增加 `writtenChunks[]` 并取消新事务的
   preserveExisting 区块帧；`CHUNK_RELEASE` 增加稳定 `releaseId`，新增
   `CHUNK_RELEASE_RECEIPT_CONFIRM(29)`。这是显式的不向后兼容变更，v3/v4 节点握手时
@@ -351,7 +351,7 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
       → 目标区块+四邻被某在线组占用 → secondary（附 primaryClientId）
       → 否则 → primary（GroupTable 建组，groupId == 主客户端 clientId）
   → ROLE_ASSIGN(31) 回到客户端：
-      primary  → LocalWorldLauncher：环境骨架(level.dat 等) 复制为 data/primary/<世界名> 存档
+      primary  → LocalWorldLauncher：校验实例和恢复代次，按中心字段快照安装本地存档
                  → GroupRuntime.arm() → 编排性断开 → WorldOpenFlows 打开本地世界
                  → SERVER_STARTED 时 GroupRuntime.tryAttach 接管 → GroupHost 发布 LAN 端口
       secondary → SecondaryJoiner：先挂会话监听器再发 P2P_CONNECT_REQUEST(40)
@@ -374,9 +374,8 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
   客户端会沿用旧本地存档、服务端会沿用旧 WAL，造成双向静默污染。身份 = level.dat 的
   `Data.WorldGenSettings`（缺失时回退 `RandomSeed`+`Generator`）递归规范化后的 SHA-256；
   刻意不含 `DataVersion`/`LastPlayed`/内嵌玩家（每局都变，算进去会每次加入都误判）。
-  两处落点：**客户端** `LocalWorldLauncher.prepareSave` 身份不一致即隔离旧存档（同级改名）
-  并从服务端骨架重建，重建/校验通过的结论经 `GroupRuntime.GroupPlan` 镜像到 main 源集，
-  仅用于识别存档来源。中心服通过 `WorldIdentityMarker.bind` 核对世界实例标记，
+  计算端通过 MetadataFiles.prepareSave 同时核对生成哈希、世界实例和恢复代次，隔离无法确认来源的旧目录。
+  中心服通过 WorldIdentityMarker.bind 核对世界实例标记，
   换档时隔离旧状态。未标记且存在非空运行目录时拒绝继续载入。
 - **加载门控**在原版 `scheduleChunkLoad` 读取时等待上一代释放确认，再按目标格与四邻申请。
   授予后等待该键的合并发布，有中心数据就读取中心的权威快照，否则取已提交的继承数据。
