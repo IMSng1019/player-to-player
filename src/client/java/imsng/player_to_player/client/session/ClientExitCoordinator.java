@@ -182,7 +182,21 @@ public final class ClientExitCoordinator {
 
             // 游戏连接断开不再隐式停止集成服：显式通知独立计算进程保存并停服。
             // finalBundle只有子服SERVER_STOPPED之后的耐久本机尾部就绪事件才能完成。
-            WorkerProcess.stopForExit().join();
+            // EXIT_BEGIN 到尾部核对之间仍可能断线。重连后再次确认同一个清单，
+            // 保留原冻结进程和原 shutdownId；未收到确认绝不跳到最终包提交。
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    WorkerProcess.stopForExit().join();
+                    break;
+                } catch (java.util.concurrent.CompletionException failure) {
+                    LOGGER.warn("停服尾部未获确认，保留冻结并重试: shutdownId={} attempt={} cause={}",
+                            shutdownId, attempt, failure.getCause().toString());
+                    sleepUninterruptibly(Math.min(30, attempt), TimeUnit.SECONDS);
+                    var confirmed = transaction.beginUntilAccepted(begin.manifest());
+                    if (!begin.manifest().equals(confirmed.manifest()))
+                        throw new IllegalStateException("退出重连后中心确认清单已变化，禁止覆盖");
+                }
+            }
 
             phaseStarted = System.nanoTime();
             ExitBundle bundle = finalBundle.join();

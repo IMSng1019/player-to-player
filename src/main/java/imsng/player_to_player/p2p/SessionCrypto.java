@@ -30,10 +30,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@code [8 字节大端 seq][GCM 密文+tag]}，nonce = 4 字节方向常量 ++
  *       8 字节大端 seq（共 12 字节）—— seq 单调递增保证同一密钥下 nonce 永不重复。</li>
  * </ol>
- * <b>防重放</b>：接收方维护"已见最大 seq"水位线，{@code seq <= 水位线} 的帧
- * 一律拒绝。<b>Phase 1 取舍</b>：该策略同时拒绝了 UDP 乱序到达的旧包 ——
- * 即乱序包按丢包处理，由上层可靠性协议（Phase 2）重传；换来实现简单且
- * 无需滑动窗口位图。
+ * <b>防重放</b>：接收方只允许窗口内尚未认证通过的序号。数据、ACK 和保活共用
+ * 序号空间，后发的 ACK 先到时不能把仍在途的数据误判为重放，可靠流自行排序。
  * <p>
  * <b>中间人防护（Phase 2 已收口）</b>：公钥本身仍走打洞 UDP 明文交换，但双方公钥
  * 指纹已先经服务端<b>控制信道</b>（TCP，身份由 HELLO 握手锚定）交换，
@@ -78,8 +76,11 @@ public final class SessionCrypto {
 
     /** 发送序号（从 1 开始，0 保留表示"未发送过"）。 */
     private final AtomicLong sendSeq = new AtomicLong(0);
-    /** 接收水位线：已接受的最大 seq，小于等于它的帧一律拒绝（防重放）。 */
-    private final AtomicLong recvHighWater = new AtomicLong(0);
+    /** 覆盖双向 256 帧在途数据及其 ACK、保活和重传。仅在同步的 decrypt 中访问。 */
+    private static final int REPLAY_WINDOW = 1024;
+    private long recvHighWater;
+    // 每个槽保存完整序号。窗口内两个序号不会撞槽，窗口移动或跳跃时无需清表。
+    private final long[] authenticated = new long[REPLAY_WINDOW];
 
     private SessionCrypto(SecretKeySpec sendKey, byte[] sendDir, SecretKeySpec recvKey, byte[] recvDir) {
         this.sendKey = sendKey;
@@ -158,7 +159,7 @@ public final class SessionCrypto {
     }
 
     /**
-     * 解密一帧；重放（seq <= 水位线）、篡改（GCM tag 校验失败）、畸形帧
+     * 解密一帧；重放、窗口外的过期帧、篡改（GCM tag 校验失败）、畸形帧
      * 一律抛 {@link GeneralSecurityException}，调用方按无效包丢弃。
      */
     public synchronized byte[] decrypt(byte[] frame) throws GeneralSecurityException {
@@ -167,9 +168,9 @@ public final class SessionCrypto {
         }
         ByteBuffer buf = ByteBuffer.wrap(frame);
         long seq = buf.getLong();
-        // 防重放水位线：先校验后推进（解密失败不能推进，否则攻击者可用垃圾帧挤掉合法 seq）
-        if (seq <= recvHighWater.get()) {
-            throw new GeneralSecurityException("重放或乱序旧帧: seq=" + seq);
+        int slot = (int) (seq & (REPLAY_WINDOW - 1));
+        if (seq <= 0 || seq <= recvHighWater - REPLAY_WINDOW || authenticated[slot] == seq) {
+            throw new GeneralSecurityException("重放或过期帧: seq=" + seq);
         }
         byte[] ciphertext = new byte[frame.length - SEQ_BYTES];
         buf.get(ciphertext);
@@ -177,7 +178,9 @@ public final class SessionCrypto {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, recvKey, new GCMParameterSpec(GCM_TAG_BITS, nonce(recvDir, seq)));
         byte[] plaintext = cipher.doFinal(ciphertext); // tag 不符在此抛 AEADBadTagException
-        recvHighWater.set(seq); // 认证通过才推进水位线
+        // 序号本身在帧头中可见，必须等标签校验通过才允许占槽或挤出旧序号。
+        authenticated[slot] = seq;
+        recvHighWater = Math.max(recvHighWater, seq);
         return plaintext;
     }
 

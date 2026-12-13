@@ -18,6 +18,27 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 断连和请求登记必须处于同一生命周期边界，否则无超时RPC可能永远挂起。 */
 class WorkerRpcTest {
     @Test
+    void parentLossOnlySkipsTheTwoTerminalNotifications() {
+        WorkerRpc rpc = new WorkerRpc(message -> new CompletableFuture<>(), (connection, message) -> { });
+        var sent = new java.util.ArrayList<String>();
+        rpc.attach(new UnansweredConnection() {
+            @Override public void send(ControlMessage message) {
+                sent.add(message.json().get("op").getAsString());
+            }
+        });
+        // 正常关服必须保留两次通知，否则父进程无法确认停止或回收资源。
+        rpc.emit("stopped", null, null);
+        rpc.emit("server_stopped", null, null);
+        rpc.disconnected();
+        // 父进程先结束，随后 GroupRuntime.detach 和 Fabric SERVER_STOPPED 仍会依次触发。
+        assertDoesNotThrow(() -> rpc.emit("stopped", null, null));
+        assertDoesNotThrow(() -> rpc.emit("server_stopped", null, null));
+        assertEquals(java.util.List.of("stopped", "server_stopped"), sent);
+        assertThrows(IllegalStateException.class, () -> rpc.emit("ready", null, null));
+        assertTrue(rpc.request("exit_bundle", null).isCompletedExceptionally());
+    }
+
+    @Test
     void disconnectReleasesLockBeforeCompletingOldRequests() {
         WorkerRpc rpc = new WorkerRpc(message -> new CompletableFuture<>(), (connection, message) -> { });
         rpc.attach(new UnansweredConnection());

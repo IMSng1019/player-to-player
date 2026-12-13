@@ -21,6 +21,7 @@ import imsng.player_to_player.env.ModPrefixResolver;
 import imsng.player_to_player.group.ChatRelay;
 import imsng.player_to_player.group.CommandRelayClient;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.group.GroupHandoffPreparation;
 import imsng.player_to_player.group.ExitTransactionClient;
 import imsng.player_to_player.group.LocalPermissions;
@@ -231,7 +232,10 @@ public final class WorldSession {
         Minecraft client = Minecraft.getInstance();
         client.execute(() -> {
             if (expectedGeneration != generation) return;
-            if (conn != null && !isCurrentConnection(conn)) return;
+            // 准备落点期间中心连接也可能断开。此时仍需回收本次启动的计算进程，
+            // 只校验会话归属；新连接或新一代会话不受旧失败回调影响。
+            ControlClient active = controlClient;
+            if (conn != null && (active == null || !active.ownsConnection(conn))) return;
             // 已经进入目标世界后不接受迟到准备错误；实际断开错误由原版网络界面呈现。
             ServerData currentServer = client.getCurrentServer();
             boolean inGroupWorld = client.isLocalServer() || (currentServer != null
@@ -928,7 +932,9 @@ public final class WorldSession {
                     ctx.setGroupId(groupId);
                     ctx.setClientRole(ClientRole.PRIMARY);
                     LOGGER.info("角色指派: 主客户端（组 {}），启动本地组世界", groupId);
-                    LocalWorldLauncher.launchPrepared(minecraft, conn, prepared, groupId, false);
+                    String contact = JsonUtil.getString(assign.json(), "joinContact", "");
+                    LocalWorldLauncher.launchPrepared(minecraft, conn, prepared, groupId, false,
+                            contact.isBlank() ? null : ChunkKey.parse(contact));
                 }
                 case "secondary" -> {
                     ctx.setGroupId(groupId);
@@ -1015,8 +1021,12 @@ public final class WorldSession {
                     || !JsonUtil.getBoolean(ack.json(), "accepted", false)) {
                 throw new IllegalStateException("退出重连 HELLO 被物理服务端拒绝");
             }
+            // 新连接只恢复退出事务及其世界字段核对，旧模拟组的其他请求仍绑定断开的连接。
+            WorkerProcess.verifyExitConnection(connection, playerId);
             ControlClient previous;
             synchronized (SESSION_LOCK) {
+                if (controlClient != existing || !playerId.equals(sessionPlayerId))
+                    throw new IllegalStateException("退出重连期间原会话已切换");
                 previous = controlClient;
                 controlClient = replacement;
                 sessionControlPort = reconnectPort;

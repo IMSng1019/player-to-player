@@ -2,13 +2,18 @@ package imsng.player_to_player.group;
 
 import com.google.gson.JsonObject;
 import imsng.player_to_player.group.CommandRelayClient.TeleportTarget;
+import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
 import org.junit.jupiter.api.Test;
 
+import java.net.SocketAddress;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -17,6 +22,35 @@ import static org.junit.jupiter.api.Assertions.*;
 class CommandRelayClientTest {
     private static final UUID PLAYER = UUID.randomUUID();
     private static final ChunkKey CHUNK = new ChunkKey("minecraft:the_nether", -1, 8);
+
+    /** 断网恢复后同一 tick 可能收齐一批命令。首条没有收到回执，也要按原序排完剩余请求。 */
+    @Test
+    void backlogEnqueuesInOrderWithoutWaitingForResponses() {
+        List<String> commands = new CopyOnWriteArrayList<>();
+        List<Thread> callers = new CopyOnWriteArrayList<>();
+        ControlConnection connection = new ControlConnection() {
+            @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                assertEquals(MessageType.COMMAND_RELAY, message.type());
+                commands.add(message.json().get("command").getAsString());
+                callers.add(Thread.currentThread());
+                return new CompletableFuture<>(); // 挂起所有应答，模拟上行出现等待。
+            }
+            @Override public void send(ControlMessage message) { fail("指令需要关联回执"); }
+            @Override public SocketAddress remoteAddress() { return null; }
+            @Override public UUID peerId() { return null; }
+            @Override public void setPeerId(UUID peerId) { }
+            @Override public boolean isOpen() { return true; }
+            @Override public void close() { }
+        };
+        List<String> batch = List.of("say B_0", "say B_1", "say B_2", "say B_3");
+        for (String command : batch) {
+            JsonObject json = new JsonObject();
+            json.addProperty("command", command);
+            CommandRelayClient.uplink(connection, PLAYER, json);
+        }
+        assertEquals(batch, commands);
+        assertEquals(java.util.Collections.nCopies(batch.size(), Thread.currentThread()), callers);
+    }
 
     private static JsonObject fields() {
         JsonObject json = new JsonObject();

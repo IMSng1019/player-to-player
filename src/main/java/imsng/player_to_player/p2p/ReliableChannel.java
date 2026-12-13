@@ -9,7 +9,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
-import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ScheduledFuture;
@@ -38,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <ul>
  *   <li><b>发送窗口</b> {@value #SEND_WINDOW} 帧：窗口满时 {@link #outputStream()}
  *       的 write 阻塞（对隧道 pump 线程形成天然反压）；</li>
- *   <li><b>重传</b>：定时器检查最旧未确认帧，超 RTO 只重传该帧（接收方缓存乱序帧，
+ *   <li><b>重传</b>：连续三个重复 ACK 主动补发一次缺帧，超 RTO 则从最旧缺口分批补发（接收方缓存乱序帧，
  *       累计 ACK 会在补洞后一次性前跳），RTO 指数退避、有进展即复位；</li>
  *   <li><b>接收侧流控</b>：已交付未被读走的字节超过 {@value #MAX_BUFFERED_BYTES}
  *       时暂停交付（也就不推进累计 ACK），发送方自然被窗口限速 ——
@@ -69,6 +68,8 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     /** 初始 RTO（毫秒）与上限。 */
     private static final long RTO_INITIAL_MILLIS = 400;
     private static final long RTO_MAX_MILLIS = 4_000;
+    /** 即使整窗丢失，一次调度也只补发约 19 KiB，避免瞬间重复发送全部 300 KiB。 */
+    private static final int RETRANSMIT_BATCH = 16;
     /** close() 等待对端确认尾部数据（含 FIN）的最长时间（毫秒）。 */
     private static final long CLOSE_LINGER_MILLIS = 3_000;
 
@@ -88,6 +89,11 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     private int nextSeq;
     /** 已全部确认的最小未确认序号（= 对端 cumAck 的最大观测值）。 */
     private volatile int sendBase;
+    /** 同一个缺口只触发一次快速重传，避免高度乱序或接收端流控时连续放大发包量。 */
+    private int duplicateAcks;
+    /** 只修复超时时已在途的窗口。上批末尾获累计确认后，下一轮调度才继续。 */
+    private int recoveryEnd;
+    private int batchEnd;
     /** 最近一次窗口推进/发送时刻与当前 RTO（重传判据）。 */
     private volatile long lastProgressAt = System.currentTimeMillis();
     private volatile long rtoMillis = RTO_INITIAL_MILLIS;
@@ -126,7 +132,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
         this.transport = transport;
         this.label = label;
         transport.setReceiver(this::onFrame);
-        // 定时器只做轻量判断 + 至多一次 UDP 发送，符合 scheduler() 短任务约束
+        // 每次调度只处理一小批，不等待确认或休眠。
         this.retransmitTask = ThreadPools.scheduler().scheduleWithFixedDelay(
                 this::checkRetransmit, RTO_CHECK_MILLIS, RTO_CHECK_MILLIS, TimeUnit.MILLISECONDS);
     }
@@ -229,6 +235,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             buf.put(payload, off, len);
         }
         byte[] frame = buf.array();
+        if (unacked.isEmpty()) lastProgressAt = System.currentTimeMillis();
         unacked.put(seq, frame);
         transport.send(frame);
     }
@@ -252,40 +259,54 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
         }
     }
 
-    /** 重传检查（scheduler 线程）：最旧未确认帧滞留超 RTO 则重传它并退避。 */
+    /** 重传检查（scheduler 线程）：无进展时按指数退避试探，恢复后逐批追赶积压。 */
     private void checkRetransmit() {
-        if (!open.get()) {
-            return;
+        int first, end;
+        synchronized (sendLock) {
+            if (!open.get() || unacked.isEmpty()) return;
+            long now = System.currentTimeMillis();
+            // 后续写入可能不断填满发送窗口。只追到本轮超时前的上界，不把刚发送的
+            // 新数据当作积压。确认可能跨过整批（对端已有缓存），从最新缺口继续。
+            boolean resume = sendBase >= batchEnd && sendBase < recoveryEnd;
+            if (!resume) {
+                if (now - lastProgressAt < rtoMillis) return;
+                recoveryEnd = nextSeq;
+                rtoMillis = Math.min(rtoMillis * 2, RTO_MAX_MILLIS);
+            }
+            first = sendBase;
+            end = batchEnd = first + Math.min(RETRANSMIT_BATCH, recoveryEnd - first);
+            // 先更新计时再交给传输层，避免快速回来的 ACK 被旧的退避值覆盖。
+            lastProgressAt = now;
         }
-        Map.Entry<Integer, byte[]> oldest = unacked.firstEntry();
-        if (oldest == null) {
-            return;
+        for (int seq = first; seq < end && open.get(); seq++) {
+            byte[] frame = unacked.get(seq);
+            if (frame != null) transport.send(frame);
         }
-        long now = System.currentTimeMillis();
-        if (now - lastProgressAt < rtoMillis) {
-            return;
-        }
-        // 只重传最旧的一帧：接收方缓存乱序帧，补上洞后累计 ACK 一次性前跳
-        transport.send(oldest.getValue());
-        lastProgressAt = now;
-        rtoMillis = Math.min(rtoMillis * 2, RTO_MAX_MILLIS);
-        LOGGER.debug("通道 {} 重传 seq={} (rto→{}ms)", label, oldest.getKey(), rtoMillis);
+        LOGGER.debug("通道 {} 补发区间 [{}, {})", label, first, end);
     }
 
     /** 处理入站 ACK：丢弃已确认帧、推进窗口、唤醒写者。 */
     private void onAck(int cumAck) {
-        if (cumAck <= sendBase) {
-            return; // 迟到/重复 ACK
-        }
-        unacked.headMap(cumAck).clear();
+        byte[] retry;
         synchronized (sendLock) {
+            // 只能确认本端已经发出的连续前缀，不能让越界 ACK 删除尚未交付的数据。
+            if (cumAck < sendBase || cumAck > nextSeq) return;
             if (cumAck > sendBase) {
+                unacked.headMap(cumAck).clear();
                 sendBase = cumAck;
+                duplicateAcks = 0;
                 lastProgressAt = System.currentTimeMillis();
                 rtoMillis = RTO_INITIAL_MILLIS; // 有进展即复位退避
                 sendLock.notifyAll();
+                return;
             }
+            // 接收端每缓存一帧都会回报当前缺口；不等 400 ms 定时器就能补发。
+            // ACK 本身也可能乱序，因此不能每次重复都发；快速重传再丢仍有 RTO 兜底。
+            if (sendBase == nextSeq || duplicateAcks >= 3 || ++duplicateAcks < 3) return;
+            retry = unacked.get(sendBase);
+            lastProgressAt = System.currentTimeMillis();
         }
+        if (retry != null) transport.send(retry);
     }
 
     // ---------------------------------------------------------------- 接收侧

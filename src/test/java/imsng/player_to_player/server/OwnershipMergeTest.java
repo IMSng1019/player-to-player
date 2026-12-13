@@ -183,8 +183,16 @@ class OwnershipMergeTest {
         assertTrue(registry.release(key, source.id));
         election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 2L << 30, 4L << 30));
         election.report(target.id, new ComputeScore("weak", 1000, 0, "unknown", 2L << 30, 4L << 30));
-        assertTrue(registry.tryClaim(blocker, source.id, groups.primaryAuthority(source.id)).mergeable());
-        JsonObject request = new MergeContact(blocker, blocker).toJson();
+        JsonObject assignment = assignNewcomer(blocker);
+        assertEquals("primary", assignment.get("role").getAsString());
+        assertTrue(assignment.has("joinContact"), "强者必须在登录前获知应主动申请的落点");
+        ChunkKey contact = ChunkKey.parse(assignment.get("joinContact").getAsString());
+        assertEquals(blocker, contact);
+        assertTrue(registry.claimsOf(source.id).isEmpty(), "指派本身不能提前获得读写权");
+        assertEquals(target.id, registry.ownerOf(blocker));
+        var denied = registry.tryClaim(contact, source.id, groups.primaryAuthority(source.id));
+        assertTrue(denied.mergeable());
+        JsonObject request = new MergeContact(contact, denied.blockingChunk()).toJson();
         request.addProperty("recheckContact", true);
         requestMerge(request);
         plan = source.message(MessageType.MERGE_PLAN);
@@ -196,6 +204,38 @@ class OwnershipMergeTest {
         confirm(source, Map.of(blocker, blocker));
         assertNotNull(target.message(MessageType.MERGE_START));
         assertEquals(1, coordinator.contactStats().directPlans());
+    }
+
+    private JsonObject assignNewcomer(ChunkKey entry) {
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, new PlayerTable(), new PermissionRelay(null, groups));
+        roles.assignRole(source, ControlMessage.of(MessageType.ROLE_REQUEST), source.id, entry);
+        return source.message(MessageType.ROLE_ASSIGN);
+    }
+
+    @Test
+    void strongerNeighbourRequestsOwnPositionInsteadOfOccupiedBuffer() {
+        assertTrue(registry.release(key, source.id));
+        election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 2L << 30, 4L << 30));
+        election.report(target.id, new ComputeScore("weak", 1000, 0, "unknown", 2L << 30, 4L << 30));
+        JsonObject assignment = assignNewcomer(requested);
+        assertEquals(requested.asString(), assignment.get("joinContact").getAsString());
+        assertNull(registry.ownerOf(requested));
+        assertEquals(target.id, registry.ownerOf(blocker));
+    }
+
+    @Test
+    void independentPrimaryAndMemoryLimitedSecondaryDoNotPreclaim() {
+        assertTrue(registry.release(key, source.id));
+        election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 1L << 27, 4L << 30));
+        election.report(target.id, new ComputeScore("weak", 1000, 0, "unknown", 2L << 30, 4L << 30));
+        JsonObject independent = assignNewcomer(key);
+        assertEquals("primary", independent.get("role").getAsString());
+        assertFalse(independent.has("joinContact"));
+        JsonObject secondary = assignNewcomer(blocker);
+        assertEquals("secondary", secondary.get("role").getAsString());
+        assertFalse(secondary.has("joinContact"));
+        assertEquals(target.id, registry.ownerOf(blocker));
     }
 
     @Test

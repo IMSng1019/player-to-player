@@ -1,5 +1,6 @@
 package imsng.player_to_player.mixin;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityPersistentStorage;
 import net.minecraft.world.level.entity.EntitySectionStorage;
@@ -15,4 +16,8 @@ public interface EntityManagerAccess {
 
     @Accessor("sectionStorage")
     EntitySectionStorage<Entity> player_to_player$sections();
+
+    /** 只在维度主线程检查是否已排空。值是原版私有的 PENDING / LOADED 状态，不改写它。 */
+    @Accessor("chunkLoadStatuses")
+    Long2ObjectMap<?> player_to_player$columnStatuses();
 }

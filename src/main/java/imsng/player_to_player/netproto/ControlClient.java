@@ -124,6 +124,11 @@ public final class ControlClient implements HandlerRegistry {
         return conn != null && conn.isOpen() ? conn : null;
     }
 
+    /** 仅供清理失败的准备任务核对归属。连接已断开时也保留身份，不能用作可发送判断。 */
+    public boolean ownsConnection(ControlConnection expected) {
+        return expected != null && connection == expected;
+    }
+
     /** 关闭连接并释放事件循环（幂等）。 */
     public synchronized void close() {
         NettyControlConnection conn = connection;

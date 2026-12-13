@@ -13,6 +13,7 @@ import imsng.player_to_player.metadata.MetadataFiles;
 import imsng.player_to_player.metadata.MetadataLineage;
 import imsng.player_to_player.world.WorldIdentity;
 import imsng.player_to_player.runtime.WorkerProcess;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.client.env.EnvironmentPreflightClient;
 import imsng.player_to_player.util.ThreadPools;
 import net.minecraft.client.Minecraft;
@@ -103,6 +104,11 @@ public final class LocalWorldLauncher {
      */
     public static void launchPrepared(Minecraft minecraft, ControlConnection conn,
                                       PreparedWorld world, UUID groupId, boolean promotion) {
+        launchPrepared(minecraft, conn, world, groupId, promotion, null);
+    }
+
+    public static void launchPrepared(Minecraft minecraft, ControlConnection conn,
+                                      PreparedWorld world, UUID groupId, boolean promotion, ChunkKey joinContact) {
         // 独立JVM加载同步来的Fabric服务端环境；启动和IO不占渲染线程。
         // 子服READY之前保留当前游戏连接，失败时不会先把玩家移入半启动世界。
         ThreadPools.startBlocking("worker-launch", () -> {
@@ -120,6 +126,13 @@ public final class LocalWorldLauncher {
                 // 普通上线仍按原顺序发布。接管时把本次房主登录桥与工作服绑定，只有
                 // 该连接实际 JOIN 后才让中心放行跟随者，避免同时进入首次配置阶段。
                 if (!promotion) GroupHost.startWorker(gamePort, conn, groupId, 0);
+                if (joinContact != null) {
+                    // 先接待旧组预同步，再让本地房主进入。空区块上的第一次玩家 tick
+                    // 会同步等待地形，若此时才开始合并，客户端已在向虚空预测下落。
+                    WorkerProcess.awaitJoinChunk(conn, joinContact);
+                    if (!WorldSession.isCurrentConnection(conn)) return;
+                    LOGGER.info("登录区块已授权并加载: {}", joinContact.asString());
+                }
                 int bridgePort = WorkerProcess.openLocalPlayerBridge();
                 if (promotion) GroupHost.startWorker(gamePort, conn, groupId, bridgePort);
                 minecraft.execute(() -> {

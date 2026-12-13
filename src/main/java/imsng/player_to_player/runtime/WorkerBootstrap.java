@@ -7,6 +7,7 @@ import imsng.player_to_player.group.*;
 import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.mixin.ServerConnectionListenerAccess;
 import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
@@ -39,6 +40,7 @@ public final class WorkerBootstrap {
     private static volatile boolean retired;
     private static CompletableFuture<ControlMessage> stopFuture;
     private static volatile boolean remoteConnected = true;
+    private static volatile UUID adoptedExit;
     private static Path bundlePath;
     private static final CountDownLatch RELEASE = new CountDownLatch(1);
     private WorkerBootstrap() { }
@@ -150,7 +152,7 @@ public final class WorkerBootstrap {
             GroupRuntime.arm(new GroupRuntime.GroupPlan(context.groupId(), new RemoteControl(),
                     JsonUtil.getString(spec, "worldIdentity", ""),
                     JsonUtil.getInt(spec, "claimRetrySeconds", 2), server -> {
-                JsonObject ready = new JsonObject(); ready.addProperty("port", server.getPort());
+                JsonObject ready = new JsonObject(); ready.addProperty("port", boundGamePort(server));
                 ready.addProperty("runtimeId", spec.get("runtimeId").getAsString());
                 ready.addProperty("runtimeHash", spec.get("runtimeHash").getAsString());
                 ready.addProperty("manifestHash", manifest.globalHash());
@@ -160,6 +162,20 @@ public final class WorkerBootstrap {
         } catch (Exception error) {
             throw new IllegalStateException("独立计算进程初始化失败；拒绝退回无门控服务器", error);
         }
+    }
+
+    /** 只有已绑定到本机的原版监听器才是游戏桥目标。忽略内存通道及其他接口。 */
+    private static int boundGamePort(MinecraftServer server) {
+        var listeners = ((ServerConnectionListenerAccess) server.getConnection()).player_to_player$listeners();
+        synchronized (listeners) {
+            for (var binding : listeners) {
+                if (binding.isSuccess() && binding.channel().isActive()
+                        && binding.channel().localAddress() instanceof java.net.InetSocketAddress address
+                        && address.getAddress() != null && address.getAddress().isLoopbackAddress()
+                        && address.getPort() > 0) return address.getPort();
+            }
+        }
+        throw new IllegalStateException("计算实例未绑定本机游戏端口");
     }
 
     private static CompletionStage<ControlMessage> handle(ControlMessage message) {
@@ -211,9 +227,19 @@ public final class WorkerBootstrap {
                     return GroupRuntime.beginExitDrain(UUID.fromString(message.json().get("shutdownId").getAsString()))
                             .thenApply(manifest -> ControlMessage.of(MessageType.WORKER_EVENT, manifest.toJson()));
                 }
-                case "exit_adopt" -> GroupRuntime.adoptExitManifest(ExitManifest.fromJson(message.json()));
+                case "exit_adopt" -> {
+                    ExitManifest manifest = ExitManifest.fromJson(message.json());
+                    GroupRuntime.adoptExitManifest(manifest);
+                    adoptedExit = manifest.shutdownId();
+                }
                 case "stop" -> {
-                    return stopWithMetadata();
+                    return stopWithMetadata(null);
+                }
+                case "exit_stop" -> {
+                    UUID shutdown = UUID.fromString(message.json().get("shutdownId").getAsString());
+                    if (!shutdown.equals(adoptedExit) || retired || !GroupRuntime.isExitDraining())
+                        throw new IllegalStateException("退出重连与已确认的停服事务不匹配");
+                    return stopWithMetadata(new RemoteControl(shutdown));
                 }
                 case "freeze" -> GroupRuntime.setTickFrozen(message.json().get("frozen").getAsBoolean());
                 case "metadata_disconnect" -> { remoteConnected = false; MetadataClient.disconnected(); }
@@ -228,6 +254,21 @@ public final class WorkerBootstrap {
                 case "retire" -> {
                     GroupRuntime.retireAfterTransfer(UUID.fromString(message.json().get("groupId").getAsString()));
                     retired = true; // 已完成双向字段屏障并提交所有权，停服不能再以旧写者提交。
+                }
+                case "join_chunk" -> {
+                    MinecraftServer server = GroupRuntime.server();
+                    if (server == null || stopping || retired || !remoteConnected)
+                        throw new IllegalStateException("准备登录时计算实例不可用");
+                    ChunkKey key = ChunkKey.parse(message.json().get("chunk").getAsString());
+                    // 登录前由票据驱动原版异步加载。主线程只检查一帧，不能在这里
+                    // 同步取块，否则等待合并时整组无法上报元数据或安装迁移快照。
+                    return server.submit(() -> {
+                        if (server != GroupRuntime.server() || stopping || retired || !remoteConnected)
+                            throw new IllegalStateException("准备登录时计算实例已切换");
+                        JsonObject result = new JsonObject();
+                        result.addProperty("ready", CommandRelayClient.prepareJoinChunk(server, key));
+                        return ControlMessage.of(MessageType.WORKER_EVENT, result);
+                    });
                 }
                 case "merge_contacts" -> {
                     // 跨进程只取当前仍需加载的拒绝项，绝不为复核主动加载或在主线程上等待。
@@ -252,14 +293,14 @@ public final class WorkerBootstrap {
     }
 
     /** 正常退出先冻结并确认模拟字段尾部；失败保留进程及冻结，交给已有耐久退出流程重试。 */
-    private static synchronized CompletionStage<ControlMessage> stopWithMetadata() {
+    private static synchronized CompletionStage<ControlMessage> stopWithMetadata(ControlConnection exitConnection) {
         MinecraftServer server = GroupRuntime.server();
         if (server == null) return CompletableFuture.failedFuture(new IllegalStateException("计算世界尚未启动"));
         if (stopFuture != null && !stopFuture.isCompletedExceptionally()) return stopFuture;
         stopping = true;
         GroupRuntime.setTickFrozen(true);
         CompletableFuture<?> flush = retired ? CompletableFuture.completedFuture(null)
-                : MetadataEvents.flushTransferState(server);
+                : MetadataEvents.flushTransferState(server, exitConnection);
         stopFuture = flush.thenApply(ignored -> {
             // halt(false)只请求停止，真正的save/最终bundle仍由原版生命周期完成。
             server.halt(false);
@@ -400,16 +441,26 @@ public final class WorkerBootstrap {
 
     /** 子进程的业务服务只认识此接口；真实远端连接及唯一玩家会话留在父进程。 */
     private static final class RemoteControl implements ControlConnection {
+        private final UUID shutdown;
+        RemoteControl() { this(null); }
+        RemoteControl(UUID shutdown) { this.shutdown = shutdown; }
         @Override public void send(ControlMessage message) {
+            if (shutdown != null) throw new IllegalStateException("退出专用连接禁止发送普通游戏事件");
             rpc.request(WorkerEnvelope.wrap("remote_send", message));
         }
         @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
-            return rpc.request(WorkerEnvelope.wrap("remote_request", message)).thenApply(WorkerEnvelope::unwrap);
+            var envelope = WorkerEnvelope.wrap(shutdown == null ? "remote_request" : "exit_metadata", message);
+            if (shutdown != null) envelope.json().addProperty("shutdownId", shutdown.toString());
+            return rpc.request(envelope).thenApply(WorkerEnvelope::unwrap);
         }
         @Override public SocketAddress remoteAddress() { return rpc.connection() == null ? null : rpc.connection().remoteAddress(); }
         @Override public UUID peerId() { return NodeContext.get().clientId(); }
         @Override public void setPeerId(UUID peer) { throw new UnsupportedOperationException(); }
-        @Override public boolean isOpen() { return remoteConnected && rpc.connection() != null && rpc.connection().isOpen(); }
+        @Override public boolean isOpen() {
+            ControlConnection ipc = rpc.connection();
+            return ipc != null && ipc.isOpen() && (shutdown == null ? remoteConnected
+                    : shutdown.equals(adoptedExit) && GroupRuntime.isExitDraining());
+        }
         @Override public void close() { if (rpc.connection() != null) rpc.connection().close(); }
     }
 }

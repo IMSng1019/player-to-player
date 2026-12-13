@@ -95,6 +95,8 @@ class MetadataProcessSmokeTest {
             String started = tail(log);
             assertTrue(started.contains("[idle-start]") || started.contains("中心服已接管无人区块"), started);
             JsonObject report = JsonUtil.readFile(status, JsonObject.class);
+            assertTrue(report.get("loginColumnIsolated").getAsBoolean(),
+                    "挂起中心的临时实体列应在接管前卸载，不能向磁盘回写空列");
             EnvironmentPreflightInfo environment = preflight(controlPort);
             try (WorkerNode joining = new WorkerNode("returning", controlPort, environment, fixture)) {
                 // 建立正式控制会话并请求角色，确认无需游戏客户端也能完成中心交回。
@@ -632,7 +634,54 @@ class MetadataProcessSmokeTest {
                 public final class MetadataObserver implements net.fabricmc.api.ModInitializer {
                     private long samples;
                     private net.minecraft.world.entity.item.ItemEntity idleItem;
+                    private int loginPhase;
+                    private java.util.UUID storedId;
+
+                    // 模拟物理登录创建一列可见实体区，再让原版管理器自然卸载。
+                    // 不给地形添加任何票据，以便单独验证实体列仍在时不能启动无人接管。
+                    private void loginColumn(net.minecraft.server.MinecraftServer server) {
+                        var file = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("metadata-idle-probe");
+                        if (loginPhase == 3 || !java.nio.file.Files.isRegularFile(file)) return;
+                        var level = server.overworld();
+                        long key;
+                        try { key = Long.parseLong(java.nio.file.Files.readString(file)); }
+                        catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+                        var pos = new net.minecraft.world.level.ChunkPos(key);
+                        var manager = ((imsng.player_to_player.mixin.LevelStateAccess) level).player_to_player$entityManager();
+                        var storage = ((imsng.player_to_player.mixin.EntityManagerAccess) manager).player_to_player$storage();
+                        var io = ((imsng.player_to_player.group.EntityColumnCache) storage).player_to_player$entityWorker();
+                        if (loginPhase == 0) {
+                            var item = new net.minecraft.world.entity.item.ItemEntity(level,
+                                    pos.getMiddleBlockX() + 0.5, 280, pos.getMiddleBlockZ() + 0.5,
+                                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND));
+                            storedId = item.getUUID();
+                            var entity = new net.minecraft.nbt.CompoundTag();
+                            if (!item.save(entity)) throw new IllegalStateException("测试实体序列化失败");
+                            var list = new net.minecraft.nbt.ListTag();
+                            list.add(entity);
+                            var column = net.minecraft.nbt.NbtUtils.addCurrentDataVersion(new net.minecraft.nbt.CompoundTag());
+                            column.putIntArray("Position", new int[] {pos.x, pos.z});
+                            column.put("Entities", list);
+                            io.store(pos, column).join();
+                            manager.updateChunkStatus(pos, net.minecraft.world.level.entity.Visibility.TRACKED);
+                            loginPhase++;
+                        } else if (loginPhase == 1) {
+                            if (imsng.player_to_player.server.IdleSimulation.owns(level))
+                                throw new IllegalStateException("临时实体列尚未卸载，中心已开始接管");
+                            if (!manager.areEntitiesLoaded(key)) return;
+                            if (manager.isLoaded(storedId)) throw new IllegalStateException("临时登录读入权威实体");
+                            manager.updateChunkStatus(pos, net.minecraft.world.level.entity.Visibility.HIDDEN);
+                            loginPhase++;
+                        } else if (!manager.areEntitiesLoaded(key)) {
+                            var read = io.loadAsync(pos).join().orElseThrow();
+                            if (!storedId.equals(read.getList("Entities", 10).getCompound(0).getUUID("UUID")))
+                                throw new IllegalStateException("临时实体列覆盖了已有实体");
+                            loginPhase++;
+                        }
+                    }
+
                     public void onInitialize() {
+                        net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(this::loginColumn);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             try {
                                 var root = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
@@ -647,6 +696,7 @@ class MetadataProcessSmokeTest {
                                     var block = new net.minecraft.core.BlockPos(position.getMiddleBlockX(), 280,
                                             position.getMiddleBlockZ());
                                     json.addProperty("players", server.getPlayerCount());
+                                    json.addProperty("loginColumnIsolated", loginPhase == 3);
                                     json.addProperty("forced", level.getForcedChunks().contains(key));
                                     if (idleItem == null && level.getChunkSource().getChunkNow(position.x, position.z) != null
                                             && level.isPositionEntityTicking(block)) {

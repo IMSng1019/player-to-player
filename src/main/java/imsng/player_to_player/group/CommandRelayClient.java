@@ -7,7 +7,6 @@ import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
-import imsng.player_to_player.util.ThreadPools;
 import imsng.player_to_player.util.TokenBucket;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSourceStack;
@@ -76,6 +75,10 @@ public final class CommandRelayClient {
     /** 每次有效重询刷新同一列的票。中心取消、超时或改投新组后，旧组不再续票。 */
     private static final TicketType<ChunkPos> TELEPORT_LOADING = TicketType.create(
             "player_to_player:teleport_loading", Comparator.comparingLong((ChunkPos p) -> p.toLong()), 40);
+
+    /** 登录桥开启到玩家票就位之间仍有原版配置阶段，最长按 30 秒登录等待期保护落点。 */
+    private static final TicketType<ChunkPos> JOIN_LOADING = TicketType.create(
+            "player_to_player:join_loading", Comparator.comparingLong((ChunkPos p) -> p.toLong()), 600);
 
     /** 令牌桶容量（突发额度）：连续敲几条指令不该被限速。 */
     private static final int TOKEN_BURST = 12;
@@ -184,8 +187,9 @@ public final class CommandRelayClient {
             json.addProperty("yRot", player.getYRot());
             json.addProperty("xRot", player.getXRot());
             UUID playerId = player.getUUID();
-            // 发包走 io 线程：Netty 写本身线程安全，但避免在服务器主线程上做排队等待
-            ThreadPools.io().execute(() -> uplink(conn, playerId, json));
+            // 同一 tick 可收到网络恢复后积压的多条指令。必须沿游戏包的处理顺序入队，
+            // 若逐条交给并行 IO 线程池，后提交的指令可能先拿到 IPC 请求号。
+            uplink(conn, playerId, json);
             return true;
         } catch (Exception e) {
             // 拦截失败绝不能吞掉玩家的指令：退回原版直通
@@ -194,8 +198,8 @@ public final class CommandRelayClient {
         }
     }
 
-    /** 上送并按回执行事（io 线程）。 */
-    private static void uplink(ControlConnection conn, UUID playerId, JsonObject json) {
+    /** request 只登记异步回执并写入当前连接的出站队列。主线程不等待网络或前一条指令的执行结果。 */
+    static void uplink(ControlConnection conn, UUID playerId, JsonObject json) {
         conn.request(ControlMessage.of(MessageType.COMMAND_RELAY, json))
                 .whenComplete((resp, err) -> {
                     MinecraftServer server = GroupRuntime.server();
@@ -429,18 +433,7 @@ public final class CommandRelayClient {
                 reply(conn, msg, false, "目标维度不存在，未执行传送");
                 return;
             }
-            ChunkClaimClient claims = GroupRuntime.claims();
-            var source = level.getChunkSource();
-            boolean active = GroupRuntime.isManagedServer(server) && !GroupRuntime.isExitDraining()
-                    && GroupRuntime.canSimulate() && claims != null;
-            if (!prepareTeleport(active, server.getPlayerList().getPlayer(target.player()) != null,
-                    () -> claims.isClaimed(key), () -> source.getChunkNow(key.x(), key.z()) != null,
-                    () -> {
-                        // 仅申请目标列 FULL。原生异步加载会按需触发认领和合并，
-                        // 不用同步 getChunk 卡住主线程，也不提前改变玩家位置。
-                        ChunkPos pos = new ChunkPos(key.x(), key.z());
-                        source.addRegionTicket(TELEPORT_LOADING, pos, 0, pos);
-                    })) {
+            if (!prepareDestination(server, level, key, server.getPlayerList().getPlayer(target.player()) != null)) {
                 conn.send(pendingTeleport(msg));
                 return;
             }
@@ -549,6 +542,31 @@ public final class CommandRelayClient {
             }
             return new TeleportTarget(player, key);
         }
+    }
+
+    /** 强者首次加入已有占用的区块时，玩家尚未登录，使用与跨组传送相同的短期落点票。 */
+    public static boolean prepareJoinChunk(MinecraftServer server, ChunkKey key) {
+        ServerLevel level = resolveLevel(server, key.dimension());
+        if (level == null) throw new IllegalArgumentException("登录目标维度不存在");
+        if (!prepareDestination(server, level, key, true)) return false;
+        // 仅在已经获准且 FULL 的最后一帧续票。准备中断时仍由短期票及时释放。
+        ChunkPos pos = new ChunkPos(key.x(), key.z());
+        level.getChunkSource().addRegionTicket(JOIN_LOADING, pos, 0, pos);
+        return true;
+    }
+
+    private static boolean prepareDestination(MinecraftServer server, ServerLevel level, ChunkKey key,
+                                              boolean stillRequested) {
+        ChunkClaimClient claims = GroupRuntime.claims();
+        var source = level.getChunkSource();
+        boolean active = GroupRuntime.isManagedServer(server) && !GroupRuntime.isExitDraining()
+                && GroupRuntime.canSimulate() && claims != null;
+        return prepareTeleport(active, stillRequested, () -> claims.isClaimed(key),
+                () -> source.getChunkNow(key.x(), key.z()) != null, () -> {
+                    // 只要求目标列达到 FULL，原版加载会按需触发认领和合并。
+                    ChunkPos pos = new ChunkPos(key.x(), key.z());
+                    source.addRegionTicket(TELEPORT_LOADING, pos, 0, pos);
+                });
     }
 
     /** 切换期旧组不再为已转移的玩家制造需求，中心重询当前组。只有授权与 FULL 同时成立才能执行。 */

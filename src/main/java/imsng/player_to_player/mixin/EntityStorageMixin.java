@@ -9,20 +9,27 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.EntityStorage;
 import net.minecraft.world.level.chunk.storage.IOWorker;
+import net.minecraft.world.level.entity.ChunkEntities;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * 只替换组端实体读盘的数据来源。反序列化、数据升级、乘客递归和 UUID 去重仍由原版完成。
+ * 组端替换实体读盘的数据来源，挂起中心的登录临时列与真实存档隔离。
+ * 反序列化、数据升级、乘客递归和 UUID 去重仍由原版完成。
  * 缓存仅由维度主线程访问。实体退到不可见区时可能比地形早几百 tick 写盘，必须记住最后一列，
  * 包括所有实体都被取走时的显式空列。没有本次授权的坐标也绝不读取上次游戏的本地实体。
  */
@@ -33,6 +40,33 @@ public abstract class EntityStorageMixin implements EntityColumnCache {
     @Shadow @Final private LongSet emptyChunks;
     @Unique private final Long2ObjectOpenHashMap<CompoundTag> player_to_player$columns =
             new Long2ObjectOpenHashMap<>();
+
+    // SERVER_STOPPING 会先关闭中心服务，随后原版才保存世界。绑定必须覆盖最后一次存盘，
+    // 不能在停服时重新根据已经置空的服务单例决定是否将临时空列写回。
+    @Unique private boolean player_to_player$managedCenter;
+
+    @Override public void player_to_player$bindCenter() {
+        player_to_player$managedCenter = true;
+    }
+
+    /**
+     * 玩家经过物理服登录时，实体可能正在工作服跨列移动。临时视图读入两代磁盘列会重复
+     * 登记同一个 UUID。直接交给原版管理器一列空结果，不触碰反序列化队列和 emptyChunks。
+     * 无人接管（含交回排空阶段）仍走原有的权威列缓存。WAL 物化直接使用底层 IOWorker。
+     */
+    @Inject(method = "loadEntities", at = @At("HEAD"), cancellable = true)
+    private void player_to_player$readTemporaryColumn(ChunkPos pos,
+            CallbackInfoReturnable<CompletableFuture<ChunkEntities<Entity>>> result) {
+        if (player_to_player$managedCenter && !IdleSimulation.owns(level)) {
+            result.setReturnValue(CompletableFuture.completedFuture(new ChunkEntities<>(pos, List.of())));
+        }
+    }
+
+    /** 在原版将坐标加入 emptyChunks 或安排写盘之前拦截，避免卸载时把权威实体清掉。 */
+    @Inject(method = "storeEntities", at = @At("HEAD"), cancellable = true)
+    private void player_to_player$ignoreTemporarySave(ChunkEntities<Entity> entities, CallbackInfo ci) {
+        if (player_to_player$managedCenter && !IdleSimulation.owns(level)) ci.cancel();
+    }
 
     @Override public IOWorker player_to_player$entityWorker() { return worker; }
 

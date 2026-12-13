@@ -7,6 +7,34 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.*;
 
 class MetadataTransferStateTest {
+    @Test void recoveredExitConfirmsOnlyIdenticalFrozenFieldsAcrossTerms() {
+        CompoundTag data = new CompoundTag();
+        var lineage = new MetadataLineage(java.util.UUID.randomUUID(), java.util.UUID.randomUUID());
+        lineage.putInto(data);
+        data.putInt("mod:owned", 42);
+        var old = new MetadataSnapshot("world", 7, 2, data);
+        var frozen = new MetadataTransferState(old, Set.of("mod:owned"), data);
+        data.putLong("DayTime", 18000);
+        var restarted = new MetadataSnapshot("world", 8, 3, data);
+        assertTrue(frozen.patchForExit(old, restarted, "read-only").isEmpty());
+        assertThrows(IllegalStateException.class, () -> frozen.patchAgainst(restarted, "ordinary"));
+        data.putInt("mod:owned", 41);
+        var missing = new MetadataSnapshot("world", 8, 3, data);
+        assertThrows(IllegalStateException.class, () -> frozen.patchForExit(old, missing, "lost"));
+        assertEquals(42, frozen.patchForExit(old, new MetadataSnapshot("world", 8, 2, data), "same")
+                .orElseThrow().set().getInt("mod:owned"));
+        data.putInt("mod:owned", 42);
+        for (var candidate : java.util.List.of(new MetadataSnapshot("other", 8, 3, data),
+                new MetadataSnapshot("world", 6, 3, data), new MetadataSnapshot("world", 8, 1, data)))
+            assertThrows(IllegalStateException.class, () -> frozen.patchForExit(old, candidate, "stale"));
+        for (var replaced : java.util.List.of(new MetadataLineage(lineage.instanceId(), java.util.UUID.randomUUID()),
+                new MetadataLineage(java.util.UUID.randomUUID(), lineage.recoveryId()))) {
+            replaced.putInto(data);
+            assertThrows(IllegalStateException.class, () -> frozen.patchForExit(old,
+                    new MetadataSnapshot("world", 8, 3, data), "different"));
+        }
+    }
+
     @Test void casRefreshRetainsFrozenCandidateAndOnlyChangesOwnedFields() {
         CompoundTag before = new CompoundTag(); before.putInt("mod:owned", 1); before.putLong("DayTime", 10);
         CompoundTag live = before.copy(); live.putInt("mod:owned", 9);

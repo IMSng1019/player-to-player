@@ -54,7 +54,13 @@ public final class WorkerRpc {
     }
     public void emit(String op, JsonObject json, byte[] binary) {
         ControlConnection conn = connection;
-        if (conn == null || !conn.isOpen()) throw new IllegalStateException("计算进程IPC已断开");
+        if (conn == null || !conn.isOpen()) {
+            // 父进程异常结束后，子服仍要完成原版保存和全部 SERVER_STOPPED 回调。
+            // 此时两条单向停止通知已无接收方，不能抛异常打断后续清理。正常事件和
+            // 必须取得确认的退出数据请求仍按原规则报错，断线绝不代表提交成功。
+            if ("stopped".equals(op) || "server_stopped".equals(op)) return;
+            throw new IllegalStateException("计算进程IPC已断开");
+        }
         JsonObject payload = json == null ? new JsonObject() : json.deepCopy();
         payload.addProperty("op", op);
         conn.send(ControlMessage.of(MessageType.WORKER_EVENT, payload, binary));

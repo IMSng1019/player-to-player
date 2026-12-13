@@ -10,6 +10,7 @@ import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.p2p.ReliableChannel;
 import imsng.player_to_player.registry.MergeContact;
+import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
@@ -50,6 +51,10 @@ public final class WorkerProcess {
         final UUID id = UUID.randomUUID();
         final UUID group;
         final ControlConnection remote;
+        // 退出专用通路不替换运行期 remote，避免恢复一个已经失去实时写权的模拟进程。
+        volatile ControlConnection exitRemote;
+        volatile String worldId;
+        volatile MetadataLineage lineage;
         final ControlServer listener = new ControlServer("127.0.0.1", 0);
         final CompletableFuture<Integer> ready = new CompletableFuture<>();
         final CompletableFuture<Void> stopped = new CompletableFuture<>();
@@ -219,16 +224,18 @@ public final class WorkerProcess {
             session.listener.start();
             requireStarting(session);
             startupPhase(startup, progress, "worker_metadata_begin");
-            int gamePort;
-            try (ServerSocket reserve = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) { gamePort = reserve.getLocalPort(); }
             Map<String, String> localProperties = new HashMap<>(properties);
             // 安装之后、真正打开世界之前再获取一次，避免环境预检/角色选举期间的元数据变化
             // 被旧启动参数覆盖。若已安装玩家，禁止跨世界或跨恢复代次启动。Time 取最新快照。
             MetadataSnapshot metadata = MetadataClient.requestSnapshot(remote, identity).get(20, TimeUnit.SECONDS);
+            session.worldId = metadata.worldId();
+            session.lineage = metadata.lineage();
             MetadataFiles.prepareSave(environment.resolve(worldPath), session.saveDirectory, metadata,
                     System.currentTimeMillis(), prepared);
             applyMetadataProperties(localProperties, metadata);
-            localProperties.put("p2p.local-port", Integer.toString(gamePort));
+            // JVM 冷启动期间临时探测的端口可能被其他连接占用。由系统在原版实际
+            // bind 时分配并保留端口，通过已认证的本机 IPC 报回真实监听地址。
+            localProperties.put("p2p.local-port", "0");
             startupPhase(startup, progress, "worker_install_begin");
             Path working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
                     localProperties, runtimeHash);
@@ -270,7 +277,7 @@ public final class WorkerProcess {
             startupPhase(startup, progress, "worker_jvm_started");
             int port = session.ready.get(180, TimeUnit.SECONDS);
             requireStarting(session);
-            if (port != gamePort) throw new IOException("计算进程报告了不匹配的游戏端口");
+            if (port <= 0 || port > 65535) throw new IOException("计算进程报告了无效的游戏端口");
             startupPhase(startup, progress, "worker_server_ready");
             JsonObject cached = permissions;
             if (cached != null) session.rpc.request(WorkerEnvelope.wrap("remote_push",
@@ -339,6 +346,18 @@ public final class WorkerProcess {
             switch (op) {
                 case "remote_request" -> {
                     return session.remote.request(WorkerEnvelope.unwrap(message)).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
+                }
+                case "exit_metadata" -> {
+                    ControlMessage nested = WorkerEnvelope.unwrap(message);
+                    ControlConnection remote = session.exitRemote;
+                    ExitManifest manifest = session.exitManifest;
+                    if (!session.exiting || session.retired || manifest == null || remote == null || !remote.isOpen()
+                            || !manifest.shutdownId().toString().equals(JsonUtil.getString(message.json(), "shutdownId", ""))
+                            || !(nested.type() == MessageType.METADATA_SNAPSHOT_REQUEST
+                                || (nested.type() == MessageType.METADATA_CHANGE
+                                    && "fields".equals(JsonUtil.getString(nested.json(), "action", "")))))
+                        throw new IOException("拒绝退出核对之外的重连请求");
+                    return remote.request(nested).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
                 }
                 case "remote_send" -> session.remote.send(WorkerEnvelope.unwrap(message));
                 case "exit_bundle" -> {
@@ -421,9 +440,28 @@ public final class WorkerProcess {
     public static void adoptExitManifest(ExitManifest manifest) {
         Session session = requireSession(); session.rpc.request("exit_adopt", manifest.toJson()).join(); session.exitManifest = manifest;
     }
+    /** 仅由退出后台线程在新 HELLO 成功后调用。先于 EXIT_BEGIN 和最终包重放核对身份，
+     * 避免把另一个同种子世界、同一世界的回档或更旧的中心误认为本轮退出目标。 */
+    public static void verifyExitConnection(ControlConnection remote, UUID playerId) throws Exception {
+        Session session = requireSession();
+        if (!session.exiting || session.retired || session.exitManifest == null
+                || !session.group.equals(playerId) || !session.exitManifest.clientId().equals(playerId))
+            throw new IOException("退出重连身份与计算实例不符");
+        var latest = MetadataClient.requestSnapshot(remote, session.worldId).get(20, TimeUnit.SECONDS);
+        if (current != session || session.closing || !remote.isOpen()
+                || !session.lineage.equals(latest.lineage()) || latest.version() < session.metadataVersion
+                || latest.term() < session.metadataTerm)
+            throw new IOException("退出重连的存档身份、版本或连接已失效");
+        session.exitRemote = remote;
+        LOGGER.info("退出专用通路已核验: shutdownId={} term={} version={}",
+                session.exitManifest.shutdownId(), latest.term(), latest.version());
+    }
     public static CompletableFuture<Void> stopForExit() {
         Session session = requireSession();
-        return session.rpc.request("stop", null).thenCompose(reply -> session.stopped)
+        JsonObject request = new JsonObject();
+        if (session.exitRemote != null) request.addProperty("shutdownId", session.exitManifest.shutdownId().toString());
+        return session.rpc.request(request.has("shutdownId") ? "exit_stop" : "stop", request)
+                .thenCompose(reply -> session.stopped)
                 .thenCompose(ignored -> flushStopped(session));
     }
     public static void freeze(boolean frozen) {
@@ -438,6 +476,25 @@ public final class WorkerProcess {
         JsonObject json = new JsonObject(); json.addProperty("groupId", group.toString());
         return session.rpc.request("retire", json).thenAccept(reply -> session.retired = true);
     }
+    /** 仅由启动后台线程调用。续票与等待分开，避免占用工作服、网络或渲染线程。 */
+    public static void awaitJoinChunk(ControlConnection conn, ChunkKey key) throws Exception {
+        Session session = requireSession();
+        JsonObject json = new JsonObject();
+        json.addProperty("chunk", key.asString());
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (current != session || session.remote != conn || session.closing || session.exiting || session.retired)
+                throw new IllegalStateException("登录等待期间计算实例已切换");
+            ControlMessage reply = session.rpc.request("join_chunk", json).get(10, TimeUnit.SECONDS);
+            // 检查期间可能收到退役、退出或跨世界切换，旧答复不能放行另一场登录。
+            if (current != session || session.closing || session.exiting || session.retired)
+                throw new IllegalStateException("登录区块就绪前计算实例已失效");
+            if (JsonUtil.getBoolean(reply.json(), "ready", false)) return;
+            Thread.sleep(250);
+        }
+        throw new TimeoutException("等待登录区块授权或加载超时: " + key.asString());
+    }
+
     /** 只信任本次运行的子服。复查期间进程被替换或退役，旧答复不能继续触发冻结。 */
     public static CompletableFuture<JsonArray> mergeContacts(ControlConnection conn, UUID group) {
         Session session = current;

@@ -47,7 +47,8 @@ import java.util.function.ToIntFunction;
  * 比较加入者与该组主客户端的算力 ——
  * <ul>
  *   <li>加入者<b>更强</b>（单核分更高且满足内存门槛）→ 指派为<b>主客户端</b>
- *       （自建新组）。其集成服务端随后的区块申请必然被占用组挡住 →
+ *       （自建新组）。同时下发落点 joinContact 供计算端在打开游戏登录桥前主动申请。
+ *       若此时仍被其他组占用，真实申请才会触发
  *       {@code MergeTriggers} → MERGE_REQUEST → {@code MergeCoordinator} 按算力
  *       选它为新主 → 原主预同步让出 —— 恰好组合出规范"与原主客户端进行预连接
  *       以及预同步 合并为一个组客户端"的完整链路，无需专用协议；</li>
@@ -157,7 +158,7 @@ public final class RoleAssignHandler implements MessageHandler {
     }
 
     /** 角色决策主流程（io线程，环境版本与组表共用准入事务；磁盘读取已在锁外完成）。 */
-    private void assignRole(ControlConnection conn, ControlMessage msg, UUID peer, ChunkKey target) {
+    void assignRole(ControlConnection conn, ControlMessage msg, UUID peer, ChunkKey target) {
 
         // ---- 2. 查目标区块 + 四邻的占用组（规范：检查该区块以及周围四个区块）----
         UUID owningGroup = findOwningGroup(target, peer);
@@ -184,12 +185,14 @@ public final class RoleAssignHandler implements MessageHandler {
                 LOGGER.warn("区块 {} 的占用组 {} 已不在线，改走主客户端指派",
                         target.asString(), owningGroup);
             } else if (primary != null) {
-                // 加入者更强 → 主客户端建组（Phase 3）：其后续区块申请被占用组
-                // 挡住时自动触发 MERGE_REQUEST，合并选主必选它 —— 组合出规范
-                // "加入玩家算力更强则与原主预连接预同步合并"的完整链路
+                // 玩家首次 tick 可能先同步读取脚下区块，等到原版登录后再申请会令
+                // 计算线程卡在尚未完成的合并上。仅提示落点，不授予任何区块读写权。
+                // 即使冲突来自四邻也要申请玩家自己的落点；等待新进程启动期间旧组
+                // 可能已离开，是否需要合并由届时的真实申请和预同步前的复核决定。
+                out.addProperty("joinContact", target.asString());
                 LOGGER.info("加入者 {} 算力强于占用组 {} 的主客户端 {}，"
-                        + "指派为主客户端（合并流程将随区块申请自动触发）",
-                        peer, owningGroup, primary);
+                        + "指派为主客户端，登录前申请落点 {}",
+                        peer, owningGroup, primary, target.asString());
             }
         }
 

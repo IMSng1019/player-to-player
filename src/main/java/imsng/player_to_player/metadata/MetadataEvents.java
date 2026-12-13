@@ -174,12 +174,20 @@ public final class MetadataEvents {
      * 停服调用者则可在此后走原版保存。版本冲突只刷新基础快照，不能重新采集并丢掉尾部。
      */
     public static java.util.concurrent.CompletableFuture<MetadataSnapshot> flushTransferState(MinecraftServer server) {
+        return flushTransferState(server, null);
+    }
+
+    /** 退出重连只恢复末次元数据核对通路。绝不把中心快照预先覆盖到冻结中的真实对象。 */
+    public static java.util.concurrent.CompletableFuture<MetadataSnapshot> flushTransferState(
+            MinecraftServer server, ControlConnection exitConnection) {
         try {
             return java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                 if (!GroupRuntime.isManagedServer(server) || !GroupRuntime.isTickFrozen())
                     throw new IllegalStateException("模拟字段尾部只能在当前受管世界冻结后采集");
                 MetadataSnapshot snapshot = MetadataClient.snapshot();
-                ControlConnection connection = GroupRuntime.conn();
+                if (exitConnection != null && !GroupRuntime.isExitDraining())
+                    throw new IllegalStateException("尚未建立耐久退出清单");
+                ControlConnection connection = exitConnection == null ? GroupRuntime.conn() : exitConnection;
                 if (snapshot == null || connection == null || !connection.isOpen())
                     throw new IllegalStateException("控制连接或元数据身份未确认，不能丢弃模拟尾部");
                 CompoundTag authority = snapshot.data();
@@ -188,7 +196,8 @@ public final class MetadataEvents {
                     if (MetadataRuntime.canPropose(field, GroupRuntime.activeGroupId(), authority)) owned.add(field);
                 if (MetadataRuntime.hasDragonAuthority(server)) owned.add("DragonFight");
                 CompoundTag live = MetadataRuntime.capture(server);
-                return new TransferCapture(new MetadataTransferState(snapshot, owned, live), snapshot, connection);
+                return new TransferCapture(new MetadataTransferState(snapshot, owned, live), snapshot, connection,
+                        exitConnection != null);
             }, GroupControlTasks.executor(server)).thenCompose(capture ->
                     // 先取中心最新基准，包含此前已经发出但尚未回到本地镜像的状态报告。
                     // 不能因“尾部等于本地旧镜像”就跳过，否则A→B→A的变化可能遗失最后A。
@@ -199,13 +208,17 @@ public final class MetadataEvents {
         }
     }
 
-    private record TransferCapture(MetadataTransferState state, MetadataSnapshot base, ControlConnection connection) { }
+    private record TransferCapture(MetadataTransferState state, MetadataSnapshot base, ControlConnection connection,
+                                   boolean recoveredExit) { }
 
     private static java.util.concurrent.CompletableFuture<MetadataSnapshot> submitTransfer(
             TransferCapture capture, MetadataSnapshot base, int conflicts) {
         try {
             if (!capture.connection().isOpen()) throw new IllegalStateException("尾部提交期间控制连接断开");
-            var pending = capture.state().patchAgainst(base, UUID.randomUUID().toString());
+            String operation = UUID.randomUUID().toString();
+            var pending = capture.recoveredExit()
+                    ? capture.state().patchForExit(capture.base(), base, operation)
+                    : capture.state().patchAgainst(base, operation);
             if (pending.isEmpty()) return java.util.concurrent.CompletableFuture.completedFuture(base);
             MetadataPatch proposed = pending.get();
             JsonObject header = MetadataService.header(base);

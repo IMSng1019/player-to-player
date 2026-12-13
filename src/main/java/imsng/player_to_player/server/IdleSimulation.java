@@ -2,15 +2,19 @@ package imsng.player_to_player.server;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.ChunkDelta;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkTickets;
 import imsng.player_to_player.group.ChunkUploadService;
+import imsng.player_to_player.group.EntityColumnCache;
 import imsng.player_to_player.group.IdleTicketClient;
 import imsng.player_to_player.metadata.MetadataService;
 import imsng.player_to_player.mixin.ChunkMapAccess;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
+import imsng.player_to_player.mixin.EntityManagerAccess;
+import imsng.player_to_player.mixin.LevelStateAccess;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.ControlServer;
@@ -87,7 +91,21 @@ public final class IdleSimulation {
         this.journal = journal;
         this.data = data;
         this.index = new IdleTicketIndex(server, journal);
-        for (ServerLevel level : server.getAllLevels()) levels.put(level.dimension().location().toString(), level);
+        // 与 ServerLevelMixin 的挂起条件一致。只有实际初始化了中心接管服务的维度才绑定，
+        // 原版服务端、代理和独立计算 JVM 都不会在加载模组时被全局拦截。
+        var context = NodeContext.get();
+        boolean suspended = context.isServer() && context.config() != null
+                && (context.config().suspendWorldTick || MetadataService.isAuthorityActive(server));
+        for (ServerLevel level : server.getAllLevels()) {
+            levels.put(level.dimension().location().toString(), level);
+            if (suspended) {
+                ((EntityColumnCache) entities(level).player_to_player$storage()).player_to_player$bindCenter();
+            }
+        }
+    }
+
+    private static EntityManagerAccess entities(ServerLevel level) {
+        return (EntityManagerAccess) ((LevelStateAccess) level).player_to_player$entityManager();
     }
 
     static void start(MinecraftServer server, ControlServer control, ChunkRegistry registry, PlayerTable players,
@@ -244,6 +262,10 @@ public final class IdleSimulation {
             var access = (ChunkMapSplitAccess) level.getChunkSource().chunkMap;
             if (!access.player_to_player$updatingChunks().isEmpty()
                     || !access.player_to_player$pendingUnloads().isEmpty()) return false;
+            // 地形 holder 先卸完时，实体管理器仍可能持有临时登录的 PENDING / LOADED 空列。
+            // 同坐标重新可见时原版只对 FRESH 发起读取。必须等 processChunkUnload 移除旧状态，
+            // 否则即便权威 NBT 已安装，原版也会跳过读取，并在下次存盘时把实体覆盖为空。
+            if (!entities(level).player_to_player$columnStatuses().isEmpty()) return false;
         }
         return true;
     }

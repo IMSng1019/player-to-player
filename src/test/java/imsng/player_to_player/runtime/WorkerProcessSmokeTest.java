@@ -203,8 +203,33 @@ class WorkerProcessSmokeTest {
             WorkerProcess.setExitBundleListener(bundle::complete);
             var exit = WorkerProcess.beginExitDrain(UUID.randomUUID()).get(15, TimeUnit.SECONDS);
             assertTrue(exit.chunks().isEmpty(), "交回意向不能在 claim 之前变成占用");
+            // 模拟中心重启：替换连接只允许核对同一世界的新任期快照。首次由父进程
+            // 在 EXIT_BEGIN 前确认身份，第二次必须由冻结后的子进程按真实 IPC 请求。
+            AtomicInteger exitReads = new AtomicInteger();
+            var restarted = new MetadataSnapshot(metadata.worldId(), metadata.version(),
+                    metadata.term() + 1, metadata.data());
+            byte[] restartedBytes = MetadataWire.encode(MetadataWire.snapshotToTag(restarted));
+            ControlConnection replacement = new ControlConnection() {
+                public void send(ControlMessage message) { fail("退出连接不能发送普通事件"); }
+                public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                    assertEquals(MessageType.METADATA_SNAPSHOT_REQUEST, message.type());
+                    assertEquals(metadata.worldId(), message.json().get("worldId").getAsString());
+                    exitReads.incrementAndGet();
+                    return CompletableFuture.completedFuture(message.reply(MessageType.METADATA_SNAPSHOT,
+                            new JsonObject(), restartedBytes));
+                }
+                public SocketAddress remoteAddress() { return null; }
+                public UUID peerId() { return context.clientId(); }
+                public void setPeerId(UUID peer) { }
+                public boolean isOpen() { return true; }
+                public void close() { }
+            };
+            assertThrows(IOException.class, () -> WorkerProcess.verifyExitConnection(replacement, UUID.randomUUID()));
+            WorkerProcess.verifyExitConnection(replacement, context.clientId());
+            assertSame(remote, WorkerProcess.connection(), "退出通路不能恢复普通写入权");
             WorkerProcess.adoptExitManifest(exit);
             WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
+            assertEquals(2, exitReads.get());
             var finalBundle = bundle.get(30, TimeUnit.SECONDS);
             assertEquals(exit, finalBundle.manifest());
             assertEquals(170024L, imsng.player_to_player.group.PlayerStateNbt.decodeValidated(
