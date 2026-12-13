@@ -1,6 +1,7 @@
 package imsng.player_to_player.client.group;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.group.GroupPublicationGate;
 import imsng.player_to_player.group.LocalPermissions;
 import imsng.player_to_player.group.ReplaceableRegistration;
 import imsng.player_to_player.netproto.ControlConnection;
@@ -90,16 +91,31 @@ public final class GroupHost {
 
     /** LAN 端口（volatile：发布在主线程，隧道桥接在 io 线程读）。 */
     private static volatile int lanPort;
+    private static final GroupPublicationGate<ControlConnection> PROMOTION = new GroupPublicationGate<>();
 
     /** 准备会话激活时重新检查，不能缓存停止前的端口。 */
     public static int currentPort() { return lanPort; }
 
-    /** 独立服务端完成SERVER_STARTED后发布。监听器必须先于GROUP_WORLD_READY安装。 */
-    public static void startWorker(int port, ControlConnection connection, UUID groupId) {
+    /** 普通上线立即发布。接管时先安装接待监听，但中心要等房主登录后才能重定向副端。 */
+    public static void startWorker(int port, ControlConnection connection, UUID groupId, int promotionBridge) {
         if (port <= 0 || WorkerProcess.currentPort() != port) throw new IllegalStateException("计算进程端口未就绪");
         reset();
         HOST_LISTENER_REGISTRATION.replace(HOST_SESSION_LISTENER);
         lanPort = port;
+        if (promotionBridge > 0) PROMOTION.armWorker(connection, groupId, port, promotionBridge);
+        else announceReady(connection, groupId);
+    }
+
+    /** 只允许本轮新主的回环登录桥释放重定向，不能让过期 JOIN 发布下一轮世界。 */
+    public static void onHostJoined(ControlConnection connection, UUID groupId, int bridgePort) {
+        int port = lanPort;
+        if (port <= 0 || port != WorkerProcess.currentPort() || !groupId.equals(WorkerProcess.activeGroupId())
+                || PROMOTION.takeJoinedWorker(connection, groupId, port, bridgePort) == null) return;
+        LOGGER.info("接管主客户端已进入组世界，通知中心重定向其他成员: group={}", groupId);
+        announceReady(connection, groupId);
+    }
+
+    private static void announceReady(ControlConnection connection, UUID groupId) {
         JsonObject ready = new JsonObject(); ready.addProperty("groupId", groupId.toString());
         connection.send(ControlMessage.of(MessageType.GROUP_WORLD_READY, ready));
     }
@@ -130,6 +146,7 @@ public final class GroupHost {
     public static void reset() {
         // 先关闭端口可见性，再摘监听器；已提交到 IO 线程的旧回调也会读到 0 并拒绝桥接。
         lanPort = 0;
+        PROMOTION.reset();
         HOST_LISTENER_REGISTRATION.clear();
         // reset 同时用于宿主启动/角色切换，不能清掉比集成服更早到达的权威名单。
         // 真正离开物理服务端的全量清理由 WorldSession 负责。

@@ -2,6 +2,8 @@ package imsng.player_to_player.group;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.UUID;
+
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -13,6 +15,33 @@ import static org.junit.jupiter.api.Assertions.assertSame;
  * 模拟集成服务端实例，重点验证引用身份和一次性消费语义。</p>
  */
 class GroupPublicationGateTest {
+
+    @Test
+    void onlyJoinOnPromotedHostsOwnBridgePublishesItsWorkerOnce() {
+        var gate = new GroupPublicationGate<Object>();
+        Object connection = new Object();
+        UUID group = UUID.randomUUID();
+        gate.armWorker(connection, group, 41001, 41002);
+        // 控制会话更换、组切换、计算实例更换以及副端隧道 JOIN 都不能消费新主的通知。
+        assertNull(gate.takeJoinedWorker(new Object(), group, 41001, 41002));
+        assertNull(gate.takeJoinedWorker(connection, UUID.randomUUID(), 41001, 41002));
+        assertNull(gate.takeJoinedWorker(connection, group, 41003, 41002));
+        assertNull(gate.takeJoinedWorker(connection, group, 41001, 41004));
+        assertSame(connection, gate.takeJoinedWorker(connection, group, 41001, 41002));
+        assertNull(gate.takeJoinedWorker(connection, group, 41001, 41002));
+    }
+
+    @Test
+    void resetOrNewHostSupersedesOutstandingBridgeLogin() {
+        var gate = new GroupPublicationGate<Object>();
+        Object connection = new Object();
+        UUID group = UUID.randomUUID();
+        gate.armWorker(connection, group, 41001, 41002);
+        gate.armWorker(connection, group, 41001, 41003);
+        assertNull(gate.takeJoinedWorker(connection, group, 41001, 41002));
+        gate.reset();
+        assertNull(gate.takeJoinedWorker(connection, group, 41001, 41003));
+    }
 
     @Test
     void doesNotConsumeWhileClientReadinessIsIncomplete() {

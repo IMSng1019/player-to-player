@@ -102,7 +102,7 @@ public final class LocalWorldLauncher {
      * 后台安装并启动已经准备完成的组世界；渲染线程只执行最终游戏连接切换。
      */
     public static void launchPrepared(Minecraft minecraft, ControlConnection conn,
-                                      PreparedWorld world, UUID groupId) {
+                                      PreparedWorld world, UUID groupId, boolean promotion) {
         // 独立JVM加载同步来的Fabric服务端环境；启动和IO不占渲染线程。
         // 子服READY之前保留当前游戏连接，失败时不会先把玩家移入半启动世界。
         ThreadPools.startBlocking("worker-launch", () -> {
@@ -117,8 +117,11 @@ public final class LocalWorldLauncher {
                             if (WorldSession.isCurrentConnection(conn)) SwitchTelemetry.mark(phase);
                         });
                 if (!WorldSession.isCurrentConnection(conn)) { WorkerProcess.closeSession(); return; }
-                GroupHost.startWorker(gamePort, conn, groupId);
+                // 普通上线仍按原顺序发布。接管时把本次房主登录桥与工作服绑定，只有
+                // 该连接实际 JOIN 后才让中心放行跟随者，避免同时进入首次配置阶段。
+                if (!promotion) GroupHost.startWorker(gamePort, conn, groupId, 0);
                 int bridgePort = WorkerProcess.openLocalPlayerBridge();
+                if (promotion) GroupHost.startWorker(gamePort, conn, groupId, bridgePort);
                 minecraft.execute(() -> {
                     if (!WorldSession.isCurrentConnection(conn)) { WorkerProcess.closeSession(); return; }
                     WorldSwitcher.markTunnelPort(bridgePort);

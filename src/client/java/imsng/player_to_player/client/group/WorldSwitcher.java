@@ -107,12 +107,17 @@ public final class WorldSwitcher {
 
     /** 该服务器地址是否是本机隧道口（WorldSession.onJoin 的跳过判据）。 */
     public static boolean isTunnelAddress(String rawAddress) {
+        return matchingTunnelPort(rawAddress) > 0;
+    }
+
+    /** 一次性读取登记端口并核对地址，避免校验与读取之间被另一轮隧道切换替换。 */
+    public static int matchingTunnelPort(String rawAddress) {
         int port = tunnelPort;
         if (port <= 0 || rawAddress == null) {
-            return false;
+            return 0;
         }
         String trimmed = rawAddress.trim();
-        return trimmed.equals("127.0.0.1:" + port) || trimmed.equals("localhost:" + port);
+        return trimmed.equals("127.0.0.1:" + port) || trimmed.equals("localhost:" + port) ? port : 0;
     }
 
     // ------------------------------------------------------------ 切换动作

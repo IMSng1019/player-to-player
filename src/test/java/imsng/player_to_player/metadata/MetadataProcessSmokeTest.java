@@ -56,7 +56,7 @@ class MetadataProcessSmokeTest {
         Files.createDirectories(centerRoot.resolve("mods"));
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
         Files.writeString(centerRoot.resolve("eula.txt"), "eula=true\n");
-        Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=" + freePort()
+        Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=0"
                 + "\nonline-mode=false\nview-distance=2\nsimulation-distance=2\nmax-tick-time=-1\nlevel-seed=817024\n");
         Files.createDirectories(centerRoot.resolve("player-to-player"));
         GlobalConfig config = new GlobalConfig();
@@ -158,7 +158,7 @@ class MetadataProcessSmokeTest {
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
         createScheduledFunction(centerRoot.resolve("world/datapacks/smoke"));
         Files.writeString(centerRoot.resolve("eula.txt"), "eula=true\n");
-        Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=" + freePort()
+        Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=0"
                 + "\nonline-mode=false\nview-distance=2\nsimulation-distance=2\nmax-tick-time=-1\nlevel-seed=817024\n");
         Files.createDirectories(centerRoot.resolve("player-to-player"));
         GlobalConfig config = new GlobalConfig();
@@ -518,9 +518,10 @@ class MetadataProcessSmokeTest {
             reconnect();
             MetadataSnapshot snapshot = snapshot();
             EnvironmentManifest manifest = EnvironmentScanner.scan(env, List.of());
-            int gamePort = freePort();
+            // 此探针只用控制连接和 IPC，不需要预知 MC 游戏端口。让操作系统在实际
+            // bind 时选择临时端口，避免先探测再释放，子进程启动期间被其他实例抢占。
             working = RuntimeInstallation.install(env, folder.resolve("runtime"), "world",
-                    Map.of("eula", "true", "p2p.local-port", Integer.toString(gamePort), "view-distance", "2", "simulation-distance", "2"));
+                    Map.of("eula", "true", "p2p.local-port", "0", "view-distance", "2", "simulation-distance", "2"));
             Path saves = folder.resolve("data");
             MetadataFiles.prepareSave(env.resolve("world"), saves.resolve("world"), snapshot, System.currentTimeMillis());
             String token = UUID.randomUUID().toString();

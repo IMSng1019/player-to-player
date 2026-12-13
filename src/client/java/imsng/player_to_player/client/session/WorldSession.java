@@ -268,9 +268,17 @@ public final class WorldSession {
         String rawAddress = serverData.ip != null ? serverData.ip : "";
         // 副客户端经 127.0.0.1 隧道口连接主客户端（Phase 2）：这是组内连接，
         // 与物理服务端的会话仍然活跃，绝不能对隧道口再开一个会话
-        if (WorldSwitcher.isTunnelAddress(rawAddress)) {
+        int bridgePort = WorldSwitcher.matchingTunnelPort(rawAddress);
+        if (bridgePort > 0) {
             clearPendingTransition();
             SwitchTelemetry.joined();
+            NodeContext context = NodeContext.get();
+            ControlConnection worker = WorkerProcess.connection();
+            UUID group = context.groupId();
+            if (context.clientRole() == ClientRole.PRIMARY && group != null && group.equals(context.clientId())
+                    && isCurrentConnection(worker) && !ClientExitCoordinator.isActive()) {
+                GroupHost.onHostJoined(worker, group, bridgePort);
+            }
             LOGGER.info("经 P2P 隧道加入主客户端组世界，物理服务端会话保持");
             return;
         }
@@ -796,7 +804,7 @@ public final class WorldSession {
                 LOGGER.info("收到分离晋升指派: 本端成为组 {} 的主客户端，切换到本地组世界",
                         assignedGroup);
                 LocalWorldLauncher.launchPrepared(
-                        Minecraft.getInstance(), conn, prepared, assignedGroup);
+                        Minecraft.getInstance(), conn, prepared, assignedGroup, true);
             } catch (Exception e) {
                 LOGGER.error("分离晋升前准备权威玩家状态失败", e);
                 failConnectionIntent(conn, intent, "准备分离后的世界失败，请检查日志后重新连接。");
@@ -920,7 +928,7 @@ public final class WorldSession {
                     ctx.setGroupId(groupId);
                     ctx.setClientRole(ClientRole.PRIMARY);
                     LOGGER.info("角色指派: 主客户端（组 {}），启动本地组世界", groupId);
-                    LocalWorldLauncher.launchPrepared(minecraft, conn, prepared, groupId);
+                    LocalWorldLauncher.launchPrepared(minecraft, conn, prepared, groupId, false);
                 }
                 case "secondary" -> {
                     ctx.setGroupId(groupId);
