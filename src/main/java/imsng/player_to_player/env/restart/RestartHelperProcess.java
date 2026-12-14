@@ -77,6 +77,12 @@ public final class RestartHelperProcess {
     /** 只结束本次小助手，永远不强杀旧游戏/新游戏。确保助手结束后才能向玩家开放重试。 */
     public void abort() {
         if (!aborted.compareAndSet(false, true)) return;
+        // 先在跨进程锁内记录取消。Linux 上 destroy 关闭管道时，等待 COMMIT 的助手可能
+        // 先读到 EOF 并写入 HELPER_FAILED。助手会保留已记录的 CANCELLED，避免误提示恢复。
+        try {
+            store.update(task.id(), old -> old.stage() == Stage.PREPARING || old.stage() == Stage.READY
+                    ? old.stage(Stage.CANCELLED, Failure.NONE) : old);
+        } catch (IOException ignored) { }
         process.destroy();
         boolean interrupted = false;
         while (process.isAlive()) {
@@ -86,10 +92,6 @@ public final class RestartHelperProcess {
         }
         try { input.close(); } catch (IOException ignored) { }
         try { output.close(); } catch (IOException ignored) { }
-        try {
-            store.update(task.id(), old -> old.stage() == Stage.PREPARING || old.stage() == Stage.READY
-                    ? old.stage(Stage.CANCELLED, Failure.NONE) : old);
-        } catch (IOException ignored) { }
         if (interrupted) Thread.currentThread().interrupt();
     }
 

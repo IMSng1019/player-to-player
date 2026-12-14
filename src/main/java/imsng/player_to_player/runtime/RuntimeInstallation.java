@@ -74,7 +74,8 @@ public final class RuntimeInstallation {
                     if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
                         throw new IOException("运行环境包含非常规文件: " + relative);
                     }
-                    Files.copy(file, staging.resolve(source.relativize(file)));
+                    // Linux 上普通复制会把修改时间重置为安装时间，导致 Loader 将未变化的模组判为已更新。
+                    Files.copy(file, staging.resolve(source.relativize(file)), StandardCopyOption.COPY_ATTRIBUTES);
                     return FileVisitResult.CONTINUE;
                 }
             });

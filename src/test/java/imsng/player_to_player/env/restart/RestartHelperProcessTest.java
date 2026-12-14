@@ -60,7 +60,10 @@ class RestartHelperProcessTest {
             helper.abort();
             parent.getOutputStream().close();
             parent.waitFor();
-            assertEquals(Stage.CANCELLED, store.read(task.id()).stage());
+            var cancelled = store.read(task.id());
+            assertEquals(Stage.CANCELLED, cancelled.stage(), () -> "取消后误报故障: " + cancelled.failure());
+            assertEquals(Failure.NONE, cancelled.failure());
+            assertTrue(store.recoverable().isEmpty(), "主动取消的重启不能在下次启动时提示恢复");
             assertFalse(Files.exists(marker));
         } finally { parent.destroyForcibly().waitFor(); }
     }
