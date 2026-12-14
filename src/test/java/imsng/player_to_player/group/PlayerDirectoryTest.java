@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -11,6 +12,50 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 跨组目录必须整表替换，不能把已退出的玩家或上一个服务器名单留在补全中。 */
 class PlayerDirectoryTest {
+    @Test void tabGroupsAreCompleteSortedAndReplacedTogether() {
+        PlayerDirectory directory = new PlayerDirectory();
+        List<PlayerDirectory.Snapshot> updates = new ArrayList<>();
+        directory.setListener(updates::add);
+        JsonObject frame = frame("Alice", "Bob", "Zoe", "Charles");
+        UUID first = new UUID(0, 1);
+        UUID second = new UUID(0, 2);
+        frame.addProperty("groupId", second.toString());
+        JsonArray rows = frame.getAsJsonArray("onlinePlayers");
+        for (int i = 0; i < rows.size(); i++) {
+            JsonObject row = rows.get(i).getAsJsonObject();
+            row.addProperty("groupId", (i == 1 ? first : second).toString());
+            row.addProperty("primary", i == 1 || i == 2);
+        }
+        directory.update(frame);
+        var original = directory.snapshot();
+        assertEquals(second, original.groupId());
+        assertEquals(List.of("Bob", "Zoe", "Alice", "Charles"),
+                original.players().stream().map(PlayerDirectory.Entry::name).toList());
+        assertEquals(List.of("Zoe", "Alice", "Charles"),
+                original.groupPlayers().stream().map(PlayerDirectory.Entry::name).toList());
+        assertTrue(original.groupPlayers().get(0).primary());
+        assertThrows(UnsupportedOperationException.class, () -> original.players().clear());
+
+        // 同名同 UUID 只改分组也应触发更新，旧快照要保留给进退组比对。
+        rows.get(0).getAsJsonObject().addProperty("groupId", first.toString());
+        directory.update(frame);
+        assertEquals(List.of(original, directory.snapshot()), updates);
+        assertEquals(3, original.groupPlayers().size());
+        assertEquals(2, directory.snapshot().groupPlayers().size());
+        directory.reset();
+        assertNull(directory.snapshot());
+        assertNull(updates.get(2));
+    }
+
+    @Test void legacyDirectoryKeepsCompletionsAndLeavesTheVanillaTabListAlone() {
+        PlayerDirectory directory = new PlayerDirectory();
+        JsonObject legacy = frame("Remote");
+        legacy.addProperty("groupId", UUID.randomUUID().toString());
+        directory.update(legacy);
+        assertNull(directory.snapshot());
+        assertEquals(List.of("Remote"), directory.namesIncluding(List.of()));
+    }
+
     @Test void combinesOtherGroupsWithVanillaNamesAndRemovesDepartedPlayers() throws Exception {
         PlayerDirectory directory = new PlayerDirectory();
         directory.update(frame("Alice", "Bob"));

@@ -38,7 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ConnectionIdentity {
 
     /** 一次 HELLO 的声明：玩家名 + 协议能力位。 */
-    private record Declaration(String playerName, boolean commandRouting) {
+    private record Declaration(String playerName, boolean commandRouting, boolean directChat) {
     }
 
     /** clientId → HELLO 声明（断连即清）。 */
@@ -53,6 +53,10 @@ public final class ConnectionIdentity {
      * @param commandRouting 是否声明支持"指令全量上链"语义（新增能力位，加性协议）
      */
     static void declare(UUID clientId, String playerName, boolean commandRouting) {
+        declare(clientId, playerName, commandRouting, false);
+    }
+
+    static void declare(UUID clientId, String playerName, boolean commandRouting, boolean directChat) {
         if (clientId == null) {
             return;
         }
@@ -63,7 +67,13 @@ public final class ConnectionIdentity {
             }
             playerName = "?";
         }
-        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting));
+        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting, directChat));
+    }
+
+    /** 只有目标组全员支持单人投递时才跳过旧的组服广播，否则同组会有人收两次或收不到。 */
+    static boolean supportsDirectChat(UUID clientId) {
+        Declaration declaration = DECLARATIONS.get(clientId);
+        return declaration != null && declaration.directChat();
     }
 
     /** 该客户端完全离线时清除声明（重连会重新声明）。 */

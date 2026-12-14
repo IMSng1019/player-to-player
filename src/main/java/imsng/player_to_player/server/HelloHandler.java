@@ -147,7 +147,8 @@ public final class HelloHandler implements MessageHandler {
             // 故这里既建立玩家表的第一行，也建立"本连接代表谁"的自洽判据
             //（ConnectionIdentity 的成员校验、PermissionRelay 的名单下发都用它）。
             ConnectionIdentity.declare(clientId, playerName,
-                    JsonUtil.getInt(json, "commandRouting", 0) >= 1);
+                    JsonUtil.getInt(json, "commandRouting", 0) >= 1,
+                    JsonUtil.getBoolean(json, "directChat", false));
             // 玩家表只登记玩家客户端：proxy_server 的连接也走 HELLO（名字固定为
             // proxy_server），登记进去会让 /list 把中转端算成在线玩家、
             // 并让 /tp proxy_server 把玩家传到建行默认坐标 (0,0,0)

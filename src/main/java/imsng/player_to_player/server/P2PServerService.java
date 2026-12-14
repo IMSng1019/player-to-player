@@ -205,7 +205,7 @@ public final class P2PServerService {
         MergeCoordinator merges = MergeCoordinator.register(
                 control, config, registry, groups, computes, players, permissions, chunkData, checkpoints::apply);
         PrimaryExitHandoff exitHandoff = new PrimaryExitHandoff(config, groups, computes, players,
-                HelloHandler::connectionOf, permissions::push, merges::queueFollowers);
+                HelloHandler::connectionOf, ignored -> permissions.pushAll(), merges::queueFollowers);
         merges.setExitHandoffGate(exitHandoff::isExiting);
         // 主客户端耐久退出：pending 元数据先落盘保护组占用，最终数据齐全并刷盘后
         // committed；客户端断线/服务端重启均可用同一 shutdownId 幂等恢复。
@@ -448,6 +448,8 @@ public final class P2PServerService {
                 LOGGER.info("客户端 {} 的旧连接断开，新连接已接管，跳过全局状态清理", peerId);
                 return;
             }
+            // 以控制会话结束为准立即更新在线目录，磁盘刷写或耐久退出恢复不能延迟退服提示。
+            permissions.pushAll();
             if (protectedExit.get()) {
                 // EXIT_BEGIN 已耐久确认：断线只是退出传输中断，不得释放唯一写入所有权。
                 merges.abortInvolving(peerId);

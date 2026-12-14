@@ -6,6 +6,7 @@
 		"ClientLoginAccess",
 		"ConnectScreenMixin",
 		"ClientSuggestionProviderMixin",
+		"PlayerTabOverlayMixin",
 		"MinecraftExitMixin",
 		"PauseScreenAccessor",
 		"PauseScreenExitMixin"

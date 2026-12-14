@@ -3,6 +3,8 @@ package imsng.player_to_player.mixin;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.MovementBoundary;
+import imsng.player_to_player.group.RespawnGate;
+import net.minecraft.network.protocol.game.ServerboundClientCommandPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -29,6 +31,7 @@ public abstract class FrozenInteractionMixin {
     @Shadow private static double clampHorizontal(double value) { throw new AssertionError(); }
     @Unique private volatile boolean player_to_player$needsInventorySync;
     @Unique private volatile boolean player_to_player$closeAfterThaw;
+    @Unique private ServerPlayer player_to_player$respawnAfterThaw;
 
     @Unique
     private boolean player_to_player$frozen() {
@@ -40,7 +43,50 @@ public abstract class FrozenInteractionMixin {
     @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ServerPlayer;doTick()V"))
     private boolean player_to_player$allowPlayerTick(ServerPlayer current) {
-        return !player_to_player$frozen();
+        return !player_to_player$frozen() && !((RespawnGate.Request) current).player_to_player$waitingForRespawn();
+    }
+
+    /** 原版已在 resetLastActionTime 前切到服务端主线程。等待时保留死者实例和原维度。 */
+    @Inject(method = "handleClientCommand", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerPlayer;resetLastActionTime()V"), cancellable = true)
+    private void player_to_player$awaitRespawn(ServerboundClientCommandPacket packet, CallbackInfo ci) {
+        if (player_to_player$frozen()) {
+            // 快照冻结期间不改玩家 NBT。若本组解冻，重放同一玩家已点击的请求；
+            // 连接被替换时随旧监听器丢弃，不会在另一个玩家实体上误执行。
+            if (packet.getAction() == ServerboundClientCommandPacket.Action.PERFORM_RESPAWN
+                    && (player.wonGame || player.getHealth() <= 0)) {
+                player_to_player$respawnAfterThaw = player;
+            }
+            ci.cancel();
+            return;
+        }
+        if (packet.getAction() != ServerboundClientCommandPacket.Action.PERFORM_RESPAWN
+                || player.wonGame || player.getHealth() > 0 || !GroupRuntime.isManagedServer(player.server)) return;
+        boolean waiting = !RespawnGate.ready(player);
+        ((RespawnGate.Request) player).player_to_player$setWaitingForRespawn(waiting);
+        if (waiting) ci.cancel();
+    }
+
+    /** 不阻塞服务端 tick。仍走原版命令处理器，以保留极限模式、模组重生回调等语义。 */
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void player_to_player$resumeRespawn(CallbackInfo ci) {
+        if (player_to_player$respawnAfterThaw != null && !player_to_player$frozen()) {
+            boolean samePlayer = player_to_player$respawnAfterThaw == player;
+            player_to_player$respawnAfterThaw = null;
+            if (samePlayer) {
+                player.connection.handleClientCommand(new ServerboundClientCommandPacket(
+                        ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
+                return;
+            }
+        }
+        RespawnGate.Request request = (RespawnGate.Request) player;
+        if (!request.player_to_player$waitingForRespawn()) return;
+        if (player.getHealth() > 0 || !GroupRuntime.isManagedServer(player.server)) {
+            request.player_to_player$setWaitingForRespawn(false);
+        } else if (player.server.getTickCount() % 4 == 0 && RespawnGate.ready(player)) {
+            player.connection.handleClientCommand(new ServerboundClientCommandPacket(
+                    ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
+        }
     }
 
     @Inject(method = {
@@ -48,7 +94,7 @@ public abstract class FrozenInteractionMixin {
             "handleSetCreativeModeSlot", "handlePlaceRecipe", "handleSetCarriedItem", "handlePickItem",
             "handleRenameItem", "handleSelectTrade", "handleSetBeaconPacket", "handleEditBook",
             "handlePlayerAction", "handleUseItem", "handleUseItemOn", "handleInteract",
-            "handlePlayerCommand", "handleClientCommand", "handlePlayerAbilities", "handleSignUpdate",
+            "handlePlayerCommand", "handlePlayerAbilities", "handleSignUpdate",
             // 文本过滤会异步返回，入口在冻结前执行过，回调仍可能在两批快照之间落地。
             "updateBookContents", "signBook", "updateSignText",
             "handleSetCommandBlock", "handleSetCommandMinecart", "handleSetStructureBlock",

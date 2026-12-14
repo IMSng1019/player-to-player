@@ -163,18 +163,6 @@ public final class PermissionRelay {
         pushAll();
     }
 
-    /** 调度一次下发（任意线程；实际计算在服务器主线程）。 */
-    public void push(UUID groupId) {
-        if (groupId == null) {
-            return;
-        }
-        try {
-            server.execute(() -> pushNow(groupId));
-        } catch (RuntimeException e) {
-            LOGGER.debug("权限下发调度失败（服务端正在停止？）: {}", e.toString());
-        }
-    }
-
     /**
      * 按客户端身份补推其所在组的名单（HELLO 重连时调用）。
      * <p>
@@ -182,12 +170,7 @@ public final class PermissionRelay {
      * 去重会把它漏掉，所以这里<b>强制重发</b>（清掉签名再推）。
      */
     public void pushForClient(UUID clientId) {
-        UUID groupId = clientId != null ? groups.groupOf(clientId) : null;
-        if (groupId == null) {
-            return; // 还没进组：角色指派时会推
-        }
-        lastPushed.remove(groupId);
-        push(groupId);
+        refreshForClient(clientId);
     }
 
     /** 调度全部在线组的一次下发（角色指派/合并提交后调用，覆盖成员变化）。 */
@@ -210,43 +193,41 @@ public final class PermissionRelay {
 
     private void sweepNow() {
         Set<UUID> liveMembers = new java.util.HashSet<>();
-        JsonArray directory = onlineDirectory();
-        for (UUID groupId : groups.primariesSnapshot().keySet()) {
-            liveMembers.addAll(groups.membersOf(groupId));
-            pushNow(groupId, directory);
+        // 用同一个组表版本生成权限和目录。所有网络操作和档案查询都在组表锁外。
+        var snapshot = groups.groupsSnapshot();
+        JsonArray directory = onlineDirectory(snapshot.values());
+        for (var group : snapshot.values()) {
+            liveMembers.addAll(group.members());
+            pushNow(group, directory);
         }
         // 已解散的组清掉签名、离线的成员清掉等级快照，防 map 无限增长
-        lastPushed.keySet().removeIf(groupId -> !groups.exists(groupId));
+        lastPushed.keySet().retainAll(snapshot.keySet());
         levelSnapshot.keySet().retainAll(liveMembers);
     }
 
-    /**
-     * 计算并下发一个组的权限名单（必须在服务器主线程；幂等，无变化不发）。
-     * 每个成员都接收同一快照：主客户端用于子服落权/认证，副客户端用于本地名字补全。
-     */
-    private void pushNow(UUID groupId) {
-        pushNow(groupId, onlineDirectory());
-    }
-
-    /** 全局名字来自仍有控制连接的组成员，目录不携带其他组玩家的权限或皮肤。 */
-    private JsonArray onlineDirectory() {
-        java.util.SortedSet<UUID> players = new java.util.TreeSet<>();
-        for (UUID groupId : groups.primariesSnapshot().keySet()) players.addAll(groups.membersOf(groupId));
+    /** 只展示已分组、控制连接仍在线的玩家。组标识和角色均为附加字段，旧端继续只读名字。 */
+    static JsonArray onlineDirectory(Iterable<GroupTable.GroupInfo> snapshot) {
         JsonArray directory = new JsonArray();
-        for (UUID playerId : players) {
-            String name = ConnectionIdentity.nameOf(playerId);
-            ControlConnection connection = HelloHandler.connectionOf(playerId);
-            if (name == null || !name.matches("[A-Za-z0-9_]{1,16}") || connection == null || !connection.isOpen()) continue;
-            JsonObject row = new JsonObject();
-            row.addProperty("uuid", playerId.toString());
-            row.addProperty("name", name);
-            directory.add(row);
+        for (var group : snapshot) {
+            for (UUID playerId : new java.util.TreeSet<>(group.members())) {
+                String name = ConnectionIdentity.nameOf(playerId);
+                ControlConnection connection = HelloHandler.connectionOf(playerId);
+                if (name == null || !name.matches("[A-Za-z0-9_]{1,16}") || connection == null || !connection.isOpen()) continue;
+                JsonObject row = new JsonObject();
+                row.addProperty("uuid", playerId.toString());
+                row.addProperty("name", name);
+                row.addProperty("groupId", group.groupId().toString());
+                row.addProperty("primary", playerId.equals(group.primaryClientId()));
+                directory.add(row);
+            }
         }
         return directory;
     }
 
-    private void pushNow(UUID groupId, JsonArray directory) {
-        Set<UUID> members = groups.membersOf(groupId);
+    /** 每组只收到本组的权限和纹理，跨组目录只携带显示信息。 */
+    private void pushNow(GroupTable.GroupInfo group, JsonArray directory) {
+        UUID groupId = group.groupId();
+        Set<UUID> members = group.members();
         if (members.isEmpty()) {
             return;
         }

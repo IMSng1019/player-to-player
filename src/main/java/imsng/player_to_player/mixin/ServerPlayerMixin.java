@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RespawnGate;
 import imsng.player_to_player.group.ChunkTimestamps;
 import imsng.player_to_player.metadata.MetadataClient;
 import net.minecraft.nbt.CompoundTag;
@@ -47,12 +48,33 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 再由 {@code GroupServerHooks} 的 JOIN 回调结束。
  */
 @Mixin(ServerPlayer.class)
-public abstract class ServerPlayerMixin {
+public abstract class ServerPlayerMixin implements RespawnGate.Request {
+    @Unique private boolean player_to_player$respawnRequested;
+
+    @Override
+    public boolean player_to_player$waitingForRespawn() {
+        return player_to_player$respawnRequested;
+    }
+
+    @Override
+    public void player_to_player$setWaitingForRespawn(boolean waiting) {
+        player_to_player$respawnRequested = waiting;
+    }
+
+    /** 仅恢复已经提交过的死亡重生请求。重新登录的存活玩家不会被旧标记传回出生点。 */
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void player_to_player$readRespawnRequest(CompoundTag tag, CallbackInfo ci) {
+        ServerPlayer player = (ServerPlayer) (Object) this;
+        player_to_player$respawnRequested = GroupRuntime.isManagedServer(player.server)
+                && player.getHealth() <= 0 && tag.getBoolean("player_to_player:respawn_requested");
+    }
+
     /** 统一覆盖普通玩家存盘、预同步快照和退出兜底文件，防止各条发送路径重复换算。 */
     @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
     private void player_to_player$saveVehicleTime(CompoundTag player, CallbackInfo ci) {
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
+            if (player_to_player$respawnRequested) player.putBoolean("player_to_player:respawn_requested", true);
         }
     }
 

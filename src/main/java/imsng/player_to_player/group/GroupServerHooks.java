@@ -9,6 +9,7 @@ import imsng.player_to_player.registry.ChunkKey;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
@@ -73,6 +74,10 @@ public final class GroupServerHooks {
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(GroupRuntime::captureExitStopping);
+
+        ServerPlayerEvents.AFTER_RESPAWN.register((previous, current, alive) -> {
+            if (GroupRuntime.isManagedServer(current.server)) SplitMonitor.onRespawn(previous);
+        });
 
         // 玩家加入被接管的组世界（房主本地进入 / 副客户端经隧道进入）：① 按服务端下发的
         // ops 名单落权（名单常在角色指派阶段就到了，JOIN 是补落点）；② 补投切换窗口

@@ -613,6 +613,8 @@ public final class WorldSession {
         // 指令路由能力位：服务端据此决定是否按"全量上链"语义处理上送
         //（缺省 0 = 老客户端语义；新服务端会忽略未声明的上送，避免重复执行）
         hello.addProperty("commandRouting", 1);
+        // 本进程可在计算服重载期间继续接收跨组公聊。旧中心忽略此能力位。
+        hello.addProperty("directChat", true);
 
         // 算力：规范"玩家加入世界时向服务端给出算力能力"——未就绪则限时等待检测完成
         ComputeScore score = ctx.computeScore();

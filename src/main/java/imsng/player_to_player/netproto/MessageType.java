@@ -25,7 +25,7 @@ import java.util.Map;
 public enum MessageType {
 
     // ---------------------------------------------------------- 连接管理 1-9
-    /** C→S 握手：协议版本、玩家 UUID/名字、模式、算力摘要、NAT 信息。 */
+    /** C→S 握手：协议版本、玩家 UUID/名字、模式、算力摘要、NAT 信息和可选的 directChat 能力。 */
     HELLO(1),
     /** S→C 握手应答：clientId 确认、服务端全局环境哈希、控制面配置摘要。 */
     HELLO_ACK(2),
@@ -182,8 +182,9 @@ public enum MessageType {
      * <ul>
      *   <li>C→S（json: playerUuid, playerName, text）：主客户端上送本组聊天
      *       （含副客户端 —— 它们的聊天经隧道天然汇聚到主客户端的集成服务端）；</li>
-     *   <li>S→C（json: playerName, text [, privateTo]）：服务端向其他组的主客户端
-     *       推送，主客户端在本组集成服务端内广播（副客户端经原版链路看到）；
+     *   <li>S→C（json: playerName, text [, playerUuid, directChat, privateTo]）：
+     *       若同一目标组全员 HELLO 声明 directChat，中心以 directChat=true 逐人下发公聊，
+     *       玩家进程自行显示；否则仍发给该组主客户端在组服内广播。
      *       privateTo 非空 = 跨组私聊（/msg），只投递给该玩家。</li>
      * </ul>
      */
@@ -191,7 +192,8 @@ public enum MessageType {
     /**
      * 权限下发（S→C，单向，无应答）：把<b>该组全部成员</b>在物理服务端 ops 名单上的
      * 真实权限等级推给该组全部成员（json: groupId, members:[{uuid, name, level, properties?}],
-     * onlinePlayers?:[{uuid, name}]）。properties 为原版认证资料；onlinePlayers 只用于跨组补全。
+     * onlinePlayers?:[{uuid, name, groupId?, primary?}]）。properties 为原版认证资料。
+     * onlinePlayers 用于跨组补全、玩家列表及进退提示，缺少完整分组信息时仅用于补全。
      * 两个字段均为加性字段，旧节点可忽略；权限仍只授权 members 中的本组成员。
      * <p>
      * 主客户端据此在<b>自己的集成服务端</b>里按名单精确落权（本地权限位 = 真实等级，
@@ -200,8 +202,8 @@ public enum MessageType {
      * 权限仍单独钳制到 {@code FORWARD_PERMISSION_CAP}，两者作用面不同。
      * <p>
      * 触发时机：角色指派（ROLE_REQUEST 后强制重推，客户端此刻已注册好处理器）、
-     * 合并提交、分离、HELLO 重连，以及 ops 名单周期性 diff
-     * （等级变化才重发）。语义上它是"缓存"，权威始终在物理服务端。
+     * 合并提交、分离、HELLO 重连、离线，以及权限与目录的周期性 diff。
+     * 语义上它是"缓存"，权威始终在物理服务端。
      */
     PERMISSION_RELAY(72),
 

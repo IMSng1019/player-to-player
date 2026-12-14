@@ -293,6 +293,18 @@ public final class GroupTable {
         }
     }
 
+    /** 同一把锁内一次复制组与成员，防止两次查询之间恰逢分离，导致在线目录重复或漏人。 */
+    Map<UUID, GroupInfo> groupsSnapshot() {
+        synchronized (lock) {
+            Map<UUID, GroupInfo> snapshot = new java.util.TreeMap<>();
+            for (GroupInfo group : groups.values()) {
+                snapshot.put(group.groupId(), new GroupInfo(group.groupId(), group.primaryClientId(),
+                        Set.copyOf(group.members())));
+            }
+            return snapshot;
+        }
+    }
+
     /** 清空全表（服务停止时调用）。 */
     public void clear() {
         synchronized (lock) {

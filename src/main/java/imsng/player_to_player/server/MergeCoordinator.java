@@ -207,7 +207,7 @@ public final class MergeCoordinator {
         this.saveCheckpoint = saveCheckpoint;
         this.groupUnavailable = registry::isExitFrozen;
         this.splits = new SplitCoordinator(config, registry, groups, computes, players,
-                HelloHandler::connectionOf, permissions::push, this::queueFollowers);
+                HelloHandler::connectionOf, ignored -> permissions.pushAll(), this::queueFollowers);
     }
 
     void setExitHandoffGate(java.util.function.Predicate<UUID> exiting) {
@@ -749,10 +749,8 @@ public final class MergeCoordinator {
                 session.mergeId, merged.groupId(), merged.members().size(),
                 inheritedChunks.size(), inheritedClaims.size(), session.awaitingRedirects.size(),
                 session.elapsedMillis(), contactStats());
-        // 组成员变了：新主拿到合并后的完整名单（旧两组的签名一并作废）
-        permissions.push(session.groupA);
-        permissions.push(session.groupB);
-        permissions.push(merged.groupId());
+        // 合并后其他组也需要更新 Tab 中的分组和主客户端标识。
+        permissions.pushAll();
         finishRedirects(session, false, "source_offline");
     }
 

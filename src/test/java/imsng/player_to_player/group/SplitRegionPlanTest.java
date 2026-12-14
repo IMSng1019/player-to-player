@@ -50,6 +50,30 @@ class SplitRegionPlanTest {
     }
 
     @Test
+    void endIslandCanOnlyMoveWithAllItsPlayersAndWithoutMachineActivity() {
+        // 26.12.14 23:35:15 现场，两个离组成员都在末地平台附近，留组主端已回主世界。
+        String end = "minecraft:the_end";
+        var departing = List.of(new SplitRegion(end, -18, 30, -24, 24),
+                new SplitRegion(end, -18, 30, -25, 23));
+        var retained = List.of(region(-21, 27, -24, 24));
+        assertTrue(SplitMonitor.movesEntireEnd(departing, retained));
+        assertFalse(SplitMonitor.movesEntireEnd(departing, List.of(new SplitRegion(end, 80, 108, 80, 108))),
+                "即使留组玩家远离主岛，也不能把这次分离视为末地整体迁移");
+        assertFalse(SplitMonitor.movesEntireEnd(List.of(new SplitRegion(end, 80, 108, 80, 108)), retained));
+        assertFalse(SplitMonitor.movesEntireEnd(retained, departing), "主世界原点与龙战中心不是同一区块");
+
+        var island = new SplitRegion(end, -23, 23, -23, 23);
+        var center = Set.of(new ChunkKey(end, 0, 0));
+        var demand = List.of(departing.get(0), departing.get(1), island);
+        assertTrue(SplitRegionPlan.plan(center, departing, retained, List.of(island)).isEmpty());
+        assertEquals(List.of(new SplitRegion(end, -23, 30, -25, 24)),
+                SplitRegionPlan.plan(center, demand, retained, List.of()).orElseThrow());
+        // 现场之后又出现主世界 (0,0) 至末地 (6,0) 的机器活动，仍须保护两个端点。
+        assertTrue(SplitRegionPlan.plan(center, demand, retained,
+                List.of(region(0, 0, 0, 0), new SplitRegion(end, 6, 6, 0, 0))).isEmpty());
+    }
+
+    @Test
     void differentDimensionsAreIndependentAndMissingClaimsCannotBeTransferred() {
         SplitRegion nether = new SplitRegion("minecraft:the_nether", 0, 5, 0, 5);
         assertTrue(SplitRegionPlan.plan(rectangle(0, 5, 0, 5),

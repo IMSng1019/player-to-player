@@ -15,6 +15,7 @@ import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.SplitRegion;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
 import imsng.player_to_player.mixin.DistanceManagerAccess;
+import imsng.player_to_player.mixin.MetadataDragonAccess;
 import imsng.player_to_player.util.JsonUtil;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
@@ -22,8 +23,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.Ticket;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.util.Unit;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameRules;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -89,6 +92,10 @@ public final class SplitMonitor {
     /** 已生成区块重新加载仍需实体与光照邻域；保守留四圈，不能把活跃边缘当成历史世代外圈。 */
     private static final int RELOAD_EDGE_CHUNKS = 4;
 
+    /** 1.20.4 EndDragonFight.tick 按末地主岛玩家增删的唯一一张票，等级为 33 - 9。 */
+    private static final int DRAGON_TICKET_RADIUS = 9;
+    private static final ChunkKey END_CENTER = new ChunkKey("minecraft:the_end", 0, 0);
+
     /** 源端准备过久时请求回滚；仍须排空旧holder后才能重连，服务端超时会展示明确失败界面。 */
     private static final long DRAIN_TIMEOUT_MILLIS = 60_000;
 
@@ -110,6 +117,7 @@ public final class SplitMonitor {
     /** 按优先顺序尝试，确保同一事务只采用一种预约和排空策略。 */
     private enum SplitMode {
         FULL_ISLAND,       // 整个生成范围彼此独立
+        END_ISLAND,        // 末地主岛连同当前龙战玩家整体迁出，不允许缩小预约或重载原组
         SAVED_ISLAND,      // 已经生成的离组区域可以独立重载
         SETTLED_FRINGE,    // 需要先清退留组一侧的闲置世代外圈
         RELOAD_SOURCE;     // 最后才允许留组玩家一起重载
@@ -143,6 +151,7 @@ public final class SplitMonitor {
         boolean drainStarted;
         boolean ownsTickFreeze;
         boolean metadataFlushPending;
+        boolean initialMetadataFlushed;
         boolean finalMetadataFlushed;
         boolean requestInFlight;
         boolean resolveStatus;
@@ -234,8 +243,10 @@ public final class SplitMonitor {
             return List.of();
         }
         UUID hostId = NodeContext.get().clientId(); // 主客户端的控制协议档案身份
-        if (players.stream().anyMatch(player -> canonicalId(player) == null)) {
-            candidates.clear(); // 名单尚未到达：不能凭离线UUID把玩家分到错误组。
+        if (players.stream().anyMatch(player -> canonicalId(player) == null || !stableForSplit(player))) {
+            // 死亡画面仍属于原连接，坠入虚空到真正扣完血也有数秒。不能用这个短暂
+            // 位置建立新组，更不能继承死前已满十秒的分离资格。
+            candidates.clear();
             deferredDiagnostics.clear();
             return List.of();
         }
@@ -373,16 +384,24 @@ public final class SplitMonitor {
         java.util.Optional<List<SplitRegion>> planned;
         Set<ChunkKey> tracked = claims.trackedKeysSnapshot();
         List<SplitRegion> specialTickets;
+        SplitMode mode = SplitMode.FULL_ISLAND;
         try {
-            specialTickets = specialTicketRegions(server, tracked);
+            boolean wholeEnd = movesEntireEnd(departingDemand, remainingDemand)
+                    && claims.isClaimed(END_CENTER) && MetadataRuntime.hasDragonAuthority(server);
+            TicketRegions tickets = specialTicketRegions(server, tracked, wholeEnd);
+            specialTickets = tickets.fixed();
+            if (tickets.dragon() != null) {
+                departingDemand.add(tickets.dragon());
+                mode = SplitMode.END_ISLAND;
+            }
             planned = SplitRegionPlan.plan(tracked, departingDemand, remainingDemand, specialTickets);
         } catch (IllegalArgumentException | IllegalStateException unsafeTickets) {
             inFlight.remove(signature);
             logDeferred(signature, "无法安全规划特殊票据范围: " + unsafeTickets);
             return;
         }
-        SplitMode mode = SplitMode.FULL_ISLAND;
-        if (planned.isEmpty() && SplitRegionPlan.reloadDemandSeparated(departingReloadDemand, remainingReloadDemand)) {
+        if (planned.isEmpty() && mode != SplitMode.END_ISLAND
+                && SplitRegionPlan.reloadDemandSeparated(departingReloadDemand, remainingReloadDemand)) {
             String notReady = reloadReadinessProblem(server, viewDistance);
             if (notReady != null) {
                 inFlight.remove(signature);
@@ -432,6 +451,21 @@ public final class SplitMonitor {
         return LocalPermissions.canonicalMemberId(player.getUUID(), player.getGameProfile().getName());
     }
 
+    private static boolean stableForSplit(ServerPlayer player) {
+        return player.isAlive() && !player.wonGame
+                && (player.isSpectator() || player.getY() >= player.serverLevel().getMinBuildHeight());
+    }
+
+    /** 即时重生可能完全落在两次距离采样之间。旧实体的准备结果也不能交给新实体。 */
+    static void onRespawn(ServerPlayer previous) {
+        candidates.clear();
+        deferredDiagnostics.clear();
+        SplitOperation operation = activeSplit;
+        if (operation != null && operation.server == previous.server && !operation.drainStarted) {
+            operation.cancelRequested = true;
+        }
+    }
+
     private static SplitRegion playerDemand(ServerPlayer player, int radius) {
         ChunkPos pos = player.chunkPosition();
         return new SplitRegion(player.serverLevel().dimension().location().toString(),
@@ -466,13 +500,23 @@ public final class SplitMonitor {
         return null;
     }
 
+    private record TicketRegions(List<SplitRegion> fixed, SplitRegion dragon) { }
+
+    /** 仅离组玩家需要主岛、且末地无人留组时才考虑迁移龙战；区块所有权和模拟权另行复核。 */
+    static boolean movesEntireEnd(List<SplitRegion> departing, List<SplitRegion> remaining) {
+        return departing.stream().anyMatch(region -> region.contains(END_CENTER))
+                && remaining.stream().noneMatch(region -> region.dimension().equals(END_CENTER.dimension()));
+    }
+
     /**
-     * 只放行PLAYER和加载管线自己的LIGHT/UNKNOWN短期票据。PORTAL、FORCED、DRAGON
-     * 以及任何模组自定义票据都保守视为独立加载需求，不能在没有迁移这些票据时拆走。
+     * 只放行PLAYER和加载管线自己的LIGHT/UNKNOWN短期票据。PORTAL、FORCED
+     * 以及任何模组自定义票据都保守视为独立加载需求。龙战票据仅允许随完整主岛迁移。
      * 票据影响随距离递增；33为FULL门槛，另外加maxDistance覆盖世代依赖边缘。
      */
-    private static List<SplitRegion> specialTicketRegions(MinecraftServer server, Set<ChunkKey> tracked) {
+    private static TicketRegions specialTicketRegions(MinecraftServer server, Set<ChunkKey> tracked,
+                                                       boolean transferDragon) {
         List<SplitRegion> result = new ArrayList<>();
+        SplitRegion dragon = null;
         Set<ChunkKey> portalCenters = new HashSet<>();
         for (ServerLevel level : server.getAllLevels()) {
             var tickets = ((DistanceManagerAccess) level.getChunkSource().chunkMap
@@ -488,13 +532,20 @@ public final class SplitMonitor {
                     int radius = Math.max(0, 33 - ticket.getTicketLevel()) + ChunkStatus.maxDistance() + 2;
                     // 超大自定义票据保守保护整组，不尝试构造无界预约范围。
                     if (radius > 128) throw new IllegalStateException("特殊票据影响范围过大，不能安全分离");
-                    result.add(new SplitRegion(level.dimension().location().toString(),
-                            pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius));
+                    SplitRegion region = new SplitRegion(level.dimension().location().toString(),
+                            pos.x - radius, pos.x + radius, pos.z - radius, pos.z + radius);
+                    if (transferDragon && type == TicketType.DRAGON && level.dimension() == Level.END
+                            && level.getDragonFight() != null && pos.x == 0 && pos.z == 0
+                            && ticket.getTicketLevel() == 33 - DRAGON_TICKET_RADIUS) {
+                        dragon = region;
+                    } else {
+                        result.add(region);
+                    }
                 }
             }
         }
         result.addAll(PortalPreloader.machineRegions(tracked, portalCenters, net.minecraft.Util.getMillis()));
-        return result;
+        return new TicketRegions(result, dragon);
     }
 
     /** DISCONNECT仍持有有效实体，在原版移除玩家前捕获真正最后的状态，而不是10秒前快照。 */
@@ -502,7 +553,9 @@ public final class SplitMonitor {
         SplitOperation operation = activeSplit;
         if (operation == null || operation.server != server) return;
         for (Map.Entry<UUID, ServerPlayer> departing : operation.participants.entrySet()) {
-            if (departing.getValue() != player) continue;
+            if (departing.getValue() != player && !departing.getKey().equals(canonicalId(player))) continue;
+            // prepare 在途仍可受伤或重生。必须保留最后真实存档，但不能把死亡现场提交为新组落点。
+            if (departing.getValue() != player || !stableForSplit(player)) operation.cancelRequested = true;
             PlayerStateUploadService uploads = GroupRuntime.playerUploads();
             if (uploads == null) {
                 operation.cancelRequested = true;
@@ -569,18 +622,33 @@ public final class SplitMonitor {
                 LOGGER.warn("分离期间元数据屏障失效，转安全取消: split={} reason={}", operation.splitId, reason);
             }
         }
-        if (!operation.drainStarted) {
-            // 准备应答返回时发现不可迁移状态，尚未撤销任何本地加载岛；可直接取消预约，
-            // 不必为了取消而卸载整个区域。原组始终是唯一写者，重连继续使用其现有对象。
-            if (operation.cancelRequested) sendPhase(operation, "cancel");
-            return;
-        }
         boolean playersGone = server.getPlayerList().getPlayers().stream().noneMatch(player -> {
             UUID id = canonicalId(player);
             return operation.participants.containsValue(player)
                     || (id != null && operation.participants.containsKey(id));
         });
         operation.playersGone = playersGone;
+        if (!operation.drainStarted) {
+            // 尚未撤销任何本地加载岛时可直接取消预约，原组始终是唯一写者。
+            if (operation.cancelRequested) { sendPhase(operation, "cancel"); return; }
+            if (!operation.initialMetadataFlushed) return;
+            if (operation.mode == SplitMode.END_ISLAND) {
+                // 玩家断开与 prepared 应答可能乱序。直到全部离线，并确认冻结尾部已持久化，
+                // 才能在冻结的世界中补做原版无人分支；否则龙战 tick 已停，票据会永久保住岛。
+                if (!playersGone) return;
+                ServerLevel end = server.getLevel(Level.END);
+                if (end == null || !end.players().isEmpty() || end.getDragonFight() == null) {
+                    operation.cancelRequested = true;
+                    return;
+                }
+                // 清理尚未等到下一次 20 tick 扫描的旧 BossBar 观察者，避免解冻时重建旧票。
+                ((MetadataDragonAccess) end.getDragonFight()).player_to_player$dragonEvent().removeAllPlayers();
+                end.getChunkSource().removeRegionTicket(TicketType.DRAGON, new ChunkPos(0, 0),
+                        DRAGON_TICKET_RADIUS, Unit.INSTANCE);
+            }
+            operation.claims.beginSplitDrain(operation::contains);
+            operation.drainStarted = true;
+        }
         boolean claimsGone = operation.claims.isSplitDrained();
         boolean holdersGone = claimsGone && holdersDrained(operation);
         boolean playersSaved = operation.finalUploads.size() == operation.participants.size()
@@ -827,6 +895,10 @@ public final class SplitMonitor {
 
     /** 本地真实运行对象是最终依据，不能把中心最近一次字段报告当作当前复活中间态的证明。 */
     private static String metadataRejection(MinecraftServer server, SplitOperation operation) {
+        if (operation != null && !operation.drainStarted
+                && server.getPlayerList().getPlayers().stream().anyMatch(player -> !stableForSplit(player))) {
+            return "准备期间有玩家死亡、坠入虚空或正在返回主世界";
+        }
         if ((GroupRuntime.isTickFrozen() && (operation == null || !operation.ownsTickFreeze))
                 || GroupRuntime.isExitDraining()) return "原组正在冻结或退出排空，不能并发分离";
         MetadataSnapshot metadata = MetadataClient.snapshot();
@@ -857,7 +929,15 @@ public final class SplitMonitor {
                         }
                     }
                 }
-                List<SplitRegion> current = specialTicketRegions(server, operation.claims.trackedKeysSnapshot());
+                boolean endIsland = operation.mode == SplitMode.END_ISLAND;
+                if (endIsland && (!MetadataRuntime.hasDragonAuthority(server)
+                        || !operation.claims.isClaimed(END_CENTER)
+                        || server.getPlayerList().getPlayers().stream().anyMatch(player ->
+                        player.serverLevel().dimension() == Level.END && !operation.departing.containsValue(player)))) {
+                    return "末地主岛写权或末地玩家发生变化";
+                }
+                List<SplitRegion> current = specialTicketRegions(server,
+                        operation.claims.trackedKeysSnapshot(), endIsland).fixed();
                 if ((operation.mode == SplitMode.RELOAD_SOURCE || operation.mode == SplitMode.SETTLED_FRINGE) ? !current.isEmpty()
                         : current.stream().anyMatch(ticket -> operation.regions.stream().anyMatch(ticket::overlaps))) {
                     return "分离准备期间出现新的重叠特殊票据或跨维度机器活动";
@@ -897,10 +977,7 @@ public final class SplitMonitor {
                     } else {
                         operation.metadataVersion = Math.max(operation.metadataVersion, applied.version());
                         if (finalPass) operation.finalMetadataFlushed = true;
-                        else if (!operation.cancelRequested) {
-                            operation.claims.beginSplitDrain(operation::contains);
-                            operation.drainStarted = true;
-                        }
+                        else operation.initialMetadataFlushed = true;
                     }
                     operation.nextRequestAt = System.currentTimeMillis();
                     advanceSplit(operation.server);

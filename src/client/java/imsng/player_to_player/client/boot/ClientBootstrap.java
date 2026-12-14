@@ -5,6 +5,7 @@ import imsng.player_to_player.client.net.PortSyncClient;
 import imsng.player_to_player.client.session.WorldSession;
 import imsng.player_to_player.client.session.ClientExitCoordinator;
 import imsng.player_to_player.client.session.SwitchTelemetry;
+import imsng.player_to_player.client.session.SessionMessageDisplay;
 import imsng.player_to_player.compute.ComputeScore;
 import imsng.player_to_player.compute.ComputeScoreProvider;
 import imsng.player_to_player.config.GlobalConfig;
@@ -125,6 +126,7 @@ public final class ClientBootstrap {
 
         // 组服务端由独立 worker 的 READY 发布；客户端 tick 仅更新切换界面遥测。
         ClientTickEvents.END_CLIENT_TICK.register(SwitchTelemetry::tick);
+        SessionMessageDisplay.register();
 
         // ---------------------------------------------------------------
         // e. Phase 2：主客户端退出本地组世界时，DISCONNECT 事件先于集成服务端

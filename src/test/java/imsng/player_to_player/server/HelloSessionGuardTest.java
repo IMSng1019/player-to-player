@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
+import imsng.player_to_player.group.PlayerDirectory;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
@@ -16,12 +17,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.net.SocketAddress;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -51,6 +54,46 @@ class HelloSessionGuardTest {
         assertFalse(HelloHandler.unregisterIfCurrent(CLIENT, oldConnection));
         assertFalse(HelloHandler.withCurrentSession(oldConnection, () -> true));
         assertTrue(HelloHandler.withCurrentSession(newConnection, () -> true));
+    }
+
+    @Test
+    void onlineDirectoryPublishesAtomicGroupChangesAndIgnoresClosedConnections() {
+        HelloHandler handler = handler();
+        FakeConnection host = new FakeConnection();
+        FakeConnection follower = new FakeConnection();
+        handler.handle(host, hello());
+        UUID second = UUID.randomUUID();
+        var message = hello();
+        message.json().addProperty("clientId", second.toString());
+        message.json().addProperty("playerName", "Follower");
+        handler.handle(follower, message);
+
+        GroupTable groups = new GroupTable();
+        groups.createGroup(CLIENT);
+        groups.addSecondary(CLIENT, second);
+        var before = groups.groupsSnapshot();
+        groups.splitGroup(CLIENT, Set.of(second), second);
+        JsonObject frame = new JsonObject();
+        frame.addProperty("groupId", CLIENT.toString());
+        var directory = new PlayerDirectory();
+        var rows = PermissionRelay.onlineDirectory(before.values());
+        for (var row : rows) {
+            assertEquals(Set.of("name", "uuid", "primary", "groupId"), row.getAsJsonObject().keySet());
+        }
+        frame.add("onlinePlayers", rows);
+        directory.update(frame);
+        assertEquals(2, directory.snapshot().groupPlayers().size());
+        assertFalse(directory.snapshot().groupPlayers().get(1).primary());
+
+        frame.add("onlinePlayers", PermissionRelay.onlineDirectory(groups.groupsSnapshot().values()));
+        directory.update(frame);
+        assertEquals(1, directory.snapshot().groupPlayers().size());
+        assertEquals(2, directory.snapshot().players().size());
+        assertTrue(directory.snapshot().players().stream().allMatch(PlayerDirectory.Entry::primary));
+        follower.close();
+        frame.add("onlinePlayers", PermissionRelay.onlineDirectory(groups.groupsSnapshot().values()));
+        directory.update(frame);
+        assertEquals(List.of("test"), directory.namesIncluding(List.of()));
     }
 
     @Test

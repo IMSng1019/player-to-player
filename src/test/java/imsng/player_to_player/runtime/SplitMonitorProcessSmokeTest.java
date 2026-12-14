@@ -41,13 +41,34 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.smoke", matches = "true")
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
+    private enum Scene { NORMAL, END_ISLAND, RESPAWN }
+
     private record Scenario(int viewDistance, int simulationDistance, int initialX, int initialZ,
                             int destinationX, int destinationZ, boolean moveHost, int observationSeconds,
-                            boolean holdBoundaryClaim) { }
+                            boolean holdBoundaryClaim, Scene scene) {
+        Scenario(int viewDistance, int simulationDistance, int initialX, int initialZ,
+                 int destinationX, int destinationZ, boolean moveHost, int observationSeconds,
+                 boolean holdBoundaryClaim) {
+            this(viewDistance, simulationDistance, initialX, initialZ, destinationX, destinationZ,
+                    moveHost, observationSeconds, holdBoundaryClaim, Scene.NORMAL);
+        }
+    }
+
+    @Test
+    void endIslandDepartsWithVanillaDragonTicketAfterHostReturnsToOverworld() throws Exception {
+        // 末地玩家还在原版龙战范围内，主端已回主世界。只允许完整移交末地主岛，
+        // 且必须先提交龙战状态、归还原组全部末地占用，主世界玩家始终在线。
+        runProbe(true, true, new Scenario(2, 2, 0, 0, 6, 0, false, 45, false, Scene.END_ISLAND));
+    }
 
     @Test
     void distantMembersReachSplitPreparationInARealWorker() throws Exception {
         runProbe(false, false);
+    }
+
+    @Test
+    void endVoidFallCannotSplitAndRespawnWaitsForFullOverworld() throws Exception {
+        runProbe(false, false, new Scenario(2, 2, 32, 34, 6, 0, false, 75, false, Scene.RESPAWN));
     }
 
     @Test
@@ -95,7 +116,6 @@ class SplitMonitorProcessSmokeTest {
         // 沿用既有真实 worker 冒烟的三维度原版元数据，避免探针另造不同世界配置。
         MetadataSnapshot metadata = WorkerProcessSmokeTest.metadataFixture();
         MetadataLineage lineage = MetadataLineage.require(metadata.data());
-        byte[] snapshot = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         UUID sourceGroup = context.groupId();
         var playerData = new java.util.concurrent.ConcurrentHashMap<String, byte[]>();
         var registry = new ChunkRegistry(null, null);
@@ -130,6 +150,8 @@ class SplitMonitorProcessSmokeTest {
         CompletableFuture<JsonObject> prepared = new CompletableFuture<>();
         CompletableFuture<JsonObject> committed = new CompletableFuture<>();
         ControlConnection remote = new ControlConnection() {
+            private MetadataSnapshot currentMetadata = metadata;
+
             public void send(ControlMessage message) { }
             public synchronized CompletableFuture<ControlMessage> request(ControlMessage message) {
                 // 模拟中心和真实写入协调器一样，把所有权检查、最终写回、release放在同一
@@ -140,7 +162,18 @@ class SplitMonitorProcessSmokeTest {
                 switch (message.type()) {
                     case METADATA_SNAPSHOT_REQUEST, METADATA_CATCHUP -> {
                         lineage.putInto(response);
-                        type = MessageType.METADATA_SNAPSHOT; binary = snapshot;
+                        type = MessageType.METADATA_SNAPSHOT;
+                        try { binary = MetadataWire.encode(MetadataWire.snapshotToTag(currentMetadata)); }
+                        catch (Exception error) { return CompletableFuture.failedFuture(error); }
+                    }
+                    case METADATA_CHANGE -> {
+                        // 模拟中心的版本校验与快照推进，源端必须能回读刚刚提交的龙战尾部。
+                        try {
+                            var patch = MetadataWire.patchFromTag(MetadataWire.decode(message.binary()));
+                            currentMetadata = patch.applyTo(currentMetadata);
+                            type = MessageType.METADATA_PATCH;
+                            binary = message.binary();
+                        } catch (Exception error) { return CompletableFuture.failedFuture(error); }
                     }
                     case METADATA_ACK, METADATA_EVENT -> {
                         lineage.putInto(response);
@@ -288,6 +321,20 @@ class SplitMonitorProcessSmokeTest {
                             "simulation-distance", Integer.toString(scenario.simulationDistance())),
                     manifest, manifest.globalHash());
             JsonObject fullReadiness = null;
+            if (scenario.scene() == Scene.RESPAWN) {
+                Path report = WorkerProcess.currentDirectory().resolve("respawn-ok");
+                Path crash = WorkerProcess.currentDirectory().resolve("crash-reports");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(scenario.observationSeconds());
+                while (!Files.exists(report) && System.nanoTime() < deadline) {
+                    assertFalse(prepared.isDone(), "末地坠入虚空、死亡及等待重生期间不能发起分离");
+                    assertFalse(Files.isDirectory(crash), "重生探针执行失败，见 " + crash);
+                    assertTrue(WorkerProcess.isRunning(), "重生探针异常退出，见 " + folder);
+                    Thread.sleep(50);
+                }
+                assertTrue(Files.exists(report), "主世界获准后未完成原版重生，见 " + folder);
+                assertFalse(prepared.isDone());
+                return;
+            }
             if (scenario.holdBoundaryClaim()) {
                 // 冷世界生成和注入的网络延迟是准备前置条件，不应挤占十秒距离资格后的
                 // 分离响应窗口。先等待真实普通FULL/保存链完成，再单独限定prepare推进时间。
@@ -334,6 +381,14 @@ class SplitMonitorProcessSmokeTest {
             if (completeSplit) {
                 JsonObject commit = committed.get(75, TimeUnit.SECONDS);
                 assertEquals(request.get("splitId"), commit.get("splitId"));
+                if (scenario.scene() == Scene.END_ISLAND) {
+                    var tickets = captured.getAsJsonObject("ticketsCountMinXMaxXMinZMaxZ");
+                    assertTrue(tickets.has("minecraft:the_end/dragon/level=24"), tickets::toString);
+                    assertFalse(reloadSource.get(), "末地分离不能要求主世界玩家重连");
+                    assertTrue(commit.get("metadataVersion").getAsLong() > metadata.version(), "龙战尾部须获中心确认");
+                    assertTrue(registry.claimsOf(sourceGroup).stream().noneMatch(k -> k.dimension().equals("minecraft:the_end")));
+                    assertTrue(chunkData.containsKey(new ChunkKey("minecraft:the_end", 0, 0)), "主岛必须完成最终写回");
+                }
                 if (reloadSource.get()) sourceReady.get(20, TimeUnit.SECONDS);
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
                 Path completed = WorkerProcess.currentDirectory().resolve("split-probe-committed");
@@ -510,10 +565,12 @@ class SplitMonitorProcessSmokeTest {
                 public final class SplitProbe implements net.fabricmc.api.ModInitializer {
                     /* IMPOSTER_PROBE */
                     /* DIRECTION_PROBE */
+                    /* RESPAWN_PROBE */
                     /* MINECART_PROBE */
                     private static final boolean REAL_CHUNKS = %s, MOVE_HOST = %s;
                     private static final int INITIAL_X = %d, INITIAL_Z = %d, DESTINATION_X = %d, DESTINATION_Z = %d;
                     private static final int CLIENT_VIEW = %d;
+                    private static final String SCENE = "%s";
                     private boolean installed;
                     private boolean moved;
                     private boolean removed;
@@ -571,6 +628,7 @@ class SplitMonitorProcessSmokeTest {
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             if (!imsng.player_to_player.metadata.MetadataClient.isSimulationReady()) return;
                             if (installed) {
+                                if (SCENE.equals("RESPAWN")) { verifyRespawn(server); return; }
                                 if (!REAL_CHUNKS) verifyDirection();
                                 var working = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                                 if (moved && !removed && !fullReadyWritten) observeFullReady(server, ordinaryFullCoverage(server));
@@ -689,11 +747,16 @@ class SplitMonitorProcessSmokeTest {
                                     }
                                     moved = true;
                                     var mover = MOVE_HOST ? host : departing;
-                                    mover.teleportTo(server.overworld(), DESTINATION_X * 16.0 + 8, 100,
+                                    var target = SCENE.equals("END_ISLAND")
+                                            ? server.getLevel(net.minecraft.world.level.Level.END) : server.overworld();
+                                    mover.teleportTo(target, DESTINATION_X * 16.0 + 8, 100,
                                             DESTINATION_Z * 16.0 + 8, 0, 0);
                                     // 图形客户端确认传送后，首个移动包会推进原版区块跟踪位置；
                                     // 此探针没有渲染端，因此显式执行相同的 ServerChunkCache.move 入口。
-                                    server.overworld().getChunkSource().move(mover);
+                                    target.getChunkSource().move(mover);
+                                    if (SCENE.equals("END_ISLAND")) {
+                                        imsng.player_to_player.metadata.MetadataRuntime.setDragonAuthority(server, true);
+                                    }
                                     System.out.println("SPLIT_PROBE_TELEPORTED claims=" +
                                             imsng.player_to_player.group.GroupRuntime.claims().trackedKeysSnapshot().size());
                                 }
@@ -724,7 +787,11 @@ class SplitMonitorProcessSmokeTest {
                                     if (profile.getId().equals(memberId)) departing = player;
                                     else host = player;
                                 }
-                                if (!REAL_CHUNKS) {
+                                if (SCENE.equals("RESPAWN")) {
+                                    departing.setServerLevel(server.getLevel(net.minecraft.world.level.Level.END));
+                                    departing.setPos(96.0, -147.31, 2.5);
+                                    departing.setHealth(2);
+                                } else if (!REAL_CHUNKS) {
                                     verifyUnloadedBoundary();
                                     verifyImposter(server.overworld());
                                     // getChunkFuture 在服务端主线程调用时由原版 managedBlock 等到结果。
@@ -788,8 +855,12 @@ class SplitMonitorProcessSmokeTest {
                         }
                         server.getPlayerList().getPlayers().add(player); probePlayers.add(player);
                         if (REAL_CHUNKS) server.overworld().addNewPlayer(player);
-                        else imsng.player_to_player.group.GroupRuntime.claims().claimWithRetry(
-                                new imsng.player_to_player.registry.ChunkKey("minecraft:overworld", chunkX, chunkZ));
+                        else {
+                            String dimension = SCENE.equals("RESPAWN") && profile.getName().equals("SplitMember")
+                                    ? "minecraft:the_end" : "minecraft:overworld";
+                            imsng.player_to_player.group.GroupRuntime.claims().claimWithRetry(
+                                    new imsng.player_to_player.registry.ChunkKey(dimension, chunkX, chunkZ));
+                        }
                         return player;
                     }
                     private void verifyPlayer(net.minecraft.server.level.ServerPlayer player, int chunkX, int chunkZ, int diamonds) {
@@ -972,9 +1043,10 @@ class SplitMonitorProcessSmokeTest {
                     }
                 }
                 """.formatted(realChunks, scenario.moveHost(), scenario.initialX(), scenario.initialZ(),
-                        scenario.destinationX(), scenario.destinationZ(), scenario.viewDistance())
+                        scenario.destinationX(), scenario.destinationZ(), scenario.viewDistance(), scenario.scene())
                         .replace("/* IMPOSTER_PROBE */", ImposterProbe.SOURCE)
                         .replace("/* DIRECTION_PROBE */", DirectionProbe.SOURCE)
+                        .replace("/* RESPAWN_PROBE */", RespawnProbe.SOURCE)
                         .replace("/* MINECART_PROBE */", MinecartBoundaryProbe.SOURCE), StandardCharsets.UTF_8);
         RuntimeLaunchCommand.DevelopmentSpec development = JsonUtil.readFile(
                 Path.of(System.getProperty("p2p.worker.developmentSpec")), RuntimeLaunchCommand.DevelopmentSpec.class);

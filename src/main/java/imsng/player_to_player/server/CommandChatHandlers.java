@@ -69,8 +69,8 @@ import java.util.concurrent.TimeoutException;
  *
  * <h2>聊天（CHAT_RELAY）：全网分发</h2>
  * 主客户端上送本组聊天（含其副客户端 —— 隧道天然汇聚），服务端记录并广播给
- * <b>其他</b>组的主客户端（发起组自己已经看过原始聊天，不回发防止重复），
- * 各主客户端在本组集成服务端内以系统消息重放，副客户端经原版链路看到。
+ * <b>其他</b>组（发起组自己已经看过原始聊天，不回发防止重复）。
+ * 组内全员支持时使用各自的控制连接，混合版本仍由组服按原版链路重放。
  * 规范链路中的"中转服务端"一级由控制连接的传输层承担（DESIGN.md 第 3 节），
  * 消息路由不感知。
  * <p>
@@ -702,26 +702,42 @@ public final class CommandChatHandlers {
         //（集成服实体 UUID），必须一并传入 —— 只比名字会让本组任意成员都能冒用他人
         // 名义发言；带上 UUID 后"配对判据 + 离线派生化校验"才真正生效。
         UUID senderUuid = parseUuid(JsonUtil.getString(msg.json(), "playerUuid", ""));
-        if (ConnectionIdentity.canonicalMemberId(groups, sender, senderUuid, playerName) == null) {
+        UUID member = ConnectionIdentity.canonicalMemberId(groups, sender, senderUuid, playerName);
+        if (member == null || !playerName.equals(ConnectionIdentity.nameOf(member))
+                || HelloHandler.connectionOf(sender) != conn) {
             LOGGER.warn("拒绝越权聊天上送: 连接 {} 声称玩家 {}（{}）",
                     sender, playerName, senderUuid);
             return;
         }
-        UUID originGroup = groups.groupOf(sender);
+        // 校验与投递使用同一版成员表。合并刚提交时，过期的原主不再有代本组发言的权限。
+        var snapshot = groups.groupsSnapshot();
+        var origin = snapshot.get(sender);
+        if (origin == null || !origin.primaryClientId().equals(sender) || !origin.members().contains(member)) return;
         // 服务端留痕（规范：服务器和客户端的消息需要让所有客户端看到 —— 服务端是汇聚点）
         LOGGER.info("[跨组聊天] <{}> {}", playerName, text);
 
         JsonObject push = new JsonObject();
         push.addProperty("playerName", playerName);
         push.addProperty("text", text);
-        for (Map.Entry<UUID, UUID> e : groups.primariesSnapshot().entrySet()) {
-            if (originGroup != null && e.getKey().equals(originGroup)) {
-                continue; // 发起组已看过原始聊天
+        push.addProperty("playerUuid", member.toString());
+        for (var group : snapshot.values()) {
+            if (group == origin) continue;
+            // 目标组切换/重启子服时，组内玩家的游戏连接暂时全部断开，控制连接仍可用。
+            // 逐组二选一，避免主客户端已在本地展示后再由子服转发一次。
+            if (group.members().stream().allMatch(ConnectionIdentity::supportsDirectChat)) {
+                JsonObject direct = push.deepCopy();
+                direct.addProperty("directChat", true);
+                for (UUID target : group.members()) sendChat(target, direct);
+            } else {
+                sendChat(group.primaryClientId(), push);
             }
-            ControlConnection c = HelloHandler.connectionOf(e.getValue());
-            if (c != null && c.isOpen()) {
-                c.send(ControlMessage.of(MessageType.CHAT_RELAY, push.deepCopy()));
-            }
+        }
+    }
+
+    private static void sendChat(UUID target, JsonObject push) {
+        ControlConnection connection = HelloHandler.connectionOf(target);
+        if (connection != null && connection.isOpen()) {
+            connection.send(ControlMessage.of(MessageType.CHAT_RELAY, push.deepCopy()));
         }
     }
 

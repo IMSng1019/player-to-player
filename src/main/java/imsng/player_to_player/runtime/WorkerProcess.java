@@ -118,6 +118,15 @@ public final class WorkerProcess {
         for (MessageType type : PUSH_TYPES) client.on(type, (connection, message) -> {
             if (registeredRemote != remote) return;
             if (type == MessageType.PERMISSION_RELAY && !cachePermissions(remote, message.json())) return;
+            if (type == MessageType.CHAT_RELAY && JsonUtil.getBoolean(message.json(), "directChat", false)) {
+                // 直达本玩家的公聊不能再转给子服。与控制会话切换共用锁，防旧世界迟到的消息串服。
+                synchronized (MEMBER_LOCK) {
+                    if (registeredRemote == remote && !message.json().has("privateTo")) {
+                        SessionMessages.SESSION.chat(message.json());
+                    }
+                }
+                return;
+            }
             Session session = current;
             if (session != null && session.remote == remote && !session.retired && session.rpc.connection() != null) {
                 session.rpc.request(WorkerEnvelope.wrap("remote_push", message))
