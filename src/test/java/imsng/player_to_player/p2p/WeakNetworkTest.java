@@ -71,7 +71,10 @@ class WeakNetworkTest {
             wire.ack(2);
             for (int i = 0; i < 3; i++) wire.ack(2);
             assertEquals(List.of(0, 1, 2, 3, 4, 5, 0, 2), wire.sequences);
+            // 诊断计数按实际补发帧数统计，同一缺口的重复 ACK 不应放大该数字。
+            assertEquals(new ReliableChannel.RetrySnapshot(2, 0, 4), channel.retrySnapshot());
             wire.ack(6);
+            assertEquals(new ReliableChannel.RetrySnapshot(2, 0, 0), channel.retrySnapshot());
         } finally {
             channel.abort();
         }
@@ -116,6 +119,8 @@ class WeakNetworkTest {
             assertTrue(recovered.await(5, TimeUnit.SECONDS),
                     "整窗断流恢复超时，只交付了 " + receiver.inputStream().available() + " 字节");
             assertTrue(forward.droppedRetries > 0 && forward.droppedRetries <= 16);
+            assertEquals(new ReliableChannel.RetrySnapshot(0, 256 + forward.droppedRetries, 0),
+                    sender.retrySnapshot(), "整窗恢复及首次被丢弃的一批均应计入超时补发");
             assertTrue(forward.delay >= TimeUnit.MILLISECONDS.toNanos(700), "未确认期间必须保持退避");
             assertEquals(payload.length, receiver.inputStream().available());
             assertArrayEquals(payload, receiver.inputStream().readNBytes(payload.length));

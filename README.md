@@ -203,6 +203,8 @@ player-to-player/
 
 ## 构建与测试
 
+联机测试时，默认日志级别就能搜索 `[P2P-DIAG]`。请在重新启动前保存各端日志，尤其是当过主端的电脑上的 `runtime/worker-console.log`。具体路径和排查步骤见[联机测试日志指南](docs/TEST_LOGS.md)。
+
 使用仓库内置的 Gradle Wrapper。Windows：
 
 ```powershell

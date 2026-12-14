@@ -44,6 +44,25 @@ class ExitTransactionHandlersTest {
             new ChunkKey("minecraft:overworld", -6, 0);
 
     @Test
+    void malformedExitIdStillGetsNegativeReplyWhenLoggingAndThrottled() throws Exception {
+        ExitTransactionHandlers handlers = new ExitTransactionHandlers(
+                new ExitTransactionLedger(new InMemoryPersistence()), (peer, requested) -> requested,
+                ignored -> { }, (player, data) -> true, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        FakeRegistry registry = new FakeRegistry();
+        handlers.register(registry);
+        FakeConnection connection = new FakeConnection(CLIENT_ID);
+        // 第一次拒绝触发日志，第二次走限频路径，两次都必须按原关联号回复。
+        for (long sequence = 1; sequence <= 2; sequence++) {
+            JsonObject query = new JsonObject();
+            query.addProperty("shutdownId", "bad-id\nforged-log-line");
+            query.addProperty(imsng.player_to_player.netproto.Protocol.RID_FIELD, sequence);
+            registry.handle(connection, ControlMessage.of(MessageType.EXIT_STATUS, query));
+            assertEquals(sequence, connection.last().rid());
+            assertFalse(connection.last().json().get("accepted").getAsBoolean());
+        }
+    }
+
+    @Test
     void commitAcceptsDeclaredWrittenSubsetWithoutReceivingCleanChunks()
             throws Exception {
         ExitTransactionLedger ledger = new ExitTransactionLedger(

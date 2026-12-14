@@ -7,6 +7,7 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.Sha256;
 import org.slf4j.Logger;
@@ -58,6 +59,7 @@ public final class ExitTransactionClient {
     /** 无限重试 EXIT_BEGIN，并返回服务端冻结后的权威清单。 */
     public BeginOutcome beginUntilAccepted(ExitManifest requested) {
         int attempt = 0;
+        DiagnosticThrottle failures = new DiagnosticThrottle(30);
         while (true) {
             attempt++;
             ControlConnection connection = null;
@@ -65,8 +67,7 @@ public final class ExitTransactionClient {
                 connection = connections.connect();
                 return beginOnce(connection, requested);
             } catch (Exception e) {
-                LOGGER.warn("EXIT_BEGIN 第 {} 次尝试失败，将持续重试: {}",
-                        attempt, e.toString());
+                logRetry(failures, requested.shutdownId(), attempt, connection == null ? "connect" : "begin", e);
                 if (connection != null) {
                     connections.invalidate(connection);
                 }
@@ -81,11 +82,14 @@ public final class ExitTransactionClient {
      */
     public void commitUntilAccepted(ExitBundle bundle) {
         int attempt = 0;
+        DiagnosticThrottle failures = new DiagnosticThrottle(30);
         while (true) {
             attempt++;
             ControlConnection connection = null;
+            String phase = "connect";
             try {
                 connection = connections.connect();
+                phase = "begin_replay";
                 BeginOutcome begin = beginOnce(connection, bundle.manifest());
                 if (begin.committed()) {
                     return;
@@ -93,12 +97,14 @@ public final class ExitTransactionClient {
                 if (!begin.manifest().equals(bundle.manifest())) {
                     throw new IOException("服务端退出清单与本地最终数据包不一致");
                 }
+                phase = "players";
                 for (UUID playerId : bundle.playerIds().stream().sorted().toList()) {
                     JsonObject json = idJson(bundle.manifest().shutdownId());
                     json.addProperty("playerUuid", playerId.toString());
                     sendPayload(connection, MessageType.EXIT_PLAYER_DATA, json,
                             bundle.playerData(playerId));
                 }
+                phase = "chunks";
                 Comparator<ChunkKey> byKey = Comparator.comparing(ChunkKey::asString);
                 var writtenChunks = bundle.writtenChunks().stream().sorted(byKey).toList();
                 if (writtenChunks.size() >= BATCH_MIN_CHUNKS) {
@@ -108,6 +114,7 @@ public final class ExitTransactionClient {
                         sendChunk(connection, bundle, key, bundle.chunkData(key));
                     }
                 }
+                phase = "commit";
                 JsonObject commitJson = idJson(bundle.manifest().shutdownId());
                 JsonArray writtenChunkKeys = new JsonArray(writtenChunks.size());
                 for (ChunkKey key : writtenChunks) {
@@ -119,14 +126,23 @@ public final class ExitTransactionClient {
                 requireBoolean(commit, MessageType.EXIT_COMMIT, "committed");
                 return;
             } catch (Exception e) {
-                LOGGER.warn("退出最终提交第 {} 次尝试失败，将从头重放: {}",
-                        attempt, e.toString());
+                logRetry(failures, bundle.manifest().shutdownId(), attempt, phase, e);
                 if (connection != null) {
                     connections.invalidate(connection);
                 }
                 waiter.await(attempt);
             }
         }
+    }
+
+    /** 重放会从头执行，故障阶段比单独的总次数更能说明数据卡在哪一步。 */
+    private static void logRetry(DiagnosticThrottle failures, UUID tx, int attempt, String phase, Exception failure) {
+        long skipped = failures.sample();
+        if (skipped < 0) return;
+        Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+        LOGGER.warn("[P2P-DIAG] event=exit_retry tx={} phase={} attempt={} cause={} suppressed={}",
+                tx, phase, attempt, cause.getClass().getSimpleName(), skipped);
+        LOGGER.debug("退出事务重试详情 tx={}", tx, failure);
     }
 
     private BeginOutcome beginOnce(ControlConnection connection,
@@ -195,8 +211,8 @@ public final class ExitTransactionClient {
             }
             bytes += encoded.length;
         }
-        LOGGER.info("退出区块尾部批次提交完成: batches={}, bytes={}, upload_ms={}",
-                batches.size(), bytes,
+        LOGGER.info("[P2P-DIAG] event=exit_batches tx={} batches={} bytes={} upload_ms={}",
+                bundle.manifest().shutdownId(), batches.size(), bytes,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
     }
 

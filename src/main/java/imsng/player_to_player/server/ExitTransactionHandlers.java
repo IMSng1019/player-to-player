@@ -10,6 +10,7 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.util.ThreadPools;
@@ -37,6 +38,9 @@ public final class ExitTransactionHandlers {
 
     private static final Logger LOGGER =
             LoggerFactory.getLogger("player_to_player/exit-handler");
+    /** 退出失败后客户端会无限重试。按固定的消息类型限频，避免大批次重放淹没最初故障。 */
+    private final Map<MessageType, DiagnosticThrottle> rejected = new ConcurrentHashMap<>();
+    private final DiagnosticThrottle cleanupFailures = new DiagnosticThrottle(30);
 
     @FunctionalInterface
     public interface BeginAuthorizer {
@@ -309,8 +313,12 @@ public final class ExitTransactionHandlers {
     public void recoverDurableState() {
         for (ExitManifest manifest : ledger.pendingManifests()) {
             pendingProtection.protect(manifest);
+            LOGGER.info("[P2P-DIAG] event=exit_recovered tx={} group={} state=pending chunks={}",
+                    manifest.shutdownId(), manifest.groupId(), manifest.chunks().size());
         }
         for (ExitManifest manifest : ledger.committedManifestsNeedingCleanup()) {
+            LOGGER.info("[P2P-DIAG] event=exit_recovered tx={} group={} state=committed chunks={}",
+                    manifest.shutdownId(), manifest.groupId(), manifest.chunks().size());
             ensureCleanupComplete(manifest);
         }
         for (ExitManifest manifest : ledger.cleanupCompleteManifests()) {
@@ -336,6 +344,8 @@ public final class ExitTransactionHandlers {
                 if (!ledger.abandon(clientId, manifest.shutdownId())) {
                     throw new IllegalStateException("无法终结强杀遗留退出事务");
                 }
+                LOGGER.warn("[P2P-DIAG] event=exit_abandoned tx={} group={} cause=rejoin 保留最后确认数据",
+                        manifest.shutdownId(), manifest.groupId());
                 abandoned++;
             }
             ensureCleanupComplete(manifest);
@@ -358,6 +368,8 @@ public final class ExitTransactionHandlers {
                     new java.util.concurrent.atomic.AtomicReference<>();
             java.util.concurrent.atomic.AtomicReference<ExitManifest> handoffBeforeReply =
                     new java.util.concurrent.atomic.AtomicReference<>();
+            // 会话校验和交接等待均可能拒绝同一个 BEGIN。统一在回包前取样，只记一次异常。
+            Exception[] cause = new Exception[1];
             boolean current = sessionGuard.run(connection, () -> {
                 try {
                 UUID currentPeer = connection.peerId();
@@ -392,6 +404,10 @@ public final class ExitTransactionHandlers {
                         // 客户端重放 BEGIN 时会重复保护，不能在半保护状态下断开。
                         pendingProtection.protect(effective);
                         handoffBeforeReply.set(effective);
+                        if (newlyAuthorized) {
+                            LOGGER.info("[P2P-DIAG] event=exit_protected tx={} group={} players={} chunks={}",
+                                    effective.shutdownId(), effective.groupId(), effective.playerIds().size(), effective.chunks().size());
+                        }
                     } else if (newlyAuthorized && !ledger.isProtected(currentPeer)) {
                         pendingProtection.cancelUnpersisted(effective);
                     }
@@ -402,7 +418,7 @@ public final class ExitTransactionHandlers {
                     }
                 }
                 } catch (Exception e) {
-                    LOGGER.warn("EXIT_BEGIN 处理失败", e);
+                    cause[0] = e;
                     out.addProperty("accepted", false);
                     out.addProperty("committed", false);
                 }
@@ -420,11 +436,12 @@ public final class ExitTransactionHandlers {
                         // 哈希到同一条带，断连/重连会卡住其Netty事件循环并延迟ACK。
                         pendingProtection.awaitHandoff(handoff);
                     } catch (RuntimeException failure) {
-                        LOGGER.warn("退出成员等待尚未确认，保留耐久保护并等待BEGIN重试", failure);
+                        cause[0] = failure;
                         out.addProperty("accepted", false);
                         out.addProperty("committed", false);
                     }
                 }
+                if (!JsonUtil.getBoolean(out, "accepted", false)) logRejection(connection, message, cause[0]);
                 connection.send(message.reply(MessageType.EXIT_BEGIN, out, null));
                 ExitManifest cleanupManifest = cleanupAfterReply.get();
                 if (cleanupManifest != null) {
@@ -465,6 +482,7 @@ public final class ExitTransactionHandlers {
     private void handlePlayer(ControlConnection connection, ControlMessage message) {
         executor.execute(() -> {
             boolean[] result = new boolean[2];
+            Exception[] cause = new Exception[1];
             sessionGuard.run(connection, () -> {
                 try {
                 UUID peerId = connection.peerId();
@@ -487,13 +505,14 @@ public final class ExitTransactionHandlers {
                     }
                 }
                 } catch (Exception e) {
-                    LOGGER.warn("EXIT_PLAYER_DATA 处理失败", e);
+                    cause[0] = e;
                 }
                 return true;
             });
             JsonObject out = new JsonObject();
             out.addProperty("accepted", result[0]);
             out.addProperty("written", result[1]);
+            if (!result[0] || cause[0] != null) logRejection(connection, message, cause[0]);
             connection.send(message.reply(MessageType.EXIT_PLAYER_DATA, out, null));
         });
     }
@@ -501,6 +520,7 @@ public final class ExitTransactionHandlers {
     private void handleChunk(ControlConnection connection, ControlMessage message) {
         executor.execute(() -> {
             boolean[] result = new boolean[2];
+            Exception[] cause = new Exception[1];
             sessionGuard.run(connection, () -> {
                 try {
                 UUID peerId = connection.peerId();
@@ -533,13 +553,14 @@ public final class ExitTransactionHandlers {
                     }
                 }
                 } catch (Exception e) {
-                    LOGGER.warn("EXIT_CHUNK_DATA 处理失败", e);
+                    cause[0] = e;
                 }
                 return true;
             });
             JsonObject out = new JsonObject();
             out.addProperty("accepted", result[0]);
             out.addProperty("written", result[1]);
+            if (!result[0] || cause[0] != null) logRejection(connection, message, cause[0]);
             connection.send(message.reply(MessageType.EXIT_CHUNK_DATA, out, null));
         });
     }
@@ -552,6 +573,7 @@ public final class ExitTransactionHandlers {
         executor.execute(() -> {
             boolean accepted = false;
             boolean written = false;
+            Exception cause = null;
             try {
                 UUID peerId = connection.peerId();
                 UUID shutdownId = parseUuid(message.json(), "shutdownId");
@@ -584,11 +606,12 @@ public final class ExitTransactionHandlers {
                 written = current && stored[0];
                 accepted = written;
             } catch (Exception e) {
-                LOGGER.warn("EXIT_CHUNK_BATCH 处理失败", e);
+                cause = e;
             }
             JsonObject out = new JsonObject();
             out.addProperty("accepted", accepted);
             out.addProperty("written", written);
+            if (!accepted) logRejection(connection, message, cause);
             connection.send(message.reply(MessageType.EXIT_CHUNK_BATCH, out, null));
         });
     }
@@ -597,6 +620,7 @@ public final class ExitTransactionHandlers {
         executor.execute(() -> {
             long started = System.nanoTime();
             boolean[] committed = new boolean[1];
+            Exception[] cause = new Exception[1];
             java.util.concurrent.atomic.AtomicReference<ExitManifest> cleanupAfterReply =
                     new java.util.concurrent.atomic.AtomicReference<>();
             sessionGuard.run(connection, () -> {
@@ -639,17 +663,17 @@ public final class ExitTransactionHandlers {
                     }
                 }
                 } catch (Exception e) {
-                    LOGGER.warn("EXIT_COMMIT 处理失败", e);
+                    cause[0] = e;
                 }
                 return true;
             });
             JsonObject out = new JsonObject();
             out.addProperty("committed", committed[0]);
             if (committed[0]) {
-                LOGGER.info("退出事务耐久提交完成: shutdownId={} exit.commit_ms={}",
-                        JsonUtil.getString(message.json(), "shutdownId", ""),
-                        java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
-                                System.nanoTime() - started));
+                LOGGER.info("[P2P-DIAG] event=exit_committed tx={} peer={} exit.commit_ms={} 退出事务耐久提交完成",
+                        diagnosticId(message), connection.peerId(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            } else {
+                logRejection(connection, message, cause[0]);
             }
             connection.send(message.reply(MessageType.EXIT_COMMIT, out, null));
             ExitManifest cleanupManifest = cleanupAfterReply.get();
@@ -682,6 +706,7 @@ public final class ExitTransactionHandlers {
                     }
                 }
             } catch (Exception e) {
+                logRejection(connection, message, e);
                 out.addProperty("accepted", false);
                 out.addProperty("committed", false);
                 out.addProperty("cleanupComplete", false);
@@ -714,8 +739,9 @@ public final class ExitTransactionHandlers {
             ensureCleanupComplete(manifest);
             cleanupTasks.remove(shutdownId);
         } catch (RuntimeException e) {
-            LOGGER.warn("退出事务后台物化/清理失败，1 秒后继续重试: {}",
-                    shutdownId, e);
+            long skipped = cleanupFailures.sample();
+            if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=exit_cleanup_retry tx={} retry_s=1 suppressed={}",
+                    shutdownId, skipped, e);
             try {
                 ThreadPools.scheduler().schedule(() -> {
                     try {
@@ -766,6 +792,7 @@ public final class ExitTransactionHandlers {
             discardCompletedBestEffort(manifest);
             return;
         }
+        long started = System.nanoTime();
         if (ledger.isAbandoned(manifest.clientId(), manifest.shutdownId())) {
             payloadStore.discard(manifest);
         } else if (!ledger.isDataApplied(
@@ -789,6 +816,9 @@ public final class ExitTransactionHandlers {
         }
         cleanup.completed(manifest);
         discardCompletedBestEffort(manifest);
+        // COMMIT 可先于文件落盘、释放占用和接管指派返回；完成标记持久化后单独记录收尾。
+        LOGGER.info("[P2P-DIAG] event=exit_cleaned tx={} group={} cleanup_ms={}",
+                manifest.shutdownId(), manifest.groupId(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
     }
 
     private void discardCompletedBestEffort(ExitManifest manifest) {
@@ -811,6 +841,23 @@ public final class ExitTransactionHandlers {
                 json, "sha256", Sha256.hex(binary));
         return payloadAssembler.offer(
                 key, index, count, total, sha256, binary);
+    }
+
+    /** 这些消息用布尔 ACK 回报拒绝，不进入通用 ERROR 日志。只取解析过的 UUID，畸形输入不能打断应答。 */
+    private void logRejection(ControlConnection connection, ControlMessage message, Exception cause) {
+        long skipped = rejected.computeIfAbsent(message.type(), ignored -> new DiagnosticThrottle(30)).sample();
+        if (skipped >= 0) {
+            LOGGER.warn("[P2P-DIAG] event=exit_rejected tx={} peer={} type={} suppressed={}",
+                    diagnosticId(message), connection.peerId(), message.type(), skipped, cause);
+        }
+    }
+
+    private static UUID diagnosticId(ControlMessage message) {
+        try {
+            return parseUuid(message.json(), "shutdownId");
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
     }
 
     private static UUID parseUuid(JsonObject json, String name) {

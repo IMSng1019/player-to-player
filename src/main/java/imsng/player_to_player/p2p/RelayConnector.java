@@ -87,7 +87,7 @@ public final class RelayConnector {
         reg.addProperty("clientId", selfId.toString());
         conn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
         client = cc;
-        LOGGER.info("中转连接已建立并登记: {}:{} (clientId={})", host, port, selfId);
+        LOGGER.info("[P2P-DIAG] event=relay_connected client={}", selfId);
         return conn;
     }
 

@@ -171,7 +171,7 @@ public final class P2PBrokerHandlers {
             scheduleKeyTimeout(sessionId);
         }
 
-        LOGGER.info("P2P 撮合: session={} 请求方={} → 目标={}（待补指纹 {} 方）",
+        LOGGER.info("[P2P-DIAG] event=broker_match session={} requester={} target={} missing_fingerprints={}",
                 sessionId, requesterId, targetId, missingFingerprints.size());
     }
 
@@ -215,7 +215,6 @@ public final class P2PBrokerHandlers {
         String rawSession = JsonUtil.getString(message.json(), "sessionId", "?");
         boolean success = JsonUtil.getBoolean(message.json(), "success", false);
         UUID reporter = connection.peerId();
-        LOGGER.info("P2P 打洞结果: session={} 客户端={} success={}", rawSession, reporter, success);
 
         UUID sessionId;
         try {
@@ -228,6 +227,8 @@ public final class P2PBrokerHandlers {
                 || !(reporter.equals(session.requester()) || reporter.equals(session.target()))) {
             return; // 未知会话 / 非当事方回报：忽略（入站不可信）
         }
+        // 只有已验证的参与方才能出现在正式结果中；迟到的回报不能覆盖已下发的中转决定。
+        LOGGER.info("[P2P-DIAG] event=broker_result session={} client={} success={}", sessionId, reporter, success);
         session.results().put(reporter, success);
 
         if (success) {
@@ -248,12 +249,13 @@ public final class P2PBrokerHandlers {
         JsonObject relayInfo = new JsonObject();
         HelloHandler.appendRelayInfo(config, relayInfo); // 与 HELLO_ACK 完全同口径
         if (JsonUtil.getInt(relayInfo, "relayPort", 0) <= 0) {
-            LOGGER.warn("P2P 打洞失败且无中转可用，会话放弃: session={}", sessionId);
+            LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_unavailable", sessionId);
             return;
         }
         sendUseRelay(session.requester(), session.target(), sessionId, relayInfo, true);
         sendUseRelay(session.target(), session.requester(), sessionId, relayInfo, false);
-        LOGGER.info("P2P 会话 {} 降级中转: {} ↔ {}", sessionId, session.requester(), session.target());
+        LOGGER.info("[P2P-DIAG] event=broker_relay session={} requester={} target={} failed_client={}",
+                sessionId, session.requester(), session.target(), reporter);
     }
 
     /** 向一方下发 P2P_USE_RELAY（对端字段是"另一方"；initiator 与直连撮合同口径）。 */
@@ -261,7 +263,7 @@ public final class P2PBrokerHandlers {
                                      JsonObject relayInfo, boolean initiator) {
         ControlConnection conn = HelloHandler.connectionOf(recipient);
         if (conn == null || !conn.isOpen()) {
-            LOGGER.warn("P2P_USE_RELAY 无法送达（已离线）: {}", recipient);
+            LOGGER.warn("[P2P-DIAG] event=broker_relay_missed session={} client={} reason=offline", sessionId, recipient);
             return;
         }
         JsonObject json = new JsonObject();
@@ -285,7 +287,7 @@ public final class P2PBrokerHandlers {
     private static void handleKeyReport(ControlConnection connection, ControlMessage message) {
         UUID clientId = connection.peerId();
         if (clientId == null) {
-            LOGGER.warn("未完成握手的连接上报 P2P 公钥指纹，忽略: {}", connection.remoteAddress());
+            LOGGER.warn("未完成握手的连接上报 P2P 公钥指纹，忽略");
             return;
         }
         String claimed = JsonUtil.getString(message.json(), "clientId", "");
@@ -301,7 +303,7 @@ public final class P2PBrokerHandlers {
                     rawFingerprint.length(), clientId);
             return;
         }
-        LOGGER.info("客户端 {} 上报 P2P 公钥指纹 {}", clientId, KEY_GATE.fingerprintOf(clientId));
+        LOGGER.debug("客户端 {} 已上报 P2P 公钥指纹", clientId);
         // 指纹齐备的撮合立即下发（takeReady 取出即移除，与超时定时器互斥，不会重复）
         for (P2PKeyGate.Pending ready : KEY_GATE.takeReady()) {
             deliverExchange(ready, false);
@@ -385,7 +387,7 @@ public final class P2PBrokerHandlers {
             LOGGER.warn("撮合 {} 下发时仍有指纹缺失（请求方指纹={} 目标指纹={}），缺失侧握手不做公钥认证",
                     sessionId, requesterFingerprint != null, targetFingerprint != null);
         }
-        LOGGER.info("P2P 撮合下发: session={} 请求方={} 目标={} 降级={}",
+        LOGGER.debug("P2P 撮合下发: session={} 请求方={} 目标={} 降级={}",
                 sessionId, pending.requester(), pending.target(), degraded);
     }
 

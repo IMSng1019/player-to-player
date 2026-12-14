@@ -5,6 +5,7 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import net.minecraft.nbt.CompoundTag;
@@ -126,6 +127,20 @@ public final class ChunkClaimClient {
                                  long lateGrants, long delivered) { }
 
     private long requests, conflicts, retryOnly, cancelledLoads, lateGrants, delivered;
+    // 正常边界接触不能盖住通信异常；各类问题按组取样，不为每个区块创建限频器。
+    private final DiagnosticThrottle conflictLog = new DiagnosticThrottle(30);
+    private final DiagnosticThrottle retryLog = new DiagnosticThrottle(30);
+    private final DiagnosticThrottle claimFailureLog = new DiagnosticThrottle(15);
+    private final DiagnosticThrottle fetchFailureLog = new DiagnosticThrottle(15);
+
+    /** 从原有计数器读取累计值和当前积压，不遍历占用表、复制 NBT 或为统计另起线程。 */
+    void logSummary(String phase, int unacknowledged) {
+        LoadStatistics stats = loadStatistics();
+        LOGGER.info("[P2P-DIAG] event=chunk_summary group={} phase={} claimed={} pending={} fetching={} releasing={} unacked={} "
+                        + "requests={} delivered={} conflicts={} retry_only={} cancelled={} late_grants={}",
+                groupId, phase, claimed.size(), pending.size(), pendingFetches.size(), releases.size(), unacknowledged,
+                stats.requests(), stats.delivered(), stats.conflicts(), stats.retryOnly(), stats.cancelled(), stats.lateGrants());
+    }
 
     public LoadStatistics loadStatistics() {
         synchronized (lifecycleLock) {
@@ -885,6 +900,7 @@ public final class ChunkClaimClient {
         boolean wakeImmediately = false;
         boolean drainGranted = false;
         boolean drainDenied = false;
+        boolean refused = false;
         long retryGeneration = generation;
         synchronized (lifecycleLock) {
             if (!activeClaim(key, operation) || !operation.inFlight
@@ -928,6 +944,7 @@ public final class ChunkClaimClient {
                         drainDenied = true;
                     }
                 } else if (validReply) {
+                    refused = true;
                     String blockingGroupRaw = JsonUtil.getString(reply.json(), "blockingGroup", "");
                     String blockingChunkRaw = JsonUtil.getString(reply.json(), "blockingChunk", "?");
                     recordDenial(key, blockingGroupRaw, blockingChunkRaw);
@@ -987,6 +1004,18 @@ public final class ChunkClaimClient {
                 else operation.future.complete(outcome);
             }
             return;
+        }
+        // 只有明确拒绝才记录阻塞组；跨维度、预约和恢复保护等都可能只允许重试。
+        // 日志在生命周期锁外写，避免一轮大量冲突延长交接临界区。
+        if (refused) {
+            long skipped = (blocker != null ? conflictLog : retryLog).sample();
+            if (skipped >= 0) LOGGER.info("[P2P-DIAG] event=chunk_blocked group={} chunk={} blocking_group={} mergeable={} pending={} suppressed={}",
+                    groupId, key.asString(), blocked, blocker != null, pending.size(), skipped);
+        } else {
+            long skipped = claimFailureLog.sample();
+            if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=chunk_claim_failed group={} chunk={} cause={} response={} pending={} suppressed={}",
+                    groupId, key.asString(), failure != null ? failure.getClass().getSimpleName() : "invalid_reply",
+                    reply == null ? null : reply.type(), pending.size(), skipped);
         }
         if (blocker != null && !wakeImmediately) {
             boolean notifyMerge;
@@ -1127,11 +1156,15 @@ public final class ChunkClaimClient {
                             completeFetch(future, Optional.of(tag));
                             return;
                         } catch (Exception e) {
-                            LOGGER.warn("区块数据解析失败，重试: {}", key.asString(), e);
+                            long skipped = fetchFailureLog.sample();
+                            if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=chunk_decode_failed group={} chunk={} attempt={} bytes={} suppressed={}",
+                                    groupId, key.asString(), attempt, resp.binary().length, skipped, e);
                         }
                     } else {
-                        LOGGER.debug("区块数据拉取失败，重试: {} ({})", key.asString(),
-                                err != null ? err.toString() : "非预期应答");
+                        long skipped = fetchFailureLog.sample();
+                        if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=chunk_fetch_failed group={} chunk={} attempt={} cause={} response={} suppressed={}",
+                                groupId, key.asString(), attempt, err != null ? err.getClass().getSimpleName() : "invalid_reply",
+                                resp == null ? null : resp.type(), skipped);
                     }
                     long delay = attempt < FETCH_FAST_RETRIES ? 2 : retrySeconds;
                     ThreadPools.scheduler().schedule(

@@ -237,6 +237,7 @@ public final class GroupRuntime {
             }
         }
         IdleTicketClient.stop(server);
+        if (claims != null) claims.logSummary("detach", uploads == null ? 0 : uploads.unacknowledgedCount());
         PresyncStore.clear();
         claimClient = null;
         uploadService = null;

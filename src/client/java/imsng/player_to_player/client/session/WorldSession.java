@@ -36,6 +36,7 @@ import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.p2p.NatInfo;
 import imsng.player_to_player.p2p.P2PSessions;
 import imsng.player_to_player.p2p.RelayConnector;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import net.minecraft.client.Minecraft;
@@ -128,6 +129,7 @@ public final class WorldSession {
     private static volatile UUID pendingSourceReload;
     private static volatile long pendingSplitDeadline;
     private static final GroupHandoffPreparation HANDOFF_PREPARATION = new GroupHandoffPreparation();
+    private static final DiagnosticThrottle REJECTED_HANDOFF = new DiagnosticThrottle(30);
 
     private static void clearPendingTransition() {
         pendingSplit = null;
@@ -173,6 +175,14 @@ public final class WorldSession {
                     LOGGER.warn("主客户端退出交接准备失败，尚未允许原主停服", failure);
                 }
                 if (!isCurrentConnection(conn)) return;
+                // EXIT_BEGIN 可重复询问；记录实际拒绝条件，已确认的重放由同一事务的计时日志覆盖。
+                if (!accepted) {
+                    long skipped = REJECTED_HANDOFF.sample();
+                    if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=handoff_rejected tx={} source={} group={} "
+                                    + "role={} has_level={} prepared={} suppressed={}",
+                            id, source, context.groupId(), context.clientRole(), client.level != null,
+                            HANDOFF_PREPARATION.isPrepared(), skipped);
+                }
                 JsonObject acknowledgement = new JsonObject();
                 acknowledgement.addProperty("accepted", accepted);
                 acknowledgement.addProperty("splitId", id.toString());
@@ -207,12 +217,14 @@ public final class WorldSession {
     /** 即使控制连接或服务端通知丢失，等待界面也有明确失败终点。 */
     static void tickPendingSplit(Minecraft client) {
         if (pendingSplit != null && System.currentTimeMillis() > pendingSplitDeadline) {
+            LOGGER.warn("[P2P-DIAG] event=handoff_timeout tx={} group={}", pendingSplit, NodeContext.get().groupId());
             transitionFailed(null, "等待组世界交接超时，请稍后重新连接。");
         }
     }
 
     public static void cancelWaiting() {
         Minecraft client = Minecraft.getInstance();
+        LOGGER.info("[P2P-DIAG] event=switch_cancelled generation={} tx={}", generation, pendingSplit);
         clearPendingTransition();
         teardownSession();
         if (client.level != null) {
@@ -242,6 +254,10 @@ public final class WorldSession {
                     && WorldSwitcher.isTunnelAddress(currentServer.ip));
             if (client.level != null && inGroupWorld
                     && !(client.screen instanceof JoinProgressScreen)) return;
+            // reason 可能来自远端，保持界面提示原样，日志仅关联本次失败上下文。
+            LOGGER.warn("[P2P-DIAG] event=switch_failed generation={} tx={} group={} role={} worker_running={}",
+                    expectedGeneration, pendingSplit, NodeContext.get().groupId(),
+                    NodeContext.get().clientRole(), WorkerProcess.isRunning());
             clearPendingTransition();
             teardownSession();
             if (client.level != null) {
@@ -274,6 +290,7 @@ public final class WorldSession {
         // 与物理服务端的会话仍然活跃，绝不能对隧道口再开一个会话
         int bridgePort = WorldSwitcher.matchingTunnelPort(rawAddress);
         if (bridgePort > 0) {
+            UUID transaction = pendingSplit;
             clearPendingTransition();
             SwitchTelemetry.joined();
             NodeContext context = NodeContext.get();
@@ -283,7 +300,8 @@ public final class WorldSession {
                     && isCurrentConnection(worker) && !ClientExitCoordinator.isActive()) {
                 GroupHost.onHostJoined(worker, group, bridgePort);
             }
-            LOGGER.info("经 P2P 隧道加入主客户端组世界，物理服务端会话保持");
+            LOGGER.info("[P2P-DIAG] event=group_joined generation={} tx={} client={} group={} role={}",
+                    generation, transaction, context.clientId(), group, context.clientRole());
             return;
         }
         // 普通/旧版服务器没有环境登录查询，不能猜测其 25580 端口，更不能盖住正常游戏界面。
@@ -319,11 +337,16 @@ public final class WorldSession {
         // Phase 2 世界切换：主/副客户端从物理服务端"编排性断开"再进组世界，
         // 只豁免本次编排关闭的旧连接；消费事件不能撤销渲染线程的同步切换保护。
         if (WorldSwitcher.consumeSwitchDisconnect(connection)) {
-            LOGGER.info("世界切换中的编排性断开，P2P 会话保持");
+            LOGGER.info("[P2P-DIAG] event=game_disconnect cause=switch generation={} tx={} group={}",
+                    generation, pendingSplit, NodeContext.get().groupId());
             return;
         }
+        if (controlClient != null || WorkerProcess.isRunning()) {
+            LOGGER.info("[P2P-DIAG] event=game_disconnect cause={} generation={} tx={} group={} role={} worker_starting={}",
+                    ClientExitCoordinator.isActive() ? "durable_exit" : "ordinary", generation, pendingSplit,
+                    NodeContext.get().groupId(), NodeContext.get().clientRole(), WorkerProcess.isStarting());
+        }
         if (ClientExitCoordinator.isActive()) {
-            LOGGER.info("主客户端耐久退出进行中，P2P 会话等待最终提交确认");
             return;
         }
         if (WorkerProcess.isStarting()) {
@@ -335,7 +358,7 @@ public final class WorldSession {
         // 而停服 saveAll 的区块上行还要走控制连接 —— 延迟到 SERVER_STOPPED
         // 后由 GroupRuntime 的停止回调（ClientBootstrap 挂接）执行拆除
         if (WorkerProcess.isRunning()) {
-            LOGGER.info("集成服务端仍在停止流程中，P2P 会话延迟拆除（等待最终区块上行）");
+            LOGGER.info("独立计算进程仍在运行，延迟拆除 P2P 会话");
             return;
         }
         teardownSession();
@@ -402,7 +425,10 @@ public final class WorldSession {
 
         // ---- 1. 解析服务端主机（地址可能是 "host:MC端口"，控制端口独立于 MC 端口）----
         EnvironmentPreflightClient.Prepared preflight = EnvironmentPreflightClient.preparedFor(rawAddress);
-        if (preflight == null) return;
+        if (preflight == null) {
+            LOGGER.warn("[P2P-DIAG] event=preflight_missing generation={} stale={}", myGeneration, myGeneration != generation);
+            return;
+        }
         String host = preflight.host();
         if (host.isEmpty()) {
             LOGGER.warn("服务器地址为空，P2P 会话不启动");
@@ -433,8 +459,8 @@ public final class WorldSession {
                 if (!ports.synced() || fallbackPort <= 0 || fallbackPort == controlPort) {
                     throw first;
                 }
-                LOGGER.warn("连接服务端同步端口 {} 失败，回退本地 controlPort={} 重试: {}",
-                        controlPort, fallbackPort, first.toString());
+                LOGGER.warn("[P2P-DIAG] event=control_port_fallback generation={} error={}",
+                        myGeneration, first.getClass().getSimpleName());
                 cc.close();
                 cc = new ControlClient(host, fallbackPort);
                 connected = cc.connect();
@@ -475,7 +501,7 @@ public final class WorldSession {
                     .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             JsonObject ackJson = ack.json();
             if (!JsonUtil.getBoolean(ackJson, "accepted", false)) {
-                LOGGER.warn("服务端拒绝握手: {}", JsonUtil.getString(ackJson, "reason", "未知原因"));
+                LOGGER.warn("[P2P-DIAG] event=hello_rejected generation={} client={} type={}", myGeneration, playerId, ack.type());
                 closeLocalConnection(cc);
                 transitionFailed(null,
                         "服务端拒绝连接：" + JsonUtil.getString(ackJson, "reason", "请检查两端版本与配置"), myGeneration);
@@ -487,9 +513,9 @@ public final class WorldSession {
             runtimeProperties = preflight.info().worldProperties();
             String envHash = JsonUtil.getString(ackJson, "envHash", "");
             boolean envReady = JsonUtil.getBoolean(ackJson, "envReady", false);
-            LOGGER.info("握手成功: 世界={} envReady={} 中转={}:{}", worldName, envReady,
-                    JsonUtil.getString(ackJson, "relayAddress", "(同服务端)"),
-                    JsonUtil.getInt(ackJson, "relayPort", 0));
+            LOGGER.info("[P2P-DIAG] event=hello_accepted generation={} client={} server={} env_ready={} external_relay={}",
+                    myGeneration, playerId, preflight.info().serverInstanceId(), envReady,
+                    !JsonUtil.getString(ackJson, "relayAddress", "").isEmpty());
 
             // 服务端能力位：只有它声明支持"全量上链"语义，本端才在本地执行前拦截
             CommandRelayClient.setServerRoutingSupported(
@@ -566,7 +592,7 @@ public final class WorldSession {
             // ---- 6. 角色申请与世界切换（Phase 2）----
             requestRoleAndSwitch(conn, worldFolder, worldName, myGeneration);
         } catch (Exception e) {
-            LOGGER.error("P2P 世界会话建立失败（模组功能降级，不影响正常游玩）", e);
+            LOGGER.error("P2P 世界会话建立失败 generation={} client={}", myGeneration, playerId, e);
             // cc 是本方法局部创建的连接，此处无条件关闭：会话过期时它必然不是
             // 新会话的 controlClient（新会话自建实例），关闭不会误伤新会话；
             // 未过期时摘除发布引用再关闭，避免半初始化连接悬挂
@@ -771,6 +797,8 @@ public final class WorldSession {
         // 在隧道准备阶段保留旧组身份，退出通知才能核对来源并接替尚未登录的回滚。
         var intent = HANDOFF_PREPARATION.reserveConnection(transaction, assignedGroup);
         if (intent == null) return;
+        LOGGER.info("[P2P-DIAG] event=handoff_assigned tx={} client={} source={} group={} primary={} role={} reuse_worker={}",
+                transaction, ctx.clientId(), ctx.groupId(), assignedGroup, primary, role, reuseWorker);
         if (reuseWorker) {
             resumeSourceWorker(conn, transaction, assignedGroup, intent);
             return;
@@ -797,16 +825,16 @@ public final class WorldSession {
         }
         // 新主的worker启动即开始接管，不能再被旧组的迟到准备通知覆盖。
         if (!HANDOFF_PREPARATION.beginConnecting(intent)) return;
+        // 只有新主走到此处。沿用准备阶段的 split / primary_exit 事务及其起点，
+        // 避免正常晋升被标成 superseded，同时保留旧组排空、退出等待的耗时。
+        SwitchTelemetry.mark("promotion_begin");
         ThreadPools.startBlocking("split-promote", () -> {
             try {
-                SwitchTelemetry.begin("split", assignedGroup.toString());
                 LocalWorldLauncher.PreparedWorld prepared = prepareAuthoritativeWorld(
                         conn, worldFolder, worldName);
                 if (!isCurrentConnection(conn) || !HANDOFF_PREPARATION.isCurrentConnection(intent)) return;
                 ctx.setGroupId(assignedGroup);
                 ctx.setClientRole(ClientRole.PRIMARY);
-                LOGGER.info("收到分离晋升指派: 本端成为组 {} 的主客户端，切换到本地组世界",
-                        assignedGroup);
                 LocalWorldLauncher.launchPrepared(
                         Minecraft.getInstance(), conn, prepared, assignedGroup, true);
             } catch (Exception e) {
@@ -911,11 +939,18 @@ public final class WorldSession {
         }
 
         try {
+            SwitchTelemetry.mark("role_request");
             ControlMessage assign = conn.request(ControlMessage.of(MessageType.ROLE_REQUEST,
                             new JsonObject()))
                     .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             if (assign.type() != MessageType.ROLE_ASSIGN) {
-                LOGGER.warn("角色申请被服务端拒绝: {}", assign.json());
+                // 中心的 message 可能含磁盘路径或地址，只记录已知错误码。
+                String code = JsonUtil.getString(assign.json(), "code", "");
+                LOGGER.warn("[P2P-DIAG] event=role_rejected generation={} client={} type={} code={}",
+                        myGeneration, ctx.clientId(), assign.type(), switch (code) {
+                            case "not_authenticated", "environment_version_blocked", "assign_failed", "stale_session" -> code;
+                            default -> "unknown";
+                        });
                 transitionFailed(conn, "服务端拒绝角色分配，请检查日志后重新连接。", myGeneration);
                 return;
             }
@@ -931,7 +966,8 @@ public final class WorldSession {
                 case "primary" -> {
                     ctx.setGroupId(groupId);
                     ctx.setClientRole(ClientRole.PRIMARY);
-                    LOGGER.info("角色指派: 主客户端（组 {}），启动本地组世界", groupId);
+                    LOGGER.info("[P2P-DIAG] event=role_assigned generation={} client={} group={} primary={} role=primary",
+                            myGeneration, ctx.clientId(), groupId, primaryId);
                     String contact = JsonUtil.getString(assign.json(), "joinContact", "");
                     LocalWorldLauncher.launchPrepared(minecraft, conn, prepared, groupId, false,
                             contact.isBlank() ? null : ChunkKey.parse(contact));
@@ -939,8 +975,8 @@ public final class WorldSession {
                 case "secondary" -> {
                     ctx.setGroupId(groupId);
                     ctx.setClientRole(ClientRole.SECONDARY);
-                    LOGGER.info("角色指派: 副客户端（组 {}，主客户端 {}），发起 P2P 加入",
-                            groupId, primaryId);
+                    LOGGER.info("[P2P-DIAG] event=role_assigned generation={} client={} group={} primary={} role=secondary",
+                            myGeneration, ctx.clientId(), groupId, primaryId);
                     SecondaryJoiner.join(minecraft, conn, primaryId);
                 }
                 default -> transitionFailed(conn, "服务端返回未知角色，请确认各端版本一致。", myGeneration);
@@ -1034,7 +1070,7 @@ public final class WorldSession {
             if (previous != null && previous != replacement) {
                 previous.close();
             }
-            LOGGER.info("耐久退出控制连接已恢复: {}:{}", host, reconnectPort);
+            LOGGER.info("[P2P-DIAG] event=exit_reconnected client={} group={}", playerId, ctx.groupId());
             return connection;
         } catch (Exception e) {
             replacement.close();

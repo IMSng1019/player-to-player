@@ -53,6 +53,7 @@ public final class WorkerBootstrap {
         if (raw.isBlank()) return false;
         if (FabricLoader.getInstance().getEnvironmentType() != EnvType.SERVER)
             throw new IllegalStateException("计算子进程必须使用Fabric服务端环境");
+        imsng.player_to_player.env.FabricRuntimeMods.logStartup("worker");
         try {
             Path session = Path.of(raw).toAbsolutePath().normalize();
             JsonObject spec = JsonUtil.parseObject(Files.readString(session, StandardCharsets.UTF_8));
@@ -66,6 +67,10 @@ public final class WorkerBootstrap {
             context.setMode(NodeMode.CLIENT);
             context.setClientId(UUID.fromString(spec.get("clientId").getAsString()));
             context.setGroupId(UUID.fromString(spec.get("groupId").getAsString()));
+            // 父子进程日志用同一运行实例和组关联，禁止输出带 IPC 密钥的 spec。
+            org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
+                    "[P2P-DIAG] event=worker_init runtime={} group={} primary={}",
+                    spec.get("runtimeId").getAsString(), context.groupId(), context.clientId());
             context.setPlayerName(spec.get("playerName").getAsString());
             context.setClientRole(ClientRole.PRIMARY);
             MetadataClient.initialize(MetadataWire.snapshotFromTag(MetadataWire.decode(

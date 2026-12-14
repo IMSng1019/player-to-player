@@ -54,14 +54,21 @@ final class ClientEnvironmentRestart {
         String marker = System.getProperty(RestartTask.TASK_PROPERTY, "");
         if (!marker.isBlank()) {
             try { resumed = store.read(UUID.fromString(marker)); }
-            catch (Exception failure) { invalidResume = true; }
+            catch (Exception failure) {
+                invalidResume = true;
+                LOGGER.warn("[P2P-DIAG] event=restart_invalid_resume error={}", failure.getClass().getSimpleName());
+            }
         }
         flow = new RestartCoordinator(resumed);
         RestartTask task = resumed;
         ClientLifecycleEvents.CLIENT_STARTED.register(client -> ThreadPools.io().execute(() -> {
             try {
-                if (task != null) store.clientStarted(task.id(), FabricLoader.getInstance().getGameDir(),
-                        System.getProperty(ClientRuntimeProfile.RUNTIME_PROPERTY, ""));
+                if (task != null) {
+                    boolean confirmed = store.clientStarted(task.id(), FabricLoader.getInstance().getGameDir(),
+                            System.getProperty(ClientRuntimeProfile.RUNTIME_PROPERTY, ""));
+                    LOGGER.info("[P2P-DIAG] event=restart_client_started chain={} task={} confirmed={}",
+                            task.chainId(), task.id(), confirmed);
+                }
                 List<RestartTask> unfinished = store.recoverable();
                 if (!unfinished.isEmpty()) recovery = unfinished.get(0);
             } catch (IOException failure) {
@@ -115,6 +122,8 @@ final class ClientEnvironmentRestart {
         }
         if (active != null && active.intent == intent && !active.cancelled) return;
         if (!flow.reserve(intent, manual)) {
+            LOGGER.warn("[P2P-DIAG] event=restart_blocked chain={} manual={}",
+                    intent == null ? null : intent.chainId(), manual);
             screen.restartFailed("本次连接流程已尝试过自动重启，但环境仍不匹配或服务器已更新。请检查原因后手动重试。");
             return;
         }
@@ -128,7 +137,7 @@ final class ClientEnvironmentRestart {
             command = installation.commandForRestart();
             if (command.isEmpty()) throw new IOException("无法重建启动方式");
         } catch (Exception failure) {
-            failed(client, screen, attempt, current);
+            failed(client, screen, attempt, current, "command", failure);
             return;
         }
         ThreadPools.startBlocking("restart-prepare", () -> {
@@ -137,6 +146,7 @@ final class ClientEnvironmentRestart {
                 // 文件复制留在后台；失败时不提交重启，避免用默认音量/语言启动新进程。
                 installation.prepareLocalSettings();
                 RestartTask task = store.create(intent.chainId(), intent.address(), installation.runtimeHash(), installation.directory());
+                LOGGER.info("[P2P-DIAG] event=restart_prepare chain={} task={} manual={}", intent.chainId(), task.id(), manual);
                 attempt.helper = RestartHelperProcess.prepare(store, task, command);
                 if (attempt.cancelled) { attempt.helper.abort(); return; }
                 client.execute(() -> {
@@ -150,22 +160,26 @@ final class ClientEnvironmentRestart {
                     ThreadPools.startBlocking("restart-commit", () -> {
                         try {
                             attempt.helper.commit();
+                            LOGGER.info("[P2P-DIAG] event=restart_committed chain={} task={}", intent.chainId(), task.id());
                             client.execute(client::stop);
-                        } catch (Exception failure) { failed(client, screen, attempt, current); }
+                        } catch (Exception failure) { failed(client, screen, attempt, current, "commit", failure); }
                     });
                 });
-            } catch (Exception failure) { failed(client, screen, attempt, current); }
+            } catch (Exception failure) { failed(client, screen, attempt, current, "prepare", failure); }
         });
     }
 
-    private static void failed(Minecraft client, EnvironmentPreflightScreen screen, Attempt attempt, BooleanSupplier current) {
+    private static void failed(Minecraft client, EnvironmentPreflightScreen screen, Attempt attempt,
+                               BooleanSupplier current, String phase, Exception failure) {
         // 失败前 HelperProcess 已确认助手停止；此处只恢复按钮，绝不退出正在运行的游戏。
         if (attempt.helper != null) attempt.helper.abort();
         attempt.cancelled = true;
         client.execute(() -> {
             if (!flow.fail(attempt.intent) || !current.getAsBoolean() || client.screen != screen) return;
             screen.restartFailed("自动重启未能准备或确认，当前游戏已保留。可手动重试，或打开目录按启动说明运行。");
-            LOGGER.warn("环境重启准备/提交失败，原客户端继续运行");
+            // 进程启动异常可能含身份参数或完整命令，仅记录故障阶段和类型。
+            LOGGER.warn("[P2P-DIAG] event=restart_failed chain={} phase={} error={}",
+                    attempt.intent.chainId(), phase, failure.getClass().getSimpleName());
         });
     }
 }

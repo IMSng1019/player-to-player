@@ -93,7 +93,7 @@ public final class RelayClient implements P2PTransport {
         JsonObject reg = new JsonObject();
         reg.addProperty("clientId", selfClientId.toString());
         relayConn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
-        LOGGER.info("中转会话建立: session={}, self={}, target={}", sessionId, selfClientId, targetClientId);
+        LOGGER.debug("中转会话建立: session={}, self={}, target={}", diagnosticSession(), selfClientId, targetClientId);
     }
 
     /**
@@ -105,6 +105,11 @@ public final class RelayClient implements P2PTransport {
     }
 
     // ------------------------------------------------------------ P2PTransport
+
+    @Override
+    public UUID diagnosticSession() {
+        return P2PSessions.parseUuid(sessionId);
+    }
 
     @Override
     public void send(byte[] data) {
@@ -144,7 +149,7 @@ public final class RelayClient implements P2PTransport {
             return;
         }
         ACTIVE.remove(sessionId, this);
-        LOGGER.info("中转会话关闭: session={}", sessionId);
+        LOGGER.debug("中转会话关闭: session={}", diagnosticSession());
     }
 
     // ------------------------------------------------------------ 入站分发

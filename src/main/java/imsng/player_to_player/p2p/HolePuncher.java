@@ -102,6 +102,7 @@ public final class HolePuncher {
             throws IOException {
         // 期望指纹先归一化：null = 未提供或非法 → 降级为"不认证"（向后兼容旧服务端）
         final String expectedFingerprint = KeyFingerprint.normalize(expectedPeerFingerprint);
+        long started = System.nanoTime();
         // 密钥对优先用调用方传入的（与上报给服务端的指纹同源），缺省时才自建
         KeyPair ownKeyPair = keyPair;
         byte[] ownKeyPacket;
@@ -159,7 +160,7 @@ public final class HolePuncher {
                 // 对端地址修正：以有效包实际来源为准（NAT 改写源端口的情况）
                 SocketAddress source = recv.getSocketAddress();
                 if (source instanceof InetSocketAddress inet && !inet.equals(actualPeer)) {
-                    LOGGER.debug("会话 {} 对端地址修正: {} -> {}", sessionId, actualPeer, inet);
+                    LOGGER.debug("会话 {} 对端地址修正", P2PSessions.parseUuid(sessionId));
                     actualPeer = inet;
                 }
                 if (!peerSeen) {
@@ -167,7 +168,7 @@ public final class HolePuncher {
                     peerSeen = true;
                     nextSendAt = 0;
                     interval = INITIAL_BACKOFF_MILLIS;
-                    LOGGER.debug("会话 {} 打洞探测已通（对端 {}）", sessionId, actualPeer);
+                    LOGGER.debug("会话 {} 打洞探测已通", P2PSessions.parseUuid(sessionId));
                 }
                 switch (packet.cmd()) {
                     case "PUNCH" ->
@@ -189,16 +190,15 @@ public final class HolePuncher {
                         // 可用性由既有中转降级兜底。
                         if (expectedFingerprint != null) {
                             if (!KeyFingerprint.matches(expectedFingerprint, der)) {
-                                LOGGER.warn("会话 {} 对端公钥指纹不匹配: 期望 {}, 实际 {}, 对端 {}，握手失败",
-                                        sessionId, expectedFingerprint,
-                                        KeyFingerprint.ofEncoded(der), actualPeer);
+                                LOGGER.warn("[P2P-DIAG] event=punch_rejected session={} reason=fingerprint_mismatch",
+                                        P2PSessions.parseUuid(sessionId));
                                 throw new IOException("对端公钥指纹不匹配（疑似 UDP 中间人）: 会话 "
                                         + sessionId + ", 对端 " + actualPeer);
                             }
                         } else {
                             // 旧服务端/降级：保持旧行为（明文公钥、无认证），但明确留下告警痕迹
-                            LOGGER.warn("会话 {} 无期望对端指纹（旧服务端/降级），跳过公钥认证: 对端 {}",
-                                    sessionId, actualPeer);
+                            LOGGER.warn("[P2P-DIAG] event=punch_unverified session={} reason=no_fingerprint",
+                                    P2PSessions.parseUuid(sessionId));
                         }
                         peerKeyDer = der;
                         if (!initiator) {
@@ -220,6 +220,9 @@ public final class HolePuncher {
         }
 
         if (peerKeyDer == null) {
+            // 探测不通和已收到探测但未收到密钥需要分开排查，不能仅凭超时判断 NAT。
+            LOGGER.info("[P2P-DIAG] event=punch_timeout session={} phase={} timeout_ms={}",
+                    P2PSessions.parseUuid(sessionId), peerSeen ? "key_exchange" : "probe", TOTAL_TIMEOUT_MILLIS);
             throw new IOException("打洞超时（" + TOTAL_TIMEOUT_MILLIS + "ms）: 会话 " + sessionId
                     + ", 对端 " + peerEndpoint);
         }
@@ -237,7 +240,9 @@ public final class HolePuncher {
         P2PChannel channel = new P2PChannel(socket, actualPeer, crypto, sessionId,
                 initiator ? null : ownKeyPacket);
         channel.start();
-        LOGGER.info("P2P 打洞成功: 会话 {}, 对端 {}, initiator={}", sessionId, actualPeer, initiator);
+        LOGGER.info("[P2P-DIAG] event=punch_ready session={} initiator={} verified={} endpoint_changed={} elapsed_ms={}",
+                channel.diagnosticSession(), initiator, expectedFingerprint != null, !actualPeer.equals(peerEndpoint),
+                (System.nanoTime() - started) / 1_000_000);
         return channel;
     }
 

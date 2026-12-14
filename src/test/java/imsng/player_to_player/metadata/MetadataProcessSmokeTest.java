@@ -723,8 +723,20 @@ class MetadataProcessSmokeTest {
                                 var state = imsng.player_to_player.metadata.MetadataClient.snapshot();
                                 if (state != null) { json.addProperty("version", state.version()); json.addProperty("term", state.term()); }
                                 java.nio.file.Files.writeString(root.resolve("metadata-smoke-status.tmp"), json.toString());
-                                java.nio.file.Files.move(root.resolve("metadata-smoke-status.tmp"), root.resolve("metadata-smoke-status.json"),
-                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                // Windows 下测试进程恰好在读上一帧时可能拒绝原子替换。
+                                // 只重试探针文件发布，仍然要求原子更新；持续失败则保留原始异常。
+                                for (int attempt = 0; ; attempt++) {
+                                    try {
+                                        java.nio.file.Files.move(root.resolve("metadata-smoke-status.tmp"),
+                                                root.resolve("metadata-smoke-status.json"),
+                                                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                        break;
+                                    } catch (java.nio.file.AccessDeniedException busy) {
+                                        if (attempt >= 5) throw busy;
+                                        Thread.sleep(2);
+                                    }
+                                }
                             } catch (Exception failure) { throw new IllegalStateException(failure); }
                         });
                     }

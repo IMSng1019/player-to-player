@@ -556,6 +556,13 @@ public final class ChunkUploadService {
         }
     }
 
+    /** 诊断只读取数量，不复制快照。已发出但还没有获得耐久确认的区块仍计入。 */
+    int unacknowledgedCount() {
+        synchronized (queue) {
+            return unacknowledgedSnapshots.size();
+        }
+    }
+
     /** 当前是否存在尚未获得物理服务端写入确认的版本。 */
     public boolean hasUnacknowledged(ChunkKey key) {
         synchronized (queue) {

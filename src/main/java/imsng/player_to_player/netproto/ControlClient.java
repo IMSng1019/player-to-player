@@ -10,8 +10,6 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import io.netty.handler.timeout.IdleStateHandler;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.List;
@@ -36,8 +34,6 @@ import java.util.function.Consumer;
  * 严禁 MC 主线程 / Netty 事件循环。
  */
 public final class ControlClient implements HandlerRegistry {
-
-    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/netproto");
 
     private final String host;
     private final int port;
@@ -110,7 +106,6 @@ public final class ControlClient implements HandlerRegistry {
             bootstrap.connect(host, port).syncUninterruptibly();
             group = worker;
             connection = conn;
-            LOGGER.info("控制连接已建立: {}:{}", host, port);
             return conn;
         } catch (Exception e) {
             worker.shutdownGracefully();

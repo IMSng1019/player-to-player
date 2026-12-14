@@ -138,6 +138,8 @@ public final class EnvironmentPreflightClient {
                     JsonParser.parseString(buffer.readUtf(32767)).getAsJsonObject());
             if (info.ready() && STATE.matches(active.key, info.runtimeHash()) && prepared != null
                     && info.sameRuntime(prepared.info())) {
+                LOGGER.info("[P2P-DIAG] event=preflight_accepted epoch={} server={} runtime={}",
+                        active.epoch, info.serverInstanceId(), info.runtimeHash().substring(0, 12));
                 var reply = PacketByteBufs.create();
                 reply.writeBoolean(true);
                 reply.writeUtf(info.runtimeHash(), 64);
@@ -151,6 +153,8 @@ public final class EnvironmentPreflightClient {
                 client.execute(() -> beginDownload(client, handler, active, info, host));
             }
         } catch (Exception bad) {
+            LOGGER.warn("[P2P-DIAG] event=preflight_failed epoch={} phase=query error={}",
+                    active.epoch, bad.getClass().getSimpleName());
             active.downloading = true;
             client.execute(() -> {
                 if (!STATE.current(active.epoch)) return;
@@ -181,6 +185,12 @@ public final class EnvironmentPreflightClient {
 
     private static void synchronize(Minecraft client, EnvironmentPreflightScreen screen, Request active,
                                      EnvironmentPreflightInfo initial, String host) {
+        // epoch 在本进程区分连接，重启链 UUID 可跨 JVM 核对。请求对象含地址，不能直接写入日志。
+        long started = System.nanoTime();
+        String phase = "connect";
+        LOGGER.info("[P2P-DIAG] event=preflight_begin epoch={} chain={} server={} ready={}",
+                active.epoch, active.restartIntent == null ? null : active.restartIntent.chainId(),
+                initial.serverInstanceId(), initial.ready());
         ControlClient control = new ControlClient(host, initial.controlPort());
         active.downloader = control;
         try {
@@ -192,6 +202,8 @@ public final class EnvironmentPreflightClient {
             } catch (java.io.IOException refused) {
                 int fallback = NodeContext.get().config().controlPort;
                 if (!STATE.current(active.epoch) || fallback < 1 || fallback > 65535 || fallback == actualPort) throw refused;
+                LOGGER.warn("[P2P-DIAG] event=preflight_port_fallback epoch={} error={}",
+                        active.epoch, refused.getClass().getSimpleName());
                 control.close();
                 control = new ControlClient(host, fallback);
                 active.downloader = control;
@@ -199,6 +211,7 @@ public final class EnvironmentPreflightClient {
                 actualPort = fallback;
             }
             EnvironmentPreflightInfo info = initial;
+            phase = "snapshot";
             // 首次快照构建可能需要较久；此等待已经不占原版登录连接。
             for (int attempt = 0; attempt < 300; attempt++) {
                 if (!STATE.current(active.epoch)) return;
@@ -215,6 +228,10 @@ public final class EnvironmentPreflightClient {
                 Thread.sleep(1000);
             }
             if (!info.ready()) throw new IllegalStateException("服务端环境准备超时，请稍后重新连接。");
+            LOGGER.info("[P2P-DIAG] event=preflight_snapshot epoch={} snapshot={} runtime={} elapsed_ms={}",
+                    active.epoch, info.snapshotId().substring(0, 12), info.runtimeHash().substring(0, 12),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            phase = "sync";
             info = info.withControlPort(actualPort);
             var context = NodeContext.get();
             Path worldFolder = context.paths().worldFolder(active.key, info.worldName()).toAbsolutePath().normalize();
@@ -225,6 +242,7 @@ public final class EnvironmentPreflightClient {
                     .syncPair(primary, secondary, info.snapshotId(),
                             () -> STATE.current(active.epoch) && request == active).join();
             if (!STATE.current(active.epoch)) return;
+            phase = "verify";
             ClientRuntimeProfile.Loaded current = loaded.get(60, TimeUnit.SECONDS);
             List<String> mismatches = ClientEnvironmentCompatibility.check(secondary, pair.secondaryManifest(), current.mods());
             boolean launchedForRuntime = ClientRuntimeProfile.wasLaunchedFor(info.runtimeHash(), worldFolder);
@@ -235,8 +253,11 @@ public final class EnvironmentPreflightClient {
                 LOGGER.info("客户端需要环境重启：运行版本及服务器目录匹配={}，启动文件匹配={}，模组差异={}",
                         launchedForRuntime, startupMatches, mismatches);
                 client.execute(() -> { if (STATE.current(active.epoch)) screen.status("正在安装独立的客户端游戏环境…"); });
+                phase = "install";
                 ClientRuntimeProfile.Installation installation = ClientRuntimeProfile.install(
                         worldFolder, secondary, pair.secondaryManifest(), info, current, active.key);
+                LOGGER.info("[P2P-DIAG] event=preflight_installed epoch={} can_restart={} elapsed_ms={}",
+                        active.epoch, installation.canLaunch(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                 String reason = mismatches.isEmpty() ? "环境已同步。启动配置需要在独立游戏实例中加载。"
                         : "环境已同步，但当前进程尚未加载所需环境：\n" + String.join("；", mismatches.stream().limit(3).toList());
                 client.execute(() -> {
@@ -254,13 +275,21 @@ public final class EnvironmentPreflightClient {
             client.execute(() -> {
                 if (request != active || client.screen != screen || !STATE.ready(active.epoch, ready.runtimeHash())) return;
                 prepared = new Prepared(active.key, host, worldFolder, ready, pair);
+                LOGGER.info("[P2P-DIAG] event=preflight_reconnect epoch={} elapsed_ms={}",
+                        active.epoch, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                 active.downloading = false;
                 resuming = true;
                 try { ConnectScreen.startConnecting(active.parent, client, active.address, active.data, active.quickPlay); }
                 finally { resuming = false; }
             });
         } catch (Exception failure) {
-            LOGGER.warn("登录前环境准备失败", failure);
+            // 取消时关闭下载连接产生的异常不作为真实故障上报。
+            if (STATE.current(active.epoch)) {
+                LOGGER.warn("[P2P-DIAG] event=preflight_failed epoch={} phase={} elapsed_ms={} error={}",
+                        active.epoch, phase, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                        rootCause(failure).getClass().getName());
+                LOGGER.debug("登录前环境准备失败", failure);
+            }
             client.execute(() -> {
                 if (STATE.current(active.epoch)) screen.status("环境准备失败：" + rootMessage(failure) + "。请取消后重试。");
             });
@@ -270,14 +299,20 @@ public final class EnvironmentPreflightClient {
         }
     }
 
-    private static String rootMessage(Throwable error) {
+    private static Throwable rootCause(Throwable error) {
         while (error.getCause() != null) error = error.getCause();
+        return error;
+    }
+
+    private static String rootMessage(Throwable error) {
+        error = rootCause(error);
         return error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
     }
 
     private static void cancel(Minecraft client, Request active) {
         if (!STATE.current(active.epoch)) return;
         if (!ClientEnvironmentRestart.cancel(active.restartIntent)) return;
+        LOGGER.info("[P2P-DIAG] event=preflight_cancelled epoch={}", active.epoch);
         STATE.cancel();
         prepared = null;
         request = null;

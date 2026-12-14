@@ -247,6 +247,14 @@ class WorkerProcessSmokeTest {
             while (WorkerProcess.isRunning() && System.nanoTime() < deadline) Thread.sleep(20);
         }
         assertFalse(WorkerProcess.isRunning(), "子服停止后父进程必须归还IPC和当前实例");
+        // 只匹配 ASCII 诊断字段，不依赖 Windows 控制台、游戏和测试 JVM 采用相同中文编码。
+        String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
+                StandardCharsets.ISO_8859_1);
+        assertTrue(console.contains("[P2P-DIAG] event=startup mode=worker"));
+        assertTrue(console.contains("event=worker_init runtime="));
+        assertTrue(console.contains("event=metadata_acked group=" + context.groupId()));
+        assertTrue(console.contains("event=chunk_summary group=" + context.groupId() + " phase=detach"));
+        assertFalse(console.contains("signed-skin-fixture"), "诊断日志不应输出登录档案属性");
     }
 
     /**

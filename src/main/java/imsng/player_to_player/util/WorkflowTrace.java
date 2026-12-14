@@ -21,7 +21,7 @@ public final class WorkflowTrace {
     public WorkflowTrace(String kind, String id) {
         this(kind, id, System::nanoTime, event ->
                 LoggerFactory.getLogger("player_to_player/timing").info(
-                        "workflow={} id={} phase={} phase_ms={} total_ms={}",
+                        "[P2P-DIAG] event=timing workflow={} id={} phase={} phase_ms={} total_ms={}",
                         event.kind(), event.id(), event.phase(), event.phaseMillis(), event.totalMillis()));
     }
 

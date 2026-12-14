@@ -1,0 +1,44 @@
+# 联机测试日志指南
+
+使用默认日志级别即可。开始时在各端搜索 `[P2P-DIAG] event=startup`，核对 `mode`、`protocol` 和 `jar_sha256`。同版本号的测试包也可能不同。开发目录会显示 `development`，无法识别来源时显示 `unavailable`。
+
+## 复现后先保存日志
+
+记下故障发生时间、时区、各玩家当时的角色和操作顺序。**在下次启动前**分机器、分轮次复制下表中的文件。若已重启，同时保留覆盖故障时间的轮转日志。崩溃时附上同一时段的 `crash-reports` 报告。
+
+| 位置 | 要保留的文件 |
+| --- | --- |
+| 中心服、独立中转服、每个玩家最初启动的游戏目录 | 各自的 `logs/latest.log` |
+| 经环境预检重启的客户端 | 对应世界目录下 `client-runtime/<实例>/game/logs/latest.log`，保留故障前后两次启动的记录 |
+| 本轮当过主端的每台电脑 | 对应世界目录下 `runtime/worker-console.log` 和 `runtime/primary/logs/latest.log` |
+| 中心服收到的计算进程日志副本 | `player-to-player/logs/<玩家名>-latest.log`，可辅助补缺 |
+
+世界目录默认在最初游戏目录的 `player-to-player/<服务器地址>+<世界名>/`。控制台文件会追加多次启动记录，可按 `worker_spawn` 中的 `pid` 和 `runtime` 找到对应的子进程。中心服副本首次约 10 秒后上传，此后约每 30 秒更新，短会话和退出尾部可能缺失。
+
+只分享排查需要的文件。原版、其他模组和异常堆栈可能包含地址、本机路径、聊天内容或账号信息。对外发送前请脱敏，保留同一标识在不同日志中的对应关系。请勿打包整个运行目录、配置文件、存档或 `session-*.json`。
+
+## 从现象定位
+
+可在单个实例目录中用 PowerShell 快速筛选。保留原日志以便回看异常堆栈和事件前后文。
+
+```powershell
+Select-String -LiteralPath .\logs\latest.log -SimpleMatch '[P2P-DIAG]'
+Select-String -LiteralPath .\logs\latest.log -Pattern 'WARN|ERROR|Exception|timeout|failed|rejected' -Context 2,5
+```
+
+| 现象 | 优先查看的事件和字段 |
+| --- | --- |
+| 环境下载或重启后卡住 | 从 `preflight_begin` 查到 `preflight_snapshot`、`preflight_installed`。重启前后用 `chain`、`task` 对照 `restart_committed` 和 `restart_client_started`。 |
+| 选主与预期不同 | 中心服 `hello_accepted` 的 `score`、`free_mib`、`min_mib`、`eligible` 是握手时的上报和内存判定。用 `peer` 找 `role_assigned` 或 `handoff_elected`。 |
+| 登录失败、黑屏或掉线 | 先查 `worker_spawn` 到 `worker_ready`，再查 `group_joined` 和 `phase=playable`。后者表示已退出加载界面且脚下区块可用。若出现 `disconnect_before_join` 或 `disconnect_before_playable`，查看同时段两端的游戏日志。 |
+| 无法直连或网络卡顿 | 从 `broker_match` 的 `session` 查 `punch_ready` 或 `punch_timeout`、`broker_relay`、`relay_ready`。检查 `channel_stall`、`tunnel_end` 和 `channel_close`。关闭时未确认的 `pending` 可能包含 FIN。 |
+| 空白区块或模拟暂停 | 计算进程中查 `chunk_blocked` 的 `blocking_group` 和 `mergeable`，以及 `chunk_claim_failed`、`chunk_fetch_failed`、`chunk_decode_failed`。对照 `metadata_resync` 到 `metadata_acked` 的任期和版本。 |
+| 合并、分离或主端退出卡住 | 用同一 UUID 搜索 `tx`、`shutdownId` 和计时日志的 `id`，查 `merge_*`、`split_*`、`exit_*`、`handoff_*`。中心服发出 `redirect_sent` 后，再到留服客户端确认实际登录和可玩时间。 |
+
+## 读数口径
+
+- `group` 标识组，`primary` 标识主端。换主后组号可能改变。先用事务号定位新组，再按新组查后续连接。
+- `conn` 在当前进程内编号，`rid` 在当前控制连接内编号。查 `control_slow`、`control_timeout`、`control_error`、`control_closed` 时一起看消息类型。拨出端的 `peer=null` 正常。
+- `event=timing` 的 `phase_ms` 表示距上一标记的时间，`total_ms` 从该流程开始累计。只用同一进程的计时计算耗时。退出时 `exit.save_ms` 包含 `exit.stop_ms` 和 `exit.bundle_wait_ms`。
+- `chunk_summary` 每 600 个受管 tick 和解除接管时输出。对比相邻记录的累计申请数 `requests`、交付数 `delivered` 和冲突数 `conflicts`。当前积压分别看 `pending`、`fetching`、`releasing` 和未获写入确认的 `unacked`。这些数不能直接相加估算丢失区块。
+- `suppressed` 表示同类事件自上次输出后略过的次数。首次异常立即记录，持续异常在下一个符合间隔的事件到来时才再次输出。

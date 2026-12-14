@@ -134,7 +134,11 @@ public final class RoleAssignHandler implements MessageHandler {
                                 var info = EnvironmentPreflightServer.currentInfo();
                                 return info == null ? "" : info.runtimeHash();
                             }, () -> assignRole(conn, msg, peer, target));
-                    if (!refused.isEmpty()) conn.send(error(msg, "environment_version_blocked", refused));
+                    if (!refused.isEmpty()) {
+                        // 只记固定错误码，不把环境摘要、配置路径或来自连接的内容拼进诊断日志。
+                        LOGGER.warn("[P2P-DIAG] event=role_rejected peer={} code=environment_version_blocked", peer);
+                        conn.send(error(msg, "environment_version_blocked", refused));
+                    }
                 } catch (Exception e) {
                     LOGGER.error("角色指派失败: {}", peer, e);
                     conn.send(error(msg, "assign_failed", e.toString()));
@@ -177,8 +181,8 @@ public final class RoleAssignHandler implements MessageHandler {
                     // 玩家表同步组/角色（HELLO 已建行）+ 重推该组权限名单（成员变了）
                     players.updateGroupRole(peer, owningGroup, "secondary");
                     permissions.refreshForClient(peer);
-                    LOGGER.info("角色指派: {} → 副客户端（组 {}，目标区块 {}）",
-                            peer, owningGroup, target.asString());
+                    LOGGER.info("[P2P-DIAG] event=role_assigned peer={} role=secondary group={} primary={} target={} 角色指派完成",
+                            peer, owningGroup, primary, target.asString());
                     return;
                 }
                 // 组表与注册表短暂不一致（主客户端刚掉线等）：落到建组路径
@@ -213,7 +217,9 @@ public final class RoleAssignHandler implements MessageHandler {
         conn.send(msg.reply(MessageType.ROLE_ASSIGN, out, null));
         players.updateGroupRole(peer, peer, "primary");
         permissions.refreshForClient(peer);
-        LOGGER.info("角色指派: {} → 主客户端（目标区块 {}）", peer, target.asString());
+        LOGGER.info("[P2P-DIAG] event=role_assigned peer={} role=primary group={} primary={} target={} "
+                        + "join_contact={} 角色指派完成",
+                peer, peer, peer, target.asString(), out.has("joinContact"));
     }
 
     /**

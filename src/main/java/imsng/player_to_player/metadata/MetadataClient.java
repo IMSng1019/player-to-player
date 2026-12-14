@@ -4,8 +4,11 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.group.GroupControlTasks;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.netproto.*;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import net.minecraft.server.MinecraftServer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -16,6 +19,9 @@ import java.util.concurrent.CompletionException;
  * NBT 解码在入站线程执行；原版状态应用只进入专用服务器控制队列。
  */
 public final class MetadataClient {
+    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/metadata");
+    private static final DiagnosticThrottle SYNC_FAILURES = new DiagnosticThrottle(15);
+    private static final DiagnosticThrottle SYNC_GAPS = new DiagnosticThrottle(15);
     private static volatile MetadataSnapshot current;
     private static final SimulationClock CLOCK = new SimulationClock();
     private static volatile boolean ready;
@@ -112,13 +118,13 @@ public final class MetadataClient {
             try {
                 MetadataSnapshot active = current;
                 if (active == null || !active.lineage().matches(message.json())) {
-                    failAndSynchronize(server, connection);
+                    failAndSynchronize(server, connection, "lineage");
                     return;
                 }
                 MetadataPatch patch = MetadataWire.patchFromTag(MetadataWire.decode(message.binary()));
                 long sampledAt = JsonUtil.getLong(message.json(), "sampledAtMillis", System.currentTimeMillis());
                 GroupControlTasks.executor(server).execute(() -> applyPatch(server, connection, patch, sampledAt));
-            } catch (Exception error) { failAndSynchronize(server, connection); }
+            } catch (Exception error) { failAndSynchronize(server, connection, "decode_" + error.getClass().getSimpleName()); }
         });
         registry.on(MessageType.METADATA_SNAPSHOT, (connection, message) -> {
             MinecraftServer server = GroupRuntime.server();
@@ -138,14 +144,24 @@ public final class MetadataClient {
         ready = false;
         connected = true;
         long ticket = generation;
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(25);
+        long started = System.nanoTime();
+        long baseVersion = current.version();
+        long deadline = started + java.util.concurrent.TimeUnit.SECONDS.toNanos(25);
         CompletableFuture<MetadataSnapshot> future = synchronizeAttempt(server, connection, ticket, deadline)
                 .orTimeout(25, java.util.concurrent.TimeUnit.SECONDS);
         synchronizing = future;
         future.whenComplete((snapshot, error) -> {
-            if (error != null) synchronized (MetadataClient.class) {
+            if (error == null) {
+                LOGGER.info("[P2P-DIAG] event=metadata_acked group={} term={} from_version={} version={} elapsed_ms={}",
+                        GroupRuntime.activeGroupId(), snapshot.term(), baseVersion, snapshot.version(),
+                        (System.nanoTime() - started) / 1_000_000);
+            } else synchronized (MetadataClient.class) {
                 if (ticket == generation) {
                     ready = false;
+                    // 只在同步任务的唯一完成回调记录失败。多个补丁可能共用同一个任务。
+                    long skipped = SYNC_FAILURES.sample();
+                    if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=metadata_sync_failed group={} from_version={} cause={} suppressed={} 保持模拟暂停",
+                            GroupRuntime.activeGroupId(), baseVersion, unwrap(error).getClass().getSimpleName(), skipped, error);
                     if (!requireRestart(error)) scheduleRetry(server, connection, ticket);
                 }
             }
@@ -235,20 +251,20 @@ public final class MetadataClient {
         if (patch.term() < before.term()) return;
         barrier.observe(patch);
         if (patch.term() == before.term() && patch.version() <= before.version()) {
-            acknowledge(connection, before).exceptionally(error -> { failAndSynchronize(server, connection); return null; });
+            acknowledge(connection, before).exceptionally(error -> { failAndSynchronize(server, connection, "ack"); return null; });
             if (!ready) synchronize(server, connection);
             return;
         }
         if (patch.term() != before.term() || patch.baseVersion() != before.version()) {
-            failAndSynchronize(server, connection);
+            failAndSynchronize(server, connection, patch.term() != before.term() ? "term_change" : "version_gap");
             return;
         }
         try {
             installRuntime(server, patch.applyTo(before), sampledAt);
-            acknowledge(connection, current).exceptionally(error -> { failAndSynchronize(server, connection); return null; });
+            acknowledge(connection, current).exceptionally(error -> { failAndSynchronize(server, connection, "ack"); return null; });
             if (!ready) synchronize(server, connection);
         } catch (RuntimeException failed) {
-            if (!requireRestart(failed)) failAndSynchronize(server, connection);
+            if (!requireRestart(failed)) failAndSynchronize(server, connection, "apply_" + failed.getClass().getSimpleName());
         }
     }
 
@@ -263,12 +279,13 @@ public final class MetadataClient {
         });
     }
 
-    private static void failAndSynchronize(MinecraftServer server, ControlConnection connection) {
+    private static void failAndSynchronize(MinecraftServer server, ControlConnection connection, String cause) {
         ready = false;
-        synchronize(server, connection).exceptionally(error -> {
-            org.slf4j.LoggerFactory.getLogger("player_to_player/metadata").error("元数据补齐失败，保持模拟暂停", error);
-            return null;
-        });
+        MetadataSnapshot base = current;
+        long skipped = SYNC_GAPS.sample();
+        if (skipped >= 0) LOGGER.info("[P2P-DIAG] event=metadata_resync group={} cause={} term={} version={} suppressed={}",
+                GroupRuntime.activeGroupId(), cause, base == null ? null : base.term(), base == null ? null : base.version(), skipped);
+        synchronize(server, connection);
     }
 
     /** 即便世界暂停昼夜/天气、后续不再有字段补丁，暂时失败也会主动重试补齐。 */
@@ -292,6 +309,8 @@ public final class MetadataClient {
         ready = false;
         if (!restartRequired) {
             restartRequired = true;
+            LOGGER.warn("[P2P-DIAG] event=metadata_restart_required group={} changed_fields={}",
+                    GroupRuntime.activeGroupId(), restart.fields().size());
             restartListener.accept(restart.fields());
         }
         return true;

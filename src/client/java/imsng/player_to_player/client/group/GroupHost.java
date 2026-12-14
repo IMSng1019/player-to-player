@@ -102,8 +102,10 @@ public final class GroupHost {
         reset();
         HOST_LISTENER_REGISTRATION.replace(HOST_SESSION_LISTENER);
         lanPort = port;
-        if (promotionBridge > 0) PROMOTION.armWorker(connection, groupId, port, promotionBridge);
-        else announceReady(connection, groupId);
+        if (promotionBridge > 0) {
+            PROMOTION.armWorker(connection, groupId, port, promotionBridge);
+            LOGGER.info("[P2P-DIAG] event=handoff_wait_host group={}", groupId);
+        } else announceReady(connection, groupId);
     }
 
     /** 只允许本轮新主的回环登录桥释放重定向，不能让过期 JOIN 发布下一轮世界。 */
@@ -111,7 +113,7 @@ public final class GroupHost {
         int port = lanPort;
         if (port <= 0 || port != WorkerProcess.currentPort() || !groupId.equals(WorkerProcess.activeGroupId())
                 || PROMOTION.takeJoinedWorker(connection, groupId, port, bridgePort) == null) return;
-        LOGGER.info("接管主客户端已进入组世界，通知中心重定向其他成员: group={}", groupId);
+        LOGGER.info("[P2P-DIAG] event=handoff_host_joined group={} 接管主客户端已进入组世界，通知中心重定向其他成员", groupId);
         announceReady(connection, groupId);
     }
 

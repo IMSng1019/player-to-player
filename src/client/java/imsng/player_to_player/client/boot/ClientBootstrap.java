@@ -98,8 +98,8 @@ public final class ClientBootstrap {
                     return;
                 }
                 NodeContext.get().setNatInfo(nat);
-                LOGGER.info("NAT 探测完成: type={} 公网端点={}:{} 本地UDP端口={}",
-                        nat.type(), nat.publicIp(), nat.publicPort(), nat.localPort());
+                LOGGER.info("[P2P-DIAG] event=nat_detected type={} mapped={}",
+                        nat.type(), nat.publicPort() > 0);
             });
         } catch (Throwable t) {
             LOGGER.warn("NAT 探测启动失败（降级：按 UNKNOWN 上报）", t);

@@ -1,6 +1,8 @@
 package imsng.player_to_player.netproto;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.util.DiagnosticThrottle;
+import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -46,6 +48,17 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         implements ControlConnection {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/netproto");
+
+    // rid 只在一条连接内唯一。进程内另编号，重连时仍可分辨新旧通路，不依赖 IP 地址。
+    private static final AtomicLong NEXT_CONNECTION = new AtomicLong();
+    private final long connectionId = NEXT_CONNECTION.incrementAndGet();
+    private final long started = System.nanoTime();
+    private final DiagnosticThrottle timeoutLog = new DiagnosticThrottle(10);
+    private final DiagnosticThrottle errorLog = new DiagnosticThrottle(10);
+    private final DiagnosticThrottle writeLog = new DiagnosticThrottle(10);
+    private final DiagnosticThrottle slowLog = new DiagnosticThrottle(30);
+    private volatile String closeReason = "channel_inactive";
+    private MessageType lastReceived;
 
     /**
      * 握手前（{@link #peerId()} 尚未设置）允许进入处理器分发的消息类型白名单：
@@ -105,8 +118,9 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
 
     /** request() 的 _rid 发号器（每连接独立；实际编号 = {@link #ridBase} + 本计数器）。 */
     private final AtomicLong ridCounter = new AtomicLong();
-    /** 在途请求：_rid → future（应答/超时/断连三选一完成）。 */
-    private final Map<Long, CompletableFuture<ControlMessage>> pending = new ConcurrentHashMap<>();
+    /** 只保留关联信息，不让超时任务在响应完成后继续引用整块 NBT、环境文件或凭据。 */
+    private record PendingRequest(MessageType type, long start, CompletableFuture<ControlMessage> future) { }
+    private final Map<Long, PendingRequest> pending = new ConcurrentHashMap<>();
 
     /**
      * @param requireHandshake 是否启用握手门控（服务端/中转端接受的连接传 true，
@@ -132,7 +146,13 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
             LOGGER.debug("连接已关闭，丢弃出站帧: {}", message.type());
             return;
         }
-        ch.writeAndFlush(message);
+        MessageType type = message.type();
+        ch.writeAndFlush(message).addListener(result -> {
+            if (result.isSuccess()) return;
+            long skipped = writeLog.sample();
+            if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=control_write_failed conn={} peer={} type={} cause={} suppressed={}",
+                    connectionId, peerId, type, result.cause() == null ? "cancelled" : result.cause().getClass().getSimpleName(), skipped);
+        });
     }
 
     @Override
@@ -140,13 +160,16 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         long rid = ridBase + ridCounter.incrementAndGet();
         message.json().addProperty(Protocol.RID_FIELD, rid);
         CompletableFuture<ControlMessage> future = new CompletableFuture<>();
-        pending.put(rid, future);
+        pending.put(rid, new PendingRequest(message.type(), System.nanoTime(), future));
         // 超时兜底：到点仍在 pending 表中则以 TimeoutException 完成
         ThreadPools.scheduler().schedule(() -> {
-            CompletableFuture<ControlMessage> timedOut = pending.remove(rid);
+            PendingRequest timedOut = pending.remove(rid);
             if (timedOut != null) {
-                timedOut.completeExceptionally(
-                        new TimeoutException("请求超时: " + message.type() + " _rid=" + rid));
+                long skipped = timeoutLog.sample();
+                if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=control_timeout conn={} peer={} type={} rid={} elapsed_ms={} pending={} suppressed={}",
+                        connectionId, peerId, timedOut.type(), rid, elapsedMillis(timedOut.start()), pending.size(), skipped);
+                timedOut.future().completeExceptionally(
+                        new TimeoutException("请求超时: " + timedOut.type() + " _rid=" + rid));
             }
         }, Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
         send(message);
@@ -167,6 +190,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     @Override
     public void setPeerId(UUID peerId) {
         this.peerId = peerId;
+        LOGGER.info("[P2P-DIAG] event=control_bound conn={} peer={}", connectionId, peerId);
     }
 
     @Override
@@ -179,6 +203,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     public void close() {
         Channel ch = channel;
         if (ch != null) {
+            if (ch.isOpen()) closeReason = "local_close";
             ch.close();
         }
     }
@@ -197,11 +222,23 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         channel = ctx.channel();
+        if (!requireHandshake) LOGGER.info("[P2P-DIAG] event=control_connected conn={}", connectionId);
         super.channelActive(ctx);
+    }
+
+    private static long elapsedMillis(long start) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    }
+
+    /** 只允许单行短错误码，绝不把对端的 message、JSON 或附件打印到测试日志。 */
+    static String errorCode(JsonObject json) {
+        String code = JsonUtil.getString(json, "code", "");
+        return code.length() <= 48 && code.matches("[A-Za-z][A-Za-z0-9_]*") ? code : "unknown";
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, ControlMessage msg) {
+        lastReceived = msg.type();
         // 1. 心跳：PING 自动回 PONG；PONG 静默吞掉（IdleStateHandler 已因该读活动复位计时）
         if (msg.type() == MessageType.PING) {
             send(msg.reply(MessageType.PONG, null, null));
@@ -213,9 +250,19 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         // 2. 请求-响应匹配：命中在途请求则完成 future，不再进处理器分发
         //   （在途请求由本端发起，应答放行不受握手门控约束）
         if (msg.hasRid()) {
-            CompletableFuture<ControlMessage> future = pending.remove(msg.rid());
-            if (future != null) {
-                future.complete(msg);
+            PendingRequest request = pending.remove(msg.rid());
+            if (request != null) {
+                long elapsed = elapsedMillis(request.start());
+                if (msg.type() == MessageType.ERROR) {
+                    long skipped = errorLog.sample();
+                    if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=control_error conn={} peer={} type={} rid={} code={} elapsed_ms={} suppressed={}",
+                            connectionId, peerId, request.type(), msg.rid(), errorCode(msg.json()), elapsed, skipped);
+                } else if (elapsed >= 2_000) {
+                    long skipped = slowLog.sample();
+                    if (skipped >= 0) LOGGER.info("[P2P-DIAG] event=control_slow conn={} peer={} type={} rid={} elapsed_ms={} pending={} suppressed={}",
+                            connectionId, peerId, request.type(), msg.rid(), elapsed, pending.size(), skipped);
+                }
+                request.future().complete(msg);
                 return;
             }
         }
@@ -225,7 +272,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         if (requireHandshake && (environmentOnly
                 ? !ENVIRONMENT_READ_TYPES.contains(msg.type())
                 : peerId == null && !PRE_AUTH_TYPES.contains(msg.type()))) {
-            LOGGER.warn("未握手连接 {} 发来 {}，已拒绝", remoteAddress(), msg.type());
+            LOGGER.warn("[P2P-DIAG] event=control_rejected conn={} type={} environment_only={}", connectionId, msg.type(), environmentOnly);
             JsonObject err = new JsonObject();
             err.addProperty("code", "not_authenticated");
             err.addProperty("message", "须先完成 HELLO 握手: " + msg.type());
@@ -236,7 +283,10 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         // 4. 按类型分发；处理器异常不得打崩事件循环（记日志继续服务其他帧）
         MessageHandler handler = handlers.get(msg.type());
         if (handler == null) {
-            LOGGER.warn("消息类型 {} 无处理器（来自 {}）", msg.type(), remoteAddress());
+            long skipped = errorLog.sample();
+            if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=control_unhandled conn={} peer={} type={} rid={} code={} suppressed={}",
+                    connectionId, peerId, msg.type(), msg.hasRid() ? msg.rid() : null,
+                    msg.type() == MessageType.ERROR ? errorCode(msg.json()) : "no_handler", skipped);
             // 带 _rid 说明对端在 request() 等待：回 ERROR 让它快速失败。
             // 但**绝不对 ERROR 帧回 ERROR**：迟到的应答（对端请求已超时、pending 已移除）
             // 会带着一个本地不认识的 _rid 落进这条分支，若再回一条 ERROR，对端同样
@@ -253,15 +303,20 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         try {
             handler.handle(this, msg);
         } catch (Exception e) {
-            LOGGER.error("处理消息 {} 时异常（来自 {}）", msg.type(), remoteAddress(), e);
+            LOGGER.error("[P2P-DIAG] event=control_handler_failed conn={} peer={} type={} rid={}",
+                    connectionId, peerId, msg.type(), msg.hasRid() ? msg.rid() : null, e);
         }
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        if (!requireHandshake || peerId != null || environmentOnly || !pending.isEmpty()) {
+            LOGGER.info("[P2P-DIAG] event=control_closed conn={} side={} peer={} reason={} last_rx={} pending={} lifetime_ms={}",
+                    connectionId, requireHandshake ? "accept" : "dial", peerId, closeReason, lastReceived, pending.size(), elapsedMillis(started));
+        }
         // 在途请求全部以断连异常完成（不能让调用方等到超时）
         IOException closed = new IOException("连接已断开: " + remoteAddress());
-        pending.values().forEach(f -> f.completeExceptionally(closed));
+        pending.values().forEach(request -> request.future().completeExceptionally(closed));
         pending.clear();
         for (Consumer<ControlConnection> listener : disconnectListeners) {
             try {
@@ -281,8 +336,8 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
                 send(ControlMessage.of(MessageType.PING));
             } else if (idle.state() == IdleState.READER_IDLE) {
                 // 读空闲达到心跳超时：判定连接死亡
-                LOGGER.warn("连接 {} 心跳超时（{}s 无入站），断开", remoteAddress(),
-                        Protocol.HEARTBEAT_TIMEOUT_SECONDS);
+                closeReason = "heartbeat_timeout";
+                LOGGER.warn("[P2P-DIAG] event=control_idle conn={} peer={} timeout_s={}", connectionId, peerId, Protocol.HEARTBEAT_TIMEOUT_SECONDS);
                 ctx.close();
             }
             return;
@@ -293,7 +348,9 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         // 入站数据不可信：解码/处理异常记日志并断开，不向上抛
-        LOGGER.warn("连接 {} 异常，断开: {}", remoteAddress(), cause.toString());
+        closeReason = "exception";
+        LOGGER.warn("[P2P-DIAG] event=control_exception conn={} peer={} cause={}", connectionId, peerId, cause.getClass().getName());
+        LOGGER.debug("控制连接异常详情 conn={}", connectionId, cause);
         ctx.close();
     }
 }

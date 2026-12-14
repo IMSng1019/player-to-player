@@ -3,6 +3,8 @@ package imsng.player_to_player.p2p;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -14,6 +16,7 @@ import java.util.function.IntSupplier;
  * 只在本机 MC 连入后创建远端 LAN socket，保留完整原版握手/模组登录生命周期。
  */
 public final class PreparedTunnel implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/prepared");
     public static final long LEASE_SECONDS = 360;
     private final ReliableChannel channel;
     private final String id;
@@ -35,7 +38,7 @@ public final class PreparedTunnel implements AutoCloseable {
         String id = transactionId != null ? transactionId : UUID.randomUUID().toString();
         try {
             TcpTunnel.writeHeader(channel, message("tunnel_prepare", id).toString());
-            require(readBounded(channel, 15), "ready", id);
+            require(TcpTunnel.readHeader(channel, 15), "ready", id);
             return new PreparedTunnel(channel, id, "prepared:" + id);
         } catch (IOException | RuntimeException error) {
             channel.abort();
@@ -51,7 +54,7 @@ public final class PreparedTunnel implements AutoCloseable {
         try {
             listener = TcpTunnel.listenPrepared(channel, label, () -> {
                 TcpTunnel.writeHeader(channel, message("activate", id).toString());
-                require(readBounded(channel, 15), "active", id);
+                require(TcpTunnel.readHeader(channel, 15), "active", id);
             });
             return listener.port();
         } catch (IOException | RuntimeException error) {
@@ -84,18 +87,35 @@ public final class PreparedTunnel implements AutoCloseable {
     public static void accept(ReliableChannel channel, JsonObject header, IntSupplier port,
                               Runnable terminated, TcpTunnel.SocketAuthorization authorization) {
         boolean handedOff = false;
+        UUID tx = null;
+        String phase = "validate";
+        long started = System.nanoTime();
         try {
             String id = JsonUtil.getString(header, "transactionId", "");
-            UUID.fromString(id);
+            tx = UUID.fromString(id);
+            phase = "host_ready";
             if (port.getAsInt() <= 0) throw new IOException("宿主 LAN 未就绪");
             TcpTunnel.writeHeader(channel, message("ready", id).toString());
-            require(readBounded(channel, LEASE_SECONDS), "activate", id);
+            LOGGER.info("[P2P-DIAG] event=tunnel_prepared session={} tx={}", channel.diagnosticSession(), tx);
+            phase = "wait_activate";
+            require(TcpTunnel.readHeader(channel, LEASE_SECONDS), "activate", id);
+            phase = "host_recheck";
             int currentPort = port.getAsInt();
             if (currentPort <= 0) throw new IOException("宿主已停止接待");
+            phase = "bridge";
             TcpTunnel.activateAndBridge(channel, currentPort, "prepared:" + id,
                     message("active", id).toString(), terminated, authorization);
             handedOff = true;
         } catch (Exception error) {
+            // 调用方取消准备也会发来 FIN，此时读到 EOF 是正常释放，不应误报游戏掉线。
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (error instanceof java.io.EOFException && phase.equals("wait_activate")) {
+                LOGGER.info("[P2P-DIAG] event=tunnel_cancelled session={} tx={} elapsed_ms={}",
+                        channel.diagnosticSession(), tx, elapsed);
+            } else {
+                LOGGER.warn("[P2P-DIAG] event=tunnel_failed session={} tx={} phase={} elapsed_ms={} error={}",
+                        channel.diagnosticSession(), tx, phase, elapsed, error.getClass().getSimpleName());
+            }
             channel.abort();
         } finally {
             if (!handedOff) TcpTunnel.Terminations.run(terminated);
@@ -116,9 +136,4 @@ public final class PreparedTunnel implements AutoCloseable {
             throw new IOException("预建隧道确认与事务不匹配");
     }
 
-    private static String readBounded(ReliableChannel channel, long seconds) throws IOException {
-        ScheduledFuture<?> timeout = ThreadPools.scheduler().schedule(channel::abort, seconds, TimeUnit.SECONDS);
-        try { return TcpTunnel.readHeader(channel); }
-        finally { timeout.cancel(false); }
-    }
 }

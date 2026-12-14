@@ -69,6 +69,7 @@ final class PrimaryExitHandoff {
     void prepare(ExitManifest manifest) {
         if (!manifest.clientId().equals(groups.primaryOf(manifest.groupId()))) return;
         reserve(manifest);
+        long started = System.nanoTime();
         List<Waiting> waiting = new ArrayList<>();
         for (UUID member : manifest.playerIds()) {
             if (member.equals(manifest.clientId()) || !manifest.groupId().equals(groups.groupOf(member))) continue;
@@ -82,6 +83,11 @@ final class PrimaryExitHandoff {
             waiting.add(new Waiting(member, connection,
                     connection.request(ControlMessage.of(MessageType.SPLIT_PREPARE, pause))));
         }
+        if (!waiting.isEmpty()) {
+            LOGGER.info("[P2P-DIAG] event=handoff_wait tx={} group={} requested={}",
+                    manifest.shutdownId(), manifest.groupId(), waiting.size());
+        }
+        int confirmed = 0;
         for (Waiting item : waiting) {
             try {
                 ControlMessage response = item.reply().join();
@@ -91,6 +97,7 @@ final class PrimaryExitHandoff {
                         || !manifest.groupId().toString().equals(JsonUtil.getString(response.json(), "groupId", ""))) {
                     throw new IllegalStateException("成员尚未确认退出等待屏障: " + item.member());
                 }
+                confirmed++;
             } catch (RuntimeException failure) {
                 // 明确退出/已换组者不需要接管；仍在线的同组成员缺少 ACK 则不得停服。
                 // 外层 EXIT_BEGIN 保留 durable pending，下一次 BEGIN 重放将安全地重新询问。
@@ -106,7 +113,11 @@ final class PrimaryExitHandoff {
                 throw new IllegalStateException("成员控制会话已替换，必须重新确认等待屏障");
             }
         }
-        LOGGER.info("主客户端退出成员等待已确认: shutdownId={} members={}", manifest.shutdownId(), waiting.size());
+        // 等待中掉线或换组者不再需要接管，不能把等待名单长度误记成 ACK 数。
+        if (!waiting.isEmpty()) {
+            LOGGER.info("[P2P-DIAG] event=handoff_ready tx={} group={} requested={} confirmed={} wait_ms={}",
+                    manifest.shutdownId(), manifest.groupId(), waiting.size(), confirmed, (System.nanoTime() - started) / 1_000_000);
+        }
     }
 
     boolean isExiting(UUID group) { return group != null && exitingGroups.containsKey(group); }
@@ -162,6 +173,9 @@ final class PrimaryExitHandoff {
                         }
                         state.newPrimary = successor;
                         state.members = Set.copyOf(remaining);
+                        LOGGER.info("[P2P-DIAG] event=handoff_elected tx={} group={} primary={} members={} election={}",
+                                manifest.shutdownId(), manifest.groupId(), successor, remaining.size(),
+                                election == null ? "uuid" : election.memoryRelaxed() ? "relaxed" : "score");
                         for (UUID member : remaining) players.updateGroupRole(member, successor,
                                 member.equals(successor) ? "primary" : "secondary");
                     }
@@ -197,9 +211,12 @@ final class PrimaryExitHandoff {
                 role.addProperty("splitId", manifest.shutdownId().toString());
                 connection.send(ControlMessage.of(MessageType.ROLE_ASSIGN, role));
                 state.primarySent = true;
-                LOGGER.info("主客户端退出后已指派接管: shutdownId={} newPrimary={} members={}",
-                        manifest.shutdownId(), successor, state.members.size());
+                LOGGER.info("[P2P-DIAG] event=handoff_assigned tx={} group={} primary={} members={} 主客户端退出后已指派接管",
+                        manifest.shutdownId(), manifest.groupId(), successor, state.members.size());
             }
+        } else if (successor != null) {
+            LOGGER.warn("[P2P-DIAG] event=handoff_skipped tx={} group={} primary={} cause=successor_changed",
+                    manifest.shutdownId(), manifest.groupId(), successor);
         }
     }
 }

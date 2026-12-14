@@ -107,7 +107,7 @@ public final class NatDetector {
                 continue;
             }
             StunClient.query(socket, server).ifPresent(mapped -> {
-                LOGGER.debug("STUN {} 观测映射: {}", entry[0], mapped);
+                LOGGER.debug("STUN {} 已观测到映射", entry[0]);
                 observations.add(mapped);
             });
         }
@@ -115,15 +115,15 @@ public final class NatDetector {
         if (observations.isEmpty()) {
             // 所有服务器都无响应：UDP 出站被阻断（或所有服务器恰好都挂了，保守判死）
             socket.close();
-            LOGGER.info("NAT 探测: 无任何 STUN 响应，判定 UDP_BLOCKED");
+            LOGGER.info("[P2P-DIAG] event=nat_probe type=UDP_BLOCKED replies=0");
             return new NatInfo(NatType.UDP_BLOCKED, "", 0, localPort);
         }
 
         NatType type = classify(observations, localPort);
         InetSocketAddress first = observations.get(0);
         NatInfo info = new NatInfo(type, first.getAddress().getHostAddress(), first.getPort(), localPort);
-        LOGGER.info("NAT 探测完成: type={}, public={}:{}, localPort={}",
-                type, info.publicIp(), info.publicPort(), localPort);
+        LOGGER.info("[P2P-DIAG] event=nat_probe type={} replies={} port_preserved={}",
+                type, observations.size(), info.publicPort() == localPort);
 
         // 寄存 socket 供打洞复用；替换掉上一次探测遗留的 socket（若有）
         DatagramSocket previous = PROBE_SOCKET.getAndSet(socket);

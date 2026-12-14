@@ -1,5 +1,7 @@
 package imsng.player_to_player.env;
 
+import imsng.player_to_player.Player_to_player;
+import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.util.Sha256;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
@@ -19,6 +21,31 @@ public final class FabricRuntimeMods {
     public record Captured(Map<String, ClientEnvironmentCompatibility.LoadedMod> mods,
                            Map<String, Path> clientOnlyJars) { }
     private FabricRuntimeMods() { }
+
+    /**
+     * 测试包可能共用 mod_version。只在本进程初始化时读一次自己的发行包，
+     * 便于核对多端实际加载的构建。开发目录没有单一 JAR，诊断失败也不能影响启动。
+     */
+    public static void logStartup(String mode) {
+        String version = "unknown";
+        String digest = "unavailable";
+        try {
+            FabricLoader loader = FabricLoader.getInstance();
+            for (ModContainer mod : loader.getAllMods()) {
+                if (!Player_to_player.MOD_ID.equals(mod.getMetadata().getId())) continue;
+                version = mod.getMetadata().getVersion().getFriendlyString();
+                Path file = source(mod);
+                if (file != null && Files.isRegularFile(file)) digest = Sha256.hexOfFile(file);
+                else if (loader.isDevelopmentEnvironment()) digest = "development";
+                break;
+            }
+        } catch (IOException | RuntimeException error) {
+            LOGGER.debug("无法取得当前模组构建摘要", error);
+        }
+        LOGGER.info("[P2P-DIAG] event=startup mode={} pid={} version={} protocol={} jar_sha256={} java={} max_heap_mib={}",
+                mode, ProcessHandle.current().pid(), version, Protocol.VERSION, digest,
+                Runtime.version(), Runtime.getRuntime().maxMemory() >> 20);
+    }
 
     public static Captured capture() throws IOException {
         FabricLoader loader = FabricLoader.getInstance();

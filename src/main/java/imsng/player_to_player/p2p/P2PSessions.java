@@ -15,7 +15,6 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
-import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.util.List;
@@ -23,6 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -118,6 +118,7 @@ public final class P2PSessions {
         addListener(listener);
         String sessionId = null;
         boolean transferred = false;
+        long started = System.nanoTime();
         try {
             JsonObject request = new JsonObject();
             request.addProperty("targetClientId", peer.toString());
@@ -132,6 +133,12 @@ public final class P2PSessions {
             P2PTransport transport = pending.take();
             transferred = true;
             return transport;
+        } catch (Exception failure) {
+            // 区分中心未分配撮合号和已获分配却未等到可用传输；不记录可能含地址的异常原文。
+            LOGGER.warn("[P2P-DIAG] event=connect_failed peer={} session={} phase={} elapsed_ms={} error={}",
+                    peer, sessionId, sessionId == null ? "broker" : "transport",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), failure.getClass().getSimpleName());
+            throw failure;
         } finally {
             removeListener(listener);
             if (!transferred) {
@@ -195,11 +202,14 @@ public final class P2PSessions {
         long now = System.nanoTime();
         CANCELLED.entrySet().removeIf(e -> now - e.getValue() > 120_000_000_000L);
         if (CANCELLED.containsKey(sessionId)) {
+            LOGGER.info("[P2P-DIAG] event=transport_discarded session={} reason=cancelled", parseUuid(sessionId));
             transport.close();
             return;
         }
         P2PTransport previous = SESSIONS.put(sessionId, transport);
         if (previous != null && previous != transport) {
+            LOGGER.warn("[P2P-DIAG] event=transport_replaced session={} previous={} current={}",
+                    parseUuid(sessionId), previous.getClass().getSimpleName(), transport.getClass().getSimpleName());
             previous.close(); // 同会话被替换：旧传输关闭防泄漏
         }
     }
@@ -282,7 +292,8 @@ public final class P2PSessions {
             return; // 连 sessionId 都没有，无法回报，只能丢弃
         }
         if (peerIp.isEmpty() || peerPort <= 0 || peerPort > 0xFFFF) {
-            LOGGER.warn("会话 {} 对端 endpoint 非法: {}:{}", sessionId, peerIp, peerPort);
+            LOGGER.warn("[P2P-DIAG] event=punch_skipped session={} peer={} reason=invalid_endpoint",
+                    parseUuid(sessionId), peerClientId);
             reportResult(serverConn, sessionId, false);
             return;
         }
@@ -307,8 +318,8 @@ public final class P2PSessions {
         NatInfo localNat = NodeContext.get().natInfo();
         NatType localType = localNat != null ? localNat.type() : NatType.UNKNOWN;
         if (!localType.punchLikely(peerNat)) {
-            LOGGER.info("会话 {} NAT 预判打洞无望（本机 {} / 对端 {}），直接回报失败",
-                    sessionId, localType, peerNat);
+            LOGGER.info("[P2P-DIAG] event=punch_skipped session={} peer={} reason=nat local_nat={} peer_nat={}",
+                    parseUuid(sessionId), peerClientId, localType, peerNat);
             reportResult(serverConn, sessionId, false);
             return;
         }
@@ -316,6 +327,7 @@ public final class P2PSessions {
         // 打洞是阻塞流程（最长约 5 秒），转入 IO 线程执行
         final NatType peerNatFinal = peerNat;
         long generation = GENERATION.get();
+        long started = System.nanoTime();
         ThreadPools.io().execute(() -> {
             boolean success = false;
             DatagramSocket socket = null;
@@ -334,14 +346,11 @@ public final class P2PSessions {
                 success = true;
                 // 会话就绪通知：组宿主/加入器/合并端据此启动隧道或预同步（Phase 2/3）
                 fireSessionReady(sessionId, peerClientId, channel, initiator);
-            } catch (UnknownHostException e) {
-                LOGGER.warn("会话 {} 对端地址解析失败: {}", sessionId, peerIp);
-            } catch (SocketException e) {
-                LOGGER.warn("会话 {} 创建打洞 socket 失败: {}", sessionId, e.toString());
             } catch (Exception e) {
                 // 打洞超时/密钥协商失败等：失败属打洞常态（对端 NAT 严格），info 级即可
-                LOGGER.info("会话 {} 打洞失败（本机 {} / 对端 {}）: {}",
-                        sessionId, localType, peerNatFinal, e.toString());
+                LOGGER.info("[P2P-DIAG] event=punch_failed session={} peer={} local_nat={} peer_nat={} elapsed_ms={} error={}",
+                        parseUuid(sessionId), peerClientId, localType, peerNatFinal,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), e.getClass().getSimpleName());
             } finally {
                 if (!success && socket != null) {
                     socket.close(); // 失败路径回收 socket；成功后归通道管理
@@ -398,6 +407,7 @@ public final class P2PSessions {
         if (!relayAddress.isEmpty() && relayPort > 0 && relayPort <= 0xFFFF) {
             RelayConnector.configure(relayAddress, relayPort); // 服务端指示的端点优先
         }
+        long started = System.nanoTime();
         ThreadPools.io().execute(() -> {
             try {
                 ControlConnection relayConn = RelayConnector.getOrConnect();
@@ -409,9 +419,15 @@ public final class P2PSessions {
                 }
                 put(sessionId, transport);
                 fireSessionReady(sessionId, peerClientId, transport, initiator);
-                LOGGER.info("会话 {} 已降级为中转传输 (对端 {})", sessionId, peerClientId);
+                if (transport.isOpen()) {
+                    LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} elapsed_ms={}",
+                            transport.diagnosticSession(), peerClientId, initiator,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                }
             } catch (Exception e) {
-                LOGGER.warn("会话 {} 中转降级失败: {}", sessionId, e.toString());
+                LOGGER.warn("[P2P-DIAG] event=relay_failed session={} peer={} elapsed_ms={} error={}",
+                        parseUuid(sessionId), peerClientId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                        e.getClass().getSimpleName());
             }
         });
     }
@@ -463,14 +479,14 @@ public final class P2PSessions {
         json.addProperty("fingerprint", fingerprint);
         try {
             serverConn.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, json));
-            LOGGER.info("已上报 P2P 公钥指纹: {}", fingerprint);
+            LOGGER.debug("已上报 P2P 公钥指纹");
         } catch (Exception e) {
             LOGGER.warn("P2P 公钥指纹上报失败（服务端将按需索要）", e);
         }
     }
 
     /** 防御性 UUID 解析：null / 格式非法返回 null 而非抛异常。 */
-    private static UUID parseUuid(String raw) {
+    static UUID parseUuid(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }

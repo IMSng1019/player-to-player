@@ -14,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 /**
  * TCP ↔ 可靠 P2P 流 的双向隧道桥（Phase 2，规范"副客户端经 P2P 隧道加入主客户端"）。
@@ -90,7 +91,7 @@ public final class TcpTunnel {
 
     /** 准备握手的阻塞读取有总期限，不能永久占住接待资源。 */
     public static String readHeader(ReliableChannel channel, long timeoutSeconds) throws IOException {
-        var timeout = ThreadPools.scheduler().schedule(channel::abort, timeoutSeconds,
+        var timeout = ThreadPools.scheduler().schedule(() -> channel.abort("header_timeout"), timeoutSeconds,
                 java.util.concurrent.TimeUnit.SECONDS);
         try { return readHeader(channel); }
         finally { timeout.cancel(false); }
@@ -136,7 +137,8 @@ public final class TcpTunnel {
                 authorization.authorize(socket);
                 startPumps(channel, socket, label, onTerminated);
             } catch (IOException e) {
-                LOGGER.warn("隧道 {} 连接本机端口 {} 失败: {}", label, port, e.toString());
+                LOGGER.warn("[P2P-DIAG] event=tunnel_failed session={} phase=local_connect error={}",
+                        channel.diagnosticSession(), e.getClass().getSimpleName());
                 closeQuietly(channel, socket);
                 Terminations.run(onTerminated);
             }
@@ -185,7 +187,13 @@ public final class TcpTunnel {
                 activation.run();
                 startPumps(channel, socket, label);
             } catch (IOException e) {
-                LOGGER.warn("隧道 {} 等待本机 MC 客户端连入失败: {}", label, e.toString());
+                if (server.isClosed()) {
+                    LOGGER.info("[P2P-DIAG] event=tunnel_cancelled session={} phase=local_accept", channel.diagnosticSession());
+                } else {
+                    LOGGER.warn("[P2P-DIAG] event=tunnel_failed session={} phase={} error={}",
+                            channel.diagnosticSession(), socket == null ? "local_accept" : "activate",
+                            e.getClass().getSimpleName());
+                }
                 closeQuietly(channel, socket);
             } finally {
                 // 只服务一条连接：接受成功与否都不再需要监听口
@@ -195,7 +203,7 @@ public final class TcpTunnel {
                 }
             }
         });
-        LOGGER.info("隧道 {} 已在 127.0.0.1:{} 监听本机 MC 客户端", label, port);
+        LOGGER.debug("隧道 {} 已在本机监听，端口 {}", label, port);
         return new Listener(server, channel);
     }
 
@@ -231,31 +239,34 @@ public final class TcpTunnel {
     private static void startPumps(ReliableChannel channel, Socket socket, String label,
                                    Runnable onTerminated) {
         AtomicBoolean closed = new AtomicBoolean(false);
-        Runnable teardown = () -> {
+        long started = System.nanoTime();
+        // 只记录最先结束的一侧。随后关闭另一侧导致的 SocketException 不应覆盖首因。
+        BiConsumer<String, String> teardown = (direction, reason) -> {
             if (closed.compareAndSet(false, true)) {
+                LOGGER.info("[P2P-DIAG] event=tunnel_end session={} direction={} reason={} elapsed_ms={}",
+                        channel.diagnosticSession(), direction, reason, (System.nanoTime() - started) / 1_000_000);
                 closeQuietly(channel, socket);
-                LOGGER.info("隧道 {} 已拆除", label);
                 Terminations.run(onTerminated);
             }
         };
         try {
             InputStream socketIn = socket.getInputStream();
             OutputStream socketOut = socket.getOutputStream();
+            LOGGER.info("[P2P-DIAG] event=tunnel_open session={}", channel.diagnosticSession());
             ThreadPools.startBlocking("tunnel-pump", () -> pump(socketIn, channel.outputStream(),
-                    label + " tcp→p2p", teardown, null));
+                    "tcp_to_p2p", teardown, null));
             ThreadPools.startBlocking("tunnel-pump", () -> pump(channel.inputStream(), socketOut,
-                    label + " p2p→tcp", teardown, socket));
-            LOGGER.info("隧道 {} 已建立（{} ↔ 可靠通道）", label, socket.getRemoteSocketAddress());
+                    "p2p_to_tcp", teardown, socket));
         } catch (IOException e) {
-            LOGGER.warn("隧道 {} 泵启动失败: {}", label, e.toString());
-            teardown.run();
+            teardown.accept("setup", e.getClass().getSimpleName());
         }
     }
 
     /** 单向字节泵（专用阻塞线程）：EOF/异常触发整体拆除。 */
-    private static void pump(InputStream in, OutputStream out, String label, Runnable teardown,
+    private static void pump(InputStream in, OutputStream out, String direction, BiConsumer<String, String> teardown,
                              Socket tcpDestination) {
         byte[] buffer = new byte[PUMP_BUFFER_BYTES];
+        String reason = "unexpected_exit";
         try {
             int n;
             while ((n = in.read(buffer)) >= 0) {
@@ -268,11 +279,11 @@ public final class TcpTunnel {
             // 只半关闭这个写方向；反向 FIN 及在途帧仍由 teardown 中的可靠通道确认和重传。
             // 分离时对端可能已经离线，若先等反向 FIN 确认，原组会白白冻结整个等待窗口。
             if (tcpDestination != null) tcpDestination.shutdownOutput();
-            LOGGER.debug("泵 {} 读到 EOF，正常结束", label);
+            reason = "eof";
         } catch (IOException e) {
-            LOGGER.debug("泵 {} 终止: {}", label, e.toString());
+            reason = e.getClass().getSimpleName();
         } finally {
-            teardown.run();
+            teardown.accept(direction, reason);
         }
     }
 

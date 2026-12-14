@@ -11,8 +11,11 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class PendingGroupRedirects {
     static final class Entry {
+        // 每一轮独立计时。组 UUID 可能复用，不能按组累计到上轮交接的等待时间。
+        private final long registeredNanos = System.nanoTime();
         private final Set<UUID> members;
         private Entry(Set<UUID> members) { this.members = Set.copyOf(members); }
+        long waitedMillis() { return (System.nanoTime() - registeredNanos) / 1_000_000; }
         Set<UUID> members() { return members; }
         Set<UUID> currentMembers(UUID group, java.util.function.Function<UUID, UUID> groupOf) {
             // READY/超时到达时原成员可能已退出、重新连接或迁入另一组；旧通知不能

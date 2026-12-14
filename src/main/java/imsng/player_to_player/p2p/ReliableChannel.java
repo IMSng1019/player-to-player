@@ -1,5 +1,6 @@
 package imsng.player_to_player.p2p;
 
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,10 +11,12 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 可靠有序字节流（ARQ），运行在 {@link P2PTransport} 之上（Phase 2，DESIGN.md 第 7 节）。
@@ -79,6 +82,12 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
 
     private final P2PTransport transport;
     private final String label;
+    /** 只在发生重传时累计帧数，不在正常数据/ACK 热路径取时间或逐包写日志。 */
+    private final long started = System.nanoTime();
+    private final DiagnosticThrottle stalls = new DiagnosticThrottle(30);
+    private final AtomicLong fastRetries = new AtomicLong();
+    private final AtomicLong timeoutRetries = new AtomicLong();
+    private final UUID session;
 
     // ------------------------------------------------------------ 发送侧状态
     /** 发送侧锁：窗口推进用 wait/notify。 */
@@ -131,11 +140,19 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     public ReliableChannel(P2PTransport transport, String label) {
         this.transport = transport;
         this.label = label;
+        this.session = transport.diagnosticSession();
         transport.setReceiver(this::onFrame);
         // 每次调度只处理一小批，不等待确认或休眠。
         this.retransmitTask = ThreadPools.scheduler().scheduleWithFixedDelay(
                 this::checkRetransmit, RTO_CHECK_MILLIS, RTO_CHECK_MILLIS, TimeUnit.MILLISECONDS);
+        // 只有发起端在建立通道时就已知道事务号，接待端会在隧道头验证后记录该号。
+        UUID tx = label != null && (label.startsWith("join:") || label.startsWith("merge:"))
+                ? P2PSessions.parseUuid(label.substring(label.indexOf(':') + 1)) : null;
+        LOGGER.info("[P2P-DIAG] event=channel_open session={} tx={} transport={}",
+                session, tx, transport.getClass().getSimpleName());
     }
+
+    UUID diagnosticSession() { return session; }
 
     /** 有序可靠输入流（单读者；对端 FIN 且读尽后返回 -1）。 */
     public InputStream inputStream() {
@@ -154,7 +171,12 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
 
     /** 取消准备/超时用的立即关闭，不在渲染线程或调度线程等待 FIN 确认。 */
     public void abort() {
-        closeOnError(new IOException("会话已取消或超过准备期限"));
+        abort("abort");
+    }
+
+    /** 区分握手超时和正常撤销，原因只能由包内调用点给出固定短码。 */
+    void abort(String reason) {
+        closeOnError(new IOException("会话已取消或超过准备期限"), reason);
     }
 
     /**
@@ -166,6 +188,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
         if (!open.compareAndSet(true, false)) {
             return;
         }
+        int tailRetries = 0;
         try {
             synchronized (sendLock) {
                 if (!finSent && transport.isOpen()) {
@@ -184,7 +207,10 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
                     long now = System.nanoTime();
                     if (now >= retransmitAt) {
                         var oldest = unacked.firstEntry();
-                        if (oldest != null) transport.send(oldest.getValue());
+                        if (oldest != null) {
+                            tailRetries++;
+                            transport.send(oldest.getValue());
+                        }
                         retransmitAt = now + TimeUnit.MILLISECONDS.toNanos(RTO_INITIAL_MILLIS);
                     }
                     sendLock.wait(Math.max(1, Math.min(RTO_CHECK_MILLIS,
@@ -197,19 +223,35 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             retransmitTask.cancel(false);
             transport.close();
             wakeAll();
-            LOGGER.info("可靠通道关闭: {}", label);
+            logClosed(unacked.isEmpty() ? "drained" : "unconfirmed", tailRetries);
         }
     }
 
     /** 底层死亡/致命错误时的关闭：读写方以 IOException 感知。 */
-    private void closeOnError(IOException cause) {
+    private void closeOnError(IOException cause, String result) {
         deathCause = cause;
         if (open.compareAndSet(true, false)) {
             retransmitTask.cancel(false);
             transport.close();
-            LOGGER.warn("可靠通道异常关闭: {} — {}", label, cause.toString());
+            logClosed(result, 0);
         }
         wakeAll();
+    }
+
+    /** 只在关闭或测试取样时读取计数，窗口与重传线程继续独立运行。 */
+    record RetrySnapshot(long fast, long timeout, int pending) { }
+
+    RetrySnapshot retrySnapshot() {
+        return new RetrySnapshot(fastRetries.get(), timeoutRetries.get(), unacked.size());
+    }
+
+    private void logClosed(String result, int tailRetries) {
+        // 关闭前的 FIN 也占一帧。pending 仅表示未获确认，不能据此断定业务数据丢失。
+        RetrySnapshot snapshot = retrySnapshot();
+        LOGGER.info("[P2P-DIAG] event=channel_close session={} result={} elapsed_ms={} fast_retries={} "
+                        + "timeout_retries={} tail_retries={} pending={}",
+                session, result, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                snapshot.fast(), snapshot.timeout(), tailRetries, snapshot.pending());
     }
 
     /** 唤醒所有等待中的读/写线程。 */
@@ -262,6 +304,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     /** 重传检查（scheduler 线程）：无进展时按指数退避试探，恢复后逐批追赶积压。 */
     private void checkRetransmit() {
         int first, end;
+        long timeout = 0;
         synchronized (sendLock) {
             if (!open.get() || unacked.isEmpty()) return;
             long now = System.currentTimeMillis();
@@ -271,6 +314,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             if (!resume) {
                 if (now - lastProgressAt < rtoMillis) return;
                 recoveryEnd = nextSeq;
+                timeout = rtoMillis;
                 rtoMillis = Math.min(rtoMillis * 2, RTO_MAX_MILLIS);
             }
             first = sendBase;
@@ -280,7 +324,18 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
         }
         for (int seq = first; seq < end && open.get(); seq++) {
             byte[] frame = unacked.get(seq);
-            if (frame != null) transport.send(frame);
+            if (frame != null) {
+                timeoutRetries.incrementAndGet();
+                transport.send(frame);
+            }
+        }
+        // 单次超时通常只需补包；连续超时才提示。先完成重传并释放窗口锁，再做限频与日志输出。
+        if (timeout > RTO_INITIAL_MILLIS) {
+            long skipped = stalls.sample();
+            if (skipped >= 0) {
+                LOGGER.warn("[P2P-DIAG] event=channel_stall session={} first_unacked={} timeout_ms={} transport_open={} suppressed={}",
+                        session, first, timeout, transport.isOpen(), skipped);
+            }
         }
         LOGGER.debug("通道 {} 补发区间 [{}, {})", label, first, end);
     }
@@ -306,7 +361,10 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             retry = unacked.get(sendBase);
             lastProgressAt = System.currentTimeMillis();
         }
-        if (retry != null) transport.send(retry);
+        if (retry != null) {
+            fastRetries.incrementAndGet();
+            transport.send(retry);
+        }
     }
 
     // ---------------------------------------------------------------- 接收侧
@@ -398,7 +456,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
                     : new IOException("可靠通道已关闭: " + label);
         }
         if (!transport.isOpen()) {
-            closeOnError(new IOException("底层传输已关闭"));
+            closeOnError(new IOException("底层传输已关闭"), "transport_closed");
             throw new IOException("底层传输已关闭: " + label);
         }
     }

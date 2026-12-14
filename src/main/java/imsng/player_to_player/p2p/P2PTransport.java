@@ -16,6 +16,9 @@ import java.util.function.Consumer;
  */
 public interface P2PTransport {
 
+    /** 仅供日志关联撮合与游戏事务。测试传输及旧实现没有撮合号，允许返回 null。 */
+    default java.util.UUID diagnosticSession() { return null; }
+
     /**
      * 发送一块数据到对端（fire-and-forget；UDP 实现不保证到达与有序，
      * 可靠性由上层协议按需实现）。

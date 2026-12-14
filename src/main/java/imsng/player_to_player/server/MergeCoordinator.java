@@ -87,6 +87,9 @@ public final class MergeCoordinator {
     /** 一次合并会话（groupA = 发起方组，groupB = 目标组；newPrimary 由算力分配决出）。 */
     private static final class MergeSession {
         final UUID mergeId = UUID.randomUUID();
+        // 中心服从创建计划到提交、排空各阶段的累计用时，不能当成旧主冻结 tick 的时长。
+        final long startedNanos = System.nanoTime();
+        long elapsedMillis() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos); }
         final UUID groupA;
         final UUID groupB;
         final UUID newPrimary;
@@ -216,6 +219,8 @@ public final class MergeCoordinator {
         PendingGroupRedirects.Entry pending = pendingRedirects.register(newGroup, followers);
         ThreadPools.scheduler().schedule(() -> failPendingRedirects(newGroup, pending),
                 REDIRECT_FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        LOGGER.info("[P2P-DIAG] event=redirect_wait group={} queued={} timeout_s={}",
+                newGroup, followers.size(), REDIRECT_FLUSH_TIMEOUT_SECONDS);
     }
 
     /**
@@ -411,7 +416,7 @@ public final class MergeCoordinator {
 
         // 超时兜底：到点仍未 switched → 双方 MERGE_ABORT，A 继续运行
         session.timeoutTask = ThreadPools.scheduler().schedule(
-                () -> abort(session, "合并超时（" + MERGE_TIMEOUT_SECONDS + "s）"),
+                () -> abort(session, "合并超时（" + MERGE_TIMEOUT_SECONDS + "s）", false, "timeout"),
                 MERGE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
         // 所有需要重定向的成员在旧世界仍运行时准备隧道；B 原组副客户端继续使用原连接。
@@ -426,10 +431,10 @@ public final class MergeCoordinator {
             }
             recipient.send(ControlMessage.of(MessageType.MERGE_PLAN, plan.deepCopy()));
         }
-        LOGGER.info("合并计划已下发: mergeId={} 组 {} + 组 {} → 新主 {}（让出方 {}；"
-                        + "全成员选举胜者 {}，候选 {} 人）申请格={} 阻塞格={} 累计={}",
-                session.mergeId, requesterGroup, targetGroup, newPrimary, oldPrimary,
-                elected, candidates.size(), session.initialContact.requested().asString(),
+        LOGGER.info("[P2P-DIAG] event=merge_plan tx={} group={} target={} primary={} source={} "
+                        + "elected={} candidates={} preparing={} requested={} blocker={} 合并计划已下发 累计={}",
+                session.mergeId, requesterGroup, targetGroup, newPrimary, oldPrimary, elected,
+                candidates.size(), session.preparingMembers.size(), session.initialContact.requested().asString(),
                 session.initialContact.blocker().asString(), contactStats());
     }
 
@@ -530,9 +535,11 @@ public final class MergeCoordinator {
                 if (reporter.equals(session.oldPrimary) && session.drainSent) {
                     cancelTimeout(session);
                     sessions.remove(session.mergeId);
+                    LOGGER.info("[P2P-DIAG] event=merge_drained tx={} group={} total_ms={}",
+                            mergeId, session.newPrimary, session.elapsedMillis());
                 } else {
                     session.awaitingRedirects.remove(reporter);
-                    finishRedirects(session, false);
+                    finishRedirects(session, false, "source_offline");
                 }
             }
             return; // 提交后的迟到失败绝不能解冻旧写者
@@ -542,10 +549,17 @@ public final class MergeCoordinator {
             return;
         }
         boolean success = JsonUtil.getBoolean(msg.json(), "success", false);
-        LOGGER.info("合并进度: mergeId={} 回报方={} phase={} success={}",
-                mergeId, reporter, phase, success);
+        // 仅输出协议中的阶段名称；对端自由填写的 phase/detail 不应成为中心日志内容。
+        String reportedPhase = switch (phase) {
+            case "transport_ready", "contact_checked", "presync_started", "snapshot_done",
+                    "caught_up", "switched", "failed" -> phase;
+            default -> "unknown";
+        };
+        LOGGER.info("[P2P-DIAG] event=merge_progress tx={} peer={} phase={} success={} total_ms={}",
+                mergeId, reporter, reportedPhase, success, session.elapsedMillis());
         if (!success || "failed".equals(phase)) {
-            abort(session, "当事方回报失败: " + JsonUtil.getString(msg.json(), "detail", phase));
+            abort(session, "当事方回报失败: " + JsonUtil.getString(msg.json(), "detail", phase),
+                    false, "participant_failure");
             return;
         }
         if (("caught_up".equals(phase) || "switched".equals(phase)) && session.metadataTerm > 0
@@ -631,8 +645,9 @@ public final class MergeCoordinator {
         start.addProperty("mergeId", session.mergeId.toString());
         session.participants.get(session.newPrimary).send(ControlMessage.of(MessageType.MERGE_START, start.deepCopy()));
         session.participants.get(session.oldPrimary).send(ControlMessage.of(MessageType.MERGE_START, start));
-        LOGGER.info("合并 {} 启动预同步，申请格={} 阻塞格={} 累计={}", session.mergeId,
-                current.requested().asString(), current.blocker().asString(), contactStats());
+        LOGGER.info("[P2P-DIAG] event=merge_presync tx={} group={} requested={} blocker={} total_ms={} 启动预同步 累计={}",
+                session.mergeId, reporter, current.requested().asString(), current.blocker().asString(),
+                session.elapsedMillis(), contactStats());
     }
 
     /** 提交合并：组表合并 + 注册表整组迁移 + 玩家表刷新 + MERGE_COMMIT 广播。 */
@@ -729,19 +744,22 @@ public final class MergeCoordinator {
                 c.send(ControlMessage.of(MessageType.MERGE_COMMIT, message));
             }
         }
-        LOGGER.info("合并已提交: mergeId={} 新组 {}（{} 名成员，迁移 {} 个区块占用）累计={}",
+        LOGGER.info("[P2P-DIAG] event=merge_committed tx={} group={} members={} chunks={} "
+                        + "claims_only={} waiting_followers={} total_ms={} 合并已提交 累计={}",
                 session.mergeId, merged.groupId(), merged.members().size(),
-                inheritedChunks.size() + inheritedClaims.size(), contactStats());
+                inheritedChunks.size(), inheritedClaims.size(), session.awaitingRedirects.size(),
+                session.elapsedMillis(), contactStats());
         // 组成员变了：新主拿到合并后的完整名单（旧两组的签名一并作废）
         permissions.push(session.groupA);
         permissions.push(session.groupB);
         permissions.push(merged.groupId());
-        finishRedirects(session, false);
+        finishRedirects(session, false, "source_offline");
     }
 
     /** 先让副客户端主动断开旧连接，再允许 A 关服，避免旧隧道先断导致控制会话被拆。 */
-    private void finishRedirects(MergeSession session, boolean timedOut) {
-        if (session.state != State.COMMITTED || (!timedOut && !session.awaitingRedirects.isEmpty())) return;
+    private void finishRedirects(MergeSession session, boolean forced, String logCause) {
+        // 超时和停服都强制收尾；单独传递原因，以免日志影响是否等待剩余成员的判断。
+        if (session.state != State.COMMITTED || (!forced && !session.awaitingRedirects.isEmpty())) return;
         JsonObject drained = new JsonObject();
         drained.addProperty("mergeId", session.mergeId.toString());
         ControlConnection source = HelloHandler.connectionOf(session.oldPrimary);
@@ -750,11 +768,14 @@ public final class MergeCoordinator {
             source.send(ControlMessage.of(MessageType.MERGE_DRAINED, drained));
         }
         // A 自身也完成原版断开前，组仍被本事务占用，防第三组计划覆盖客户端的 active。
-        if (timedOut || source == null || !source.isOpen()) {
+        if (forced || source == null || !source.isOpen()) {
             cancelTimeout(session);
             sessions.remove(session.mergeId);
+            LOGGER.warn("[P2P-DIAG] event=merge_drain_incomplete tx={} group={} cause={} "
+                            + "waiting_followers={} drain_sent={} total_ms={} 合并已提交，结束排空等待",
+                    session.mergeId, session.newPrimary, logCause, session.awaitingRedirects.size(),
+                    session.drainSent, session.elapsedMillis());
         }
-        if (timedOut) LOGGER.warn("合并 {} 已提交，但部分旧连接未确认重定向，结束排空等待", session.mergeId);
     }
 
     /** 中止合并：双方 MERGE_ABORT，A 继续运行（规范"服务端取消合并"）。幂等。 */
@@ -764,13 +785,19 @@ public final class MergeCoordinator {
 
     /** 需求自然消失时也必须耐久撤销已下发的计划，通知所有参与者释放预建传输。 */
     private synchronized void abort(MergeSession session, String reason, boolean contactEnded) {
+        abort(session, reason, contactEnded, reason);
+    }
+
+    /** 保持发给参与方的协议原因不变，日志只记录服务端确定的原因。 */
+    private synchronized void abort(MergeSession session, String reason, boolean contactEnded, String logReason) {
         if (session.state == State.COMMITTED) {
-            finishRedirects(session, true);
+            finishRedirects(session, true, logReason);
             return;
         }
         if (session.state == State.ABORTED) {
             return;
         }
+        State previous = session.state;
         session.state = State.ABORTED;
         if (session.contactTimeout != null) session.contactTimeout.cancel(false);
         if (contactEnded) {
@@ -800,8 +827,10 @@ public final class MergeCoordinator {
                 c.send(ControlMessage.of(MessageType.MERGE_ABORT, json.deepCopy()));
             }
         }
-        if (contactEnded) LOGGER.info("合并 {} 预同步前撤回，累计={}", session.mergeId, contactStats());
-        else LOGGER.warn("合并已中止: mergeId={} 原因: {}", session.mergeId, reason);
+        if (contactEnded) LOGGER.info("[P2P-DIAG] event=merge_withdrawn tx={} total_ms={} 预同步前撤回 累计={}",
+                session.mergeId, session.elapsedMillis(), contactStats());
+        else LOGGER.warn("[P2P-DIAG] event=merge_aborted tx={} stage={} total_ms={} cooldown_ms={} 合并已中止 原因={}",
+                session.mergeId, previous, session.elapsedMillis(), RETRY_COOLDOWN_MILLIS, logReason);
     }
 
     /**
@@ -810,16 +839,16 @@ public final class MergeCoordinator {
      */
     public synchronized void abortInvolving(UUID clientId) {
         splits.abortInvolving(clientId);
-        abortMergesInvolving(clientId);
+        abortMergesInvolving(clientId, "peer_disconnected");
     }
 
     /** 正常退出仍需接管全部在线成员，不能复用异常掉线对分离成员发送失败的路径。 */
     synchronized void preparePrimaryExit(UUID groupId) {
         splits.supersedeForPrimaryExit(groupId);
-        abortMergesInvolving(groupId);
+        abortMergesInvolving(groupId, "primary_exit");
     }
 
-    private void abortMergesInvolving(UUID clientId) {
+    private void abortMergesInvolving(UUID clientId, String cause) {
         if (clientId == null) {
             return;
         }
@@ -827,8 +856,8 @@ public final class MergeCoordinator {
             if (session.involves(clientId)) {
                 if (session.state == State.COMMITTED) {
                     session.awaitingRedirects.remove(clientId);
-                    finishRedirects(session, false);
-                } else abort(session, "当事方掉线: " + clientId);
+                    finishRedirects(session, false, "source_offline");
+                } else abort(session, "当事方掉线: " + clientId, false, cause + " peer=" + clientId);
             }
         }
     }
@@ -906,8 +935,9 @@ public final class MergeCoordinator {
                 sent++;
             }
         }
-        LOGGER.info("组分离重定向已冲刷: 新组 {} 新主 {}，通知 {}/{} 名副客户端（触发: {}）",
-                newGroupId, newPrimary, sent, followers.size(), cause);
+        // 发送只表示向控制连接投递，是否完成游戏登录仍以各副端日志为准。
+        LOGGER.info("[P2P-DIAG] event=redirect_sent group={} primary={} queued={} current={} sent={} wait_ms={} 触发={}",
+                newGroupId, newPrimary, pending.members().size(), followers.size(), sent, pending.waitedMillis(), cause);
     }
 
     /** 新主未就绪不能以超时为由盲目重连；给跟随成员一个明确的失败终点。 */
@@ -915,6 +945,8 @@ public final class MergeCoordinator {
         PendingGroupRedirects.Entry pending = pendingRedirects.expire(group, expected);
         if (pending == null) return;
         Set<UUID> followers = pending.currentMembers(group, groups::groupOf);
+        LOGGER.warn("[P2P-DIAG] event=redirect_timeout group={} queued={} current={} wait_ms={} 新主未按时就绪",
+                group, pending.members().size(), followers.size(), pending.waitedMillis());
         JsonObject failure = new JsonObject();
         failure.addProperty("message", "分离后的主客户端尚未就绪，请稍后重新连接。");
         for (UUID member : followers) {
@@ -1001,7 +1033,7 @@ public final class MergeCoordinator {
     public void shutdown() {
         splits.shutdown();
         for (MergeSession session : sessions.values()) {
-            abort(session, "服务端停止");
+            abort(session, "服务端停止", false, "server_shutdown");
         }
         sessions.clear();
         cooldowns.clear();

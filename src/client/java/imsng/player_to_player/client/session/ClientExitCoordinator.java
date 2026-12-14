@@ -5,6 +5,7 @@ import imsng.player_to_player.client.mixin.PauseScreenAccessor;
 import imsng.player_to_player.group.ExitBundle;
 import imsng.player_to_player.group.ExitManifest;
 import imsng.player_to_player.group.ExitTransactionClient;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.ThreadPools;
 import imsng.player_to_player.runtime.WorkerProcess;
 import net.minecraft.client.Minecraft;
@@ -140,6 +141,8 @@ public final class ClientExitCoordinator {
                                     long workflowStartedNanos) {
         try {
             UUID shutdownId = UUID.randomUUID();
+            LOGGER.info("[P2P-DIAG] event=client_exit_begin tx={} group={} trigger={}",
+                    shutdownId, WorkerProcess.activeGroupId(), kind);
             long phaseStarted = System.nanoTime();
             ExitManifest local = beginLocalUntilReady(shutdownId);
             long prepareMillis = elapsedMillis(phaseStarted);
@@ -149,7 +152,7 @@ public final class ClientExitCoordinator {
                     transaction.beginUntilAccepted(local);
             long beginMillis = elapsedMillis(phaseStarted);
             WorkerProcess.adoptExitManifest(begin.manifest());
-            LOGGER.info("物理服务端已确认退出保护意图: shutdownId={} ownedChunks={} players={} "
+            LOGGER.info("[P2P-DIAG] event=client_exit_protected shutdownId={} ownedChunks={} players={} "
                             + "exit.prepare_ms={} exit.begin_ms={}",
                     shutdownId, begin.manifest().chunks().size(),
                     begin.manifest().playerIds().size(), prepareMillis, beginMillis);
@@ -179,18 +182,22 @@ public final class ClientExitCoordinator {
                 }
             });
             disconnected.join();
+            LOGGER.info("[P2P-DIAG] event=client_exit_stop_worker tx={} elapsed_ms={}",
+                    shutdownId, elapsedMillis(workflowStartedNanos));
 
             // 游戏连接断开不再隐式停止集成服：显式通知独立计算进程保存并停服。
             // finalBundle只有子服SERVER_STOPPED之后的耐久本机尾部就绪事件才能完成。
             // EXIT_BEGIN 到尾部核对之间仍可能断线。重连后再次确认同一个清单，
             // 保留原冻结进程和原 shutdownId；未收到确认绝不跳到最终包提交。
+            phaseStarted = System.nanoTime();
             for (int attempt = 1; ; attempt++) {
                 try {
                     WorkerProcess.stopForExit().join();
                     break;
                 } catch (java.util.concurrent.CompletionException failure) {
-                    LOGGER.warn("停服尾部未获确认，保留冻结并重试: shutdownId={} attempt={} cause={}",
-                            shutdownId, attempt, failure.getCause().toString());
+                    LOGGER.warn("[P2P-DIAG] event=exit_stop_retry tx={} attempt={} cause={}",
+                            shutdownId, attempt, failure.getCause() == null
+                                    ? failure.getClass().getName() : failure.getCause().getClass().getName());
                     sleepUninterruptibly(Math.min(30, attempt), TimeUnit.SECONDS);
                     var confirmed = transaction.beginUntilAccepted(begin.manifest());
                     if (!begin.manifest().equals(confirmed.manifest()))
@@ -198,23 +205,28 @@ public final class ClientExitCoordinator {
                 }
             }
 
-            phaseStarted = System.nanoTime();
+            // 子服通常已在停服确认前交付最终包。save_ms 是整个保存阶段耗时，
+            // stop_ms 含停服重试和环境刷新，bundle_wait_ms 只计其后额外等待。
+            long stopped = System.nanoTime();
             ExitBundle bundle = finalBundle.join();
-            long saveMillis = elapsedMillis(phaseStarted);
-            LOGGER.info("主客户端退出最终数据已收集: shutdownId={} ownedChunks={} "
-                            + "writtenChunks={} compressedBytes={} exit.save_ms={}",
+            long saved = System.nanoTime();
+            LOGGER.info("[P2P-DIAG] event=client_exit_saved shutdownId={} ownedChunks={} "
+                            + "writtenChunks={} compressedBytes={} exit.save_ms={} exit.stop_ms={} exit.bundle_wait_ms={}",
                     shutdownId, bundle.manifest().chunks().size(),
-                    bundle.writtenChunks().size(), bundle.compressedBytes(), saveMillis);
+                    bundle.writtenChunks().size(), bundle.compressedBytes(),
+                    TimeUnit.NANOSECONDS.toMillis(saved - phaseStarted),
+                    TimeUnit.NANOSECONDS.toMillis(stopped - phaseStarted),
+                    TimeUnit.NANOSECONDS.toMillis(saved - stopped));
             phaseStarted = System.nanoTime();
             transaction.commitUntilAccepted(bundle);
             long commitMillis = elapsedMillis(phaseStarted);
             long durableTotalMillis = elapsedMillis(workflowStartedNanos);
-            LOGGER.info("主客户端退出事务已提交: shutdownId={} exit.commit_ms={} "
+            LOGGER.info("[P2P-DIAG] event=client_exit_committed shutdownId={} exit.commit_ms={} "
                             + "exit.total_to_durable_ms={}",
                     shutdownId, commitMillis, durableTotalMillis);
             phaseStarted = System.nanoTime();
             WorldSession.teardownSession();
-            LOGGER.info("主客户端退出会话清理完成: shutdownId={} exit.teardown_ms={}",
+            LOGGER.info("[P2P-DIAG] event=client_exit_closed shutdownId={} exit.teardown_ms={}",
                     shutdownId, elapsedMillis(phaseStarted));
 
             minecraft.execute(() -> {
@@ -241,13 +253,16 @@ public final class ClientExitCoordinator {
 
     private static ExitManifest beginLocalUntilReady(UUID shutdownId) {
         int attempt = 0;
+        // 固定清单每秒重试一次，按事务限频，下一次退出仍立即记录首个故障。
+        DiagnosticThrottle failures = new DiagnosticThrottle(30);
         while (true) {
             attempt++;
             try {
                 return WorkerProcess.beginExitDrain(shutdownId).get();
             } catch (Exception e) {
-                LOGGER.warn("固定本地退出清单失败（第 {} 次），继续重试: {}",
-                        attempt, e.toString());
+                long skipped = failures.sample();
+                if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=exit_manifest_retry tx={} attempt={} suppressed={} cause={}",
+                        shutdownId, attempt, skipped, e.getCause() == null ? e.getClass().getName() : e.getCause().getClass().getName());
                 sleepUninterruptibly(1, TimeUnit.SECONDS);
             }
         }

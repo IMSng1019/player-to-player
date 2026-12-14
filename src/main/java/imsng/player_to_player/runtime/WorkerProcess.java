@@ -212,6 +212,9 @@ public final class WorkerProcess {
             });
             session.listener.onDisconnect(connection -> {
                 if (session.rpc.connection() != connection) return;
+                if (!session.closing && !session.cancelled)
+                    LOGGER.warn("[P2P-DIAG] event=worker_ipc_lost runtime={} group={} exiting={} retired={}",
+                            session.id, session.group, session.exiting, session.retired);
                 session.rpc.disconnected();
                 IOException failure = new IOException("独立计算进程连接中断");
                 session.ready.completeExceptionally(failure);
@@ -269,7 +272,13 @@ public final class WorkerProcess {
                 session.process = new ProcessBuilder(command).directory(working.toFile())
                         .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(runtimeRoot.resolve("worker-console.log").toFile())).start();
             }
+            // 工作者的控制台追加写入独立文件。这里把父进程的启动计时和子 JVM 的 PID 连起来，
+            // 即使 Fabric 初始化前就失败，也能定位到本次启动及其退出码。
+            LOGGER.info("[P2P-DIAG] event=worker_spawn runtime={} group={} pid={} term={} version={} log=runtime/worker-console.log",
+                    session.id, group, session.process.pid(), metadata.term(), metadata.version());
             session.process.onExit().thenAccept(process -> {
+                LOGGER.info("[P2P-DIAG] event=worker_exit runtime={} group={} pid={} exit_code={} closing={} cancelled={} exiting={} retired={}",
+                        session.id, group, process.pid(), process.exitValue(), session.closing, session.cancelled, session.exiting, session.retired);
                 IOException error = new IOException("计算进程退出，exitCode=" + process.exitValue());
                 session.ready.completeExceptionally(error);
                 if (!session.stopped.isDone() && !recoverExitBundle(session)) session.stopped.completeExceptionally(error);
@@ -292,10 +301,13 @@ public final class WorkerProcess {
             }
             startupPhase(startup, progress, "worker_ready");
             startup.finish("ready");
-            LOGGER.info("独立计算服务端已就绪: runtime={} port={}", session.id, port);
+            LOGGER.info("[P2P-DIAG] event=worker_ready runtime={} group={} term={} version={} elapsed_ms={}",
+                    session.id, group, session.metadataTerm, session.metadataVersion, startup.elapsedMillis());
             return port;
         } catch (Exception error) {
-            startup.finish("failed");
+            startup.finish(session.cancelled ? "cancelled" : "failed");
+            if (!session.cancelled) LOGGER.warn("[P2P-DIAG] event=worker_start_failed runtime={} group={} cause={} elapsed_ms={}",
+                    session.id, group, error.getClass().getSimpleName(), startup.elapsedMillis());
             session.launchFinished.complete(null);
             closeFailed(session);
             throw error;
@@ -663,8 +675,10 @@ public final class WorkerProcess {
             Process process = session.process;
             if (process != null && process.isAlive()) {
                 if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                    LOGGER.warn("[P2P-DIAG] event=worker_stop_timeout runtime={} pid={} action=destroy", session.id, process.pid());
                     process.destroy();
                     if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                        LOGGER.warn("[P2P-DIAG] event=worker_stop_timeout runtime={} pid={} action=force", session.id, process.pid());
                         process.destroyForcibly();
                         if (!process.waitFor(10, TimeUnit.SECONDS))
                             throw new IllegalStateException("旧计算进程无法退出，保留实例占用防止并发写世界");
@@ -706,6 +720,8 @@ public final class WorkerProcess {
             if (callback == null) throw new IOException("退出协调器未订阅计算进程尾部");
             callback.accept(bundle);
             session.bundleDelivered = true;
+            LOGGER.info("[P2P-DIAG] event=worker_bundle_delivered runtime={} group={} tx={} owned={} players={}",
+                    session.id, session.group, expected.shutdownId(), expected.chunks().size(), expected.playerIds().size());
         }
     }
     private static boolean recoverExitBundle(Session session) {

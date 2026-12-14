@@ -221,6 +221,11 @@ public final class GroupServerHooks {
         if (tickCounter % POS_REPORT_INTERVAL_TICKS != 0) {
             return;
         }
+        // 每 600 个受管 tick 汇总一次，短会话由 detach 补记末次统计。
+        if (claims != null && tickCounter % 600 == 0) {
+            ChunkUploadService uploads = GroupRuntime.uploads();
+            claims.logSummary("running", uploads == null ? 0 : uploads.unacknowledgedCount());
+        }
         ControlConnection conn = GroupRuntime.conn();
         if (conn == null || !conn.isOpen()) {
             return;

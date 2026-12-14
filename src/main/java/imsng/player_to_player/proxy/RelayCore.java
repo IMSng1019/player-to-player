@@ -6,6 +6,7 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.ControlServer;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
+import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,6 +43,8 @@ public final class RelayCore {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/relay");
 
     private final int port;
+    // 一次目标断线可能引发整窗补发。转发错误仍逐帧回告，仅对重复日志限频。
+    private final DiagnosticThrottle errors = new DiagnosticThrottle(30);
     /** clientId → 中转登记连接。转发目的地查询表，断连即清。 */
     private final Map<UUID, ControlConnection> registered = new ConcurrentHashMap<>();
 
@@ -85,7 +88,7 @@ public final class RelayCore {
         relay.onDisconnect(conn -> {
             UUID id = conn.peerId();
             if (id != null && registered.remove(id, conn)) {
-                LOGGER.info("中转客户端离线: {}", id);
+                LOGGER.info("[P2P-DIAG] event=relay_offline client={} registered={}", id, registered.size());
             }
         });
         relay.start();
@@ -127,7 +130,9 @@ public final class RelayCore {
             LOGGER.warn("中转客户端 {} 重复登记，关闭旧连接", clientId);
             previous.close();
         }
-        LOGGER.info("中转客户端登记: {} 来自 {}", clientId, connection.remoteAddress());
+        if (previous != connection) {
+            LOGGER.info("[P2P-DIAG] event=relay_registered client={} registered={}", clientId, registered.size());
+        }
     }
 
     /** RELAY_FORWARD：填 fromClientId 后把帧原样转发给目标客户端。 */
@@ -160,11 +165,21 @@ public final class RelayCore {
     }
 
     /** 统一 ERROR 应答。 */
-    private static void sendError(ControlConnection connection, ControlMessage message, String reason) {
+    private void sendError(ControlConnection connection, ControlMessage message, String reason) {
         JsonObject json = new JsonObject();
         json.addProperty("code", "RELAY");
         json.addProperty("message", reason);
         connection.send(message.reply(MessageType.ERROR, json, null));
-        LOGGER.warn("中转失败({}): {}", connection.remoteAddress(), reason);
+        long skipped = errors.sample();
+        if (skipped >= 0) {
+            UUID session = null;
+            try {
+                session = UUID.fromString(JsonUtil.getString(message.json(), "sessionId", ""));
+            } catch (IllegalArgumentException ignored) {
+                // 未登记或畸形请求可能没有合法会话号，不应把原文写入日志。
+            }
+            LOGGER.warn("[P2P-DIAG] event=relay_rejected client={} session={} suppressed={} reason={}",
+                    connection.peerId(), session, skipped, reason);
+        }
     }
 }

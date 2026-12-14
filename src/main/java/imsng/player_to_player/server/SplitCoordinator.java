@@ -56,6 +56,9 @@ final class SplitCoordinator {
 
     private static final class Transaction {
         final UUID id, source, newPrimary;
+        // 预约成功后才开始计时。提交后若还要恢复旧组，沿用本轮起点直至 source_ready。
+        final long startedNanos = System.nanoTime();
+        long elapsedMillis() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos); }
         final ControlConnection sourceConnection;
         final Set<UUID> members, departing;
         final MetadataFence metadata;
@@ -172,7 +175,9 @@ final class SplitCoordinator {
                     () -> redirectFollowers.accept(tx.newPrimary, Set.copyOf(followers)));
             sendRole(tx.newPrimary, tx.newPrimary, "primary", id);
             reply(connection, request, tx);
-            LOGGER.info("分离已提交: splitId={} 离组成员={}，旧区域已卸载并耐久释放", id, tx.departing.size());
+            LOGGER.info("[P2P-DIAG] event=split_committed tx={} group={} primary={} departing={} "
+                            + "await_source_ready={} total_ms={} 分离已提交",
+                    id, tx.source, tx.newPrimary, tx.departing.size(), tx.waitingForSource(), tx.elapsedMillis());
         } catch (MetadataFenceChanged failure) {
             // 此异常只能发生在组表修改之前。显式拒绝让源端进入已有的安全取消流程。
             reject(connection, request, "metadata_barrier_changed", failure.getMessage());
@@ -225,8 +230,10 @@ final class SplitCoordinator {
         pause.addProperty("splitId", id.toString()); pause.addProperty("groupId", source.toString());
         if (reloadSource) pause.addProperty("reloadSource", true);
         for (UUID member : tx.pausedMembers()) send(member, ControlMessage.of(MessageType.SPLIT_PREPARE, pause.deepCopy()));
-        LOGGER.info("分离准备: splitId={} 离组成员={} 暂停成员={} 范围={} reloadSource={}，保持原有区块归属",
-                id, departing.size(), tx.pausedMembers().size(), regions.size(), reloadSource);
+        LOGGER.info("[P2P-DIAG] event=split_prepared tx={} group={} primary={} departing={} paused={} regions={} "
+                        + "reload_source={} term={} version={} election={} 分离准备完成",
+                id, source, newPrimary, departing.size(), tx.pausedMembers().size(), regions.size(), reloadSource,
+                metadata.term(), metadata.version(), election == null ? "uuid" : election.memoryRelaxed() ? "relaxed" : "score");
     }
 
     /**
@@ -261,8 +268,8 @@ final class SplitCoordinator {
         }
         tx.sourceResumed = true;
         reply(connection, request, tx);
-        LOGGER.info("分离原组已允许重连: splitId={} phase={} 原组={} 成员={}",
-                tx.id, tx.phase, tx.source, resume.size());
+        LOGGER.info("[P2P-DIAG] event=split_resumed tx={} phase={} group={} candidates={} total_ms={} 原组已允许重连",
+                tx.id, tx.phase, tx.source, resume.size(), tx.elapsedMillis());
     }
 
     private static MetadataFence currentMetadataFence(UUID source) {
@@ -288,9 +295,16 @@ final class SplitCoordinator {
 
     /** 超时只要求源回滚，不拆除尚有旧 holder 的屏障，也不让客户端永久停在空屏。 */
     synchronized void requestTimeout(UUID id) {
+        requestCancellation(id, "timeout");
+    }
+
+    /** 掉线和超时复用同一回滚流程，排障时要能分辨是谁先触发了回滚。调用者持有协调器锁。 */
+    private void requestCancellation(UUID id, String cause) {
         Transaction tx = transactions.get(id);
         if (tx == null || !tx.phase.equals("prepared")) return;
         tx.phase = "cancel_requested";
+        LOGGER.warn("[P2P-DIAG] event=split_cancel_requested tx={} group={} cause={} total_ms={} 等待原组安全回滚",
+                id, tx.source, cause, tx.elapsedMillis());
         JsonObject failure = new JsonObject(); failure.addProperty("splitId", id.toString());
         failure.addProperty("message", "分离交接超时，已停止进入新世界；旧区域正在安全收尾。");
         send(tx.source, ControlMessage.of(MessageType.SPLIT_ABORT, failure.deepCopy()));
@@ -313,7 +327,7 @@ final class SplitCoordinator {
             }
             if (!tx.active() || (!tx.source.equals(client) && !tx.pausedMembers().contains(client))) continue;
             if (tx.source.equals(client)) cancel(tx, false, "原主控制连接已断开");
-            else requestTimeout(tx.id);
+            else requestCancellation(tx.id, "member_offline");
         }
     }
 
@@ -335,8 +349,8 @@ final class SplitCoordinator {
             // 取消旧超时，并保留终态供在途 prepare/commit/status 幂等查询。
             // 已提交的分离不在 active 集合中，新组不再属于本次原主退出的范围。
             finishLater(tx);
-            LOGGER.info("正常退出已接替分离，保留成员控制会话: split={} group={} members={}",
-                    tx.id, source, tx.departing.size());
+            LOGGER.info("[P2P-DIAG] event=split_cancelled tx={} group={} cause=primary_exit total_ms={} 正常退出已接替分离",
+                    tx.id, source, tx.elapsedMillis());
         }
     }
 
@@ -346,6 +360,9 @@ final class SplitCoordinator {
         registry.cancelSplit(tx.id, tx.source);
         tx.phase = "cancelled";
         finishLater(tx);
+        LOGGER.info("[P2P-DIAG] event=split_cancelled tx={} group={} cause={} await_source_ready={} total_ms={}",
+                tx.id, tx.source, reconnect ? "rollback_ready" : "source_offline",
+                reconnect && tx.waitingForSource(), tx.elapsedMillis());
         if (tx.reloadSource) {
             if (!reconnect) {
                 tx.resumeSuppressed = true;
@@ -377,7 +394,12 @@ final class SplitCoordinator {
     private void finishLater(Transaction tx) {
         if (tx.timeout != null) tx.timeout.cancel(false);
         tx.timeout = ThreadPools.scheduler().schedule(() -> {
-            synchronized (SplitCoordinator.this) { transactions.remove(tx.id, tx); }
+            synchronized (SplitCoordinator.this) {
+                if (transactions.remove(tx.id, tx) && tx.waitingForSource()) {
+                    LOGGER.warn("[P2P-DIAG] event=split_resume_timeout tx={} group={} phase={} total_ms={} 原组未报告恢复",
+                            tx.id, tx.source, tx.phase, tx.elapsedMillis());
+                }
+            }
         }, 10, TimeUnit.MINUTES);
     }
 

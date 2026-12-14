@@ -11,6 +11,7 @@ import java.util.UUID;
 public final class SwitchTelemetry {
     private static WorkflowTrace active;
     private static boolean joined;
+    private static boolean disconnectRecorded;
     private static boolean preparingInitialJoin;
     private static String displayStatus = "正在连接服务端";
     private SwitchTelemetry() { }
@@ -19,6 +20,7 @@ public final class SwitchTelemetry {
         finish("superseded");
         active = new WorkflowTrace(reason, id == null ? UUID.randomUUID().toString() : id);
         joined = false;
+        disconnectRecorded = false;
         preparingInitialJoin = "join".equals(reason);
         displayStatus = switch (reason) {
             case "split" -> "正在等待原组保存并卸载交接区域";
@@ -64,6 +66,12 @@ public final class SwitchTelemetry {
     public static synchronized void tick(Minecraft client) {
         WorldSession.tickPendingSplit(client);
         if (active == null) return;
+        // 原版在登录/配置阶段掉线时可能根本没有 PLAY 的断开回调。
+        // 每次切换只记一次界面状态，不采集服务端返回的任意断线文本，也不干预界面处理。
+        if (!disconnectRecorded && client.screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen) {
+            disconnectRecorded = true;
+            active.mark(joined ? "disconnect_before_playable" : "disconnect_before_join");
+        }
         if (preparingInitialJoin && client.level != null && client.screen == null) {
             client.setScreen(new JoinProgressScreen());
         }

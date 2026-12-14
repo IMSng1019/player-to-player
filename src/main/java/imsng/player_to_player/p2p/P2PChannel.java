@@ -114,6 +114,11 @@ public final class P2PChannel implements P2PTransport {
     // ------------------------------------------------------------ P2PTransport
 
     @Override
+    public java.util.UUID diagnosticSession() {
+        return P2PSessions.parseUuid(sessionId);
+    }
+
+    @Override
     public void send(byte[] data) {
         if (data == null) {
             throw new IllegalArgumentException("data 不得为 null");
@@ -151,7 +156,7 @@ public final class P2PChannel implements P2PTransport {
         if (receiveLoop != null) {
             receiveLoop.interrupt(); // 兜底（socket 已关，正常路径下 receive 早已以异常退出）
         }
-        LOGGER.info("P2P 通道关闭: 会话 {}, 对端 {}", sessionId, peer);
+        LOGGER.debug("P2P 通道关闭: session={}", diagnosticSession());
     }
 
     /** 对端地址（调试/日志用）。 */
@@ -201,7 +206,8 @@ public final class P2PChannel implements P2PTransport {
             } catch (IOException e) {
                 if (open.get()) {
                     // 非主动关闭导致的 socket 错误：通道判死
-                    LOGGER.warn("会话 {} 接收循环异常退出: {}", sessionId, e.toString());
+                    LOGGER.warn("[P2P-DIAG] event=udp_receive_failed session={} error={}",
+                            diagnosticSession(), e.getClass().getSimpleName());
                     close();
                 }
                 return;

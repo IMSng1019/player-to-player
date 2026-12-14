@@ -162,8 +162,7 @@ public final class HelloHandler implements MessageHandler {
             previous = ONLINE.put(clientId, connection);
         }
         if (previous != null && previous != connection && previous.isOpen()) {
-            LOGGER.warn("客户端 {} 重复握手，关闭旧连接 {}", clientId,
-                    previous.remoteAddress());
+            LOGGER.warn("[P2P-DIAG] event=hello_replaced peer={}", clientId);
             previous.close();
         }
 
@@ -187,8 +186,12 @@ public final class HelloHandler implements MessageHandler {
             permissions.pushForClient(clientId);
         }
 
-        LOGGER.info("客户端握手成功: {} ({}) mode={} nat={} 来自 {}",
-                playerName, clientId, mode, nat.type(), connection.remoteAddress());
+        // 用 UUID 关联后续选主，记录本轮握手真实上报的排序分和内存门槛，不记录地址或设备名。
+        LOGGER.info("[P2P-DIAG] event=hello_accepted peer={} mode={} nat={} score={} free_mib={} min_mib={} eligible={} env_ready={}",
+                clientId, "client".equals(mode) ? "client" : "other", nat.type(),
+                score == null ? null : score.rankScore(), score == null ? null : score.freeMemoryBytes() >> 20,
+                config.minFreeMemoryBytes >> 20, score == null ? null : score.meetsMemoryRequirement(config.minFreeMemoryBytes),
+                current != null);
     }
 
     /**
@@ -242,7 +245,7 @@ public final class HelloHandler implements MessageHandler {
         // 延迟关闭：send 是异步入队，立即 close 可能把拒绝帧冲掉，
         // 客户端会只看到"连接被重置"而拿不到 reason
         ThreadPools.scheduler().schedule(connection::close, 500, TimeUnit.MILLISECONDS);
-        LOGGER.warn("拒绝客户端握手({}): {}", connection.remoteAddress(), reason);
+        LOGGER.warn("[P2P-DIAG] event=hello_rejected reason={}", reason);
     }
 
     // ------------------------------------------------------------ 静态查询（包内）

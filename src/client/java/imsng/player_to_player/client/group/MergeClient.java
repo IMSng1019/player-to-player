@@ -149,6 +149,8 @@ public final class MergeClient {
         if (!JsonUtil.getBoolean(msg.json(), "startReceiver", false)) merge.receiveAllowed.complete(null);
         active = merge;
         SwitchTelemetry.begin("merge", id.toString());
+        LOGGER.info("[P2P-DIAG] event=client_merge_plan tx={} client={} source={} primary={} members={}",
+                id, self, source, target, sourceMembers.size());
         if (merge.receiving) {
             armReceiver(conn, merge);
             progress(conn, merge, "transport_ready", true);
@@ -226,6 +228,7 @@ public final class MergeClient {
             // 网络超时不能等同“服务端已取消”：提交结果未明确前保持冻结，防两端都写。
             merge.committed.join();
             merge.drained.join();
+            SwitchTelemetry.mark("source_drained");
             // 独立子服不随Minecraft.disconnect停止。先消费编排断开旗标，再明确停掉已
             // 退休的旧写者；整个过程仍保留中心控制连接和预建目标隧道。
             WorldSwitcher.disconnectForSwitch(Minecraft.getInstance()).get();

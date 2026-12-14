@@ -49,7 +49,7 @@ public final class ProxyServerService {
         ProxyEnvService env = new ProxyEnvService(config, ctx.paths());
         if (env.attachAndStart(core)) {
             envService = env;
-            LOGGER.info("中转端环境分发已启用 (上级服务端={})", config.parentServerAddress);
+            LOGGER.info("中转端环境分发已启用");
         }
 
         core.start();

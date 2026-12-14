@@ -2,6 +2,7 @@ package imsng.player_to_player.core;
 
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.config.P2PPaths;
+import imsng.player_to_player.env.FabricRuntimeMods;
 import imsng.player_to_player.group.ChatRelay;
 import imsng.player_to_player.group.GroupServerHooks;
 import imsng.player_to_player.proxy.ProxyServerService;
@@ -75,7 +76,8 @@ public final class P2PBootstrap {
         // 客户端在加入世界时以玩家 UUID 覆盖（见 ClientBootstrap）。
         ctx.setClientId(UUID.randomUUID());
 
-        LOGGER.info("player_to_player 初始化完成: mode={}, root={}", mode.id(), paths.root());
+        FabricRuntimeMods.logStartup(mode.id());
+        LOGGER.debug("player_to_player 数据目录: {}", paths.root());
 
         // 4. 按模式挂接生命周期
         switch (mode) {

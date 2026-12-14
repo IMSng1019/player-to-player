@@ -92,8 +92,9 @@ public final class LocalWorldLauncher {
         }
         imsng.player_to_player.env.WorldEnvironmentResources.sync(envWorldDir, saveDir);
         PlayerStateFiles.installAuthoritative(saveDir, playerId, playerState);
-        LOGGER.info("物理服务器权威玩家状态已安装到本地主缓存: {} (世界身份={})",
-                saveDir, WorldIdentity.shortId(identity));
+        // 本地路径包含服务端地址，使用世界标识、实例与恢复代次核对是否拿到了同一份存档。
+        LOGGER.info("[P2P-DIAG] event=player_state_installed client={} world={} instance={} recovery={}",
+                playerId, WorldIdentity.shortId(identity), lineage.instanceId(), lineage.recoveryId());
         WorldConfig.updateWorldIdentity(paths.worldConfig(worldFolder), identity);
         SwitchTelemetry.mark("local_save_prepared");
         return new PreparedWorld(savesRoot, saveName, identity, lineage, worldFolder, environment, worldPath);
