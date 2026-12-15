@@ -2,6 +2,7 @@ package imsng.player_to_player.p2p;
 
 import com.google.gson.JsonObject;
 import imsng.player_to_player.util.JsonUtil;
+import io.netty.util.NetUtil;
 
 /**
  * NAT 探测结果（模组加载时测得，HELLO 握手时上报服务端，
@@ -16,6 +17,14 @@ public record NatInfo(NatType type, String publicIp, int publicPort, int localPo
 
     /** 未探测状态的占位值。 */
     public static final NatInfo UNKNOWN = new NatInfo(NatType.UNKNOWN, "", 0, 0);
+
+    /** 本轮 STUN 只可能返回 IPv4 字面量，不让上报的主机名在其他玩家机器上触发 DNS。 */
+    public boolean hasEndpoint() {
+        if (publicPort <= 0 || publicPort > 65535 || publicIp == null
+                || !NetUtil.isValidIpV4Address(publicIp)) return false;
+        int first = Integer.parseInt(publicIp.substring(0, publicIp.indexOf('.')));
+        return first > 0 && first < 224;
+    }
 
     public JsonObject toJson() {
         JsonObject obj = new JsonObject();

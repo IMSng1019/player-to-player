@@ -40,7 +40,7 @@ final class PendingSession implements P2PSessions.SessionListener {
             if (rejected.size() < 16) rejected.add(id);
         } else if (expected.equals(id) && !result.isDone()) {
             cancelled = true;
-            result.completeExceptionally(new java.io.IOException("中转端未能确认会话"));
+            result.completeExceptionally(new java.io.IOException("直连失败且中转不可用"));
         }
     }
 

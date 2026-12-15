@@ -30,17 +30,99 @@ class P2PBrokerRelayTest {
     private final String host = InetAddress.getLoopbackAddress().getHostAddress();
     private final ControlServer center = new ControlServer(host, 0);
 
-    @Test
-    void lateNatAndConfirmedHostRegistrationAreUsedInTheSameSession(@TempDir Path temp) throws Exception {
-        var config = new GlobalConfig();
-        config.serverActsAsRelay = true;
-        config.relayPort = 25581;
+    private void start(GlobalConfig config, Path temp) {
         center.on(MessageType.HELLO, new HelloHandler(config, new ComputeTable(),
                 new EnvironmentSnapshotManager(temp.resolve("world"), temp.resolve("cache"), List.of(), 10),
                 "test", new PlayerTable(), null));
         center.onDisconnect(c -> { if (c.peerId() != null) HelloHandler.unregister(c.peerId(), c); });
         P2PBrokerHandlers.register(center, config);
         center.start();
+    }
+
+    @Test
+    void missingReplyExpiresOnceAndDisabledRelayRejectsTheWaitingDialer(@TempDir Path temp) throws Exception {
+        var config = new GlobalConfig();
+        config.serverActsAsRelay = false;
+        start(config, temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            first.enableSessionEndpoint();
+            second.enableSessionEndpoint();
+            var id = first.connect(second);
+            first.answer(first.prepare(id), 31001);
+            var delayed = second.prepare(id);
+            first.checkEndpoint(id, 0);
+            second.checkEndpoint(id, 31001);
+            // 迟到端点不能发起第二次交换。中转已关闭，发起方必须获得明确失败。
+            second.answer(delayed, 32001);
+            second.failure(id);
+            var rejection = first.received.poll(2, TimeUnit.SECONDS);
+            assertNotNull(rejection, "禁止中转时也要结束撮合等待");
+            assertEquals(MessageType.P2P_USE_RELAY, rejection.type());
+            assertTrue(rejection.json().get("rejected").getAsBoolean());
+            assertEquals(id, rejection.json().get("sessionId").getAsString());
+            assertTrue(second.received.isEmpty());
+        } finally {
+            center.stop();
+        }
+    }
+
+    @Test
+    void concurrentExchangesArePairedBySessionAndKeepTheLegacyEndpoint(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            first.enableSessionEndpoint();
+            second.enableSessionEndpoint();
+            var a = first.connect(second);
+            var b = first.connect(second);
+            var a1 = first.prepare(a);
+            var a2 = second.prepare(a);
+            var b1 = first.prepare(b);
+            var b2 = second.prepare(b);
+            // 按交叉顺序上报，同一对玩家的两条通道不能交换到另一会话的端口。
+            first.answer(a1, 31001);
+            first.answer(b1, 31002);
+            second.answer(b2, 32002);
+            first.checkEndpoint(b, 32002);
+            second.checkEndpoint(b, 31002);
+            second.answer(a2, 32001);
+            first.checkEndpoint(a, 32001);
+            second.checkEndpoint(a, 31001);
+            first.success(a);
+            first.success(b);
+            second.success(a);
+            second.success(b);
+
+            // 只有一个有效映射时，已知地址那一端等待入站，另一端仍应发起 UDP 探测。
+            var c = first.connect(second);
+            first.answer(first.prepare(c), 31003);
+            second.answer(second.prepare(c), 0);
+            first.checkEndpoint(c, 0);
+            second.checkEndpoint(c, 31003);
+            first.success(c);
+            second.success(c);
+
+            // 对端重报旧能力后必须直发旧格式，临时端口不能写回 HELLO 的全局 NAT 表。
+            second.reportKey(false);
+            var legacy = second.connect(first);
+            var old = second.received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(old);
+            assertFalse(old.hasRid());
+            assertFalse(old.json().has("sessionEndpoint"));
+            assertEquals(30000, old.json().get("port").getAsInt());
+            first.exchange(legacy);
+            first.success(legacy);
+            second.success(legacy);
+        } finally {
+            center.stop();
+        }
+    }
+
+    @Test
+    void lateNatAndConfirmedHostRegistrationAreUsedInTheSameSession(@TempDir Path temp) throws Exception {
+        var config = new GlobalConfig();
+        config.serverActsAsRelay = true;
+        config.relayPort = 25581;
+        start(config, temp);
         try (Peer first = new Peer(); Peer second = new Peer()) {
             // HELLO 先于 NAT 检测。发起方补报后立刻请求连接，接待方必须拿到新端点。
             var key = new JsonObject();
@@ -77,12 +159,7 @@ class P2PBrokerRelayTest {
         var config = new GlobalConfig();
         config.serverActsAsRelay = true;
         config.relayPort = 25581;
-        center.on(MessageType.HELLO, new HelloHandler(config, new ComputeTable(),
-                new EnvironmentSnapshotManager(temp.resolve("world"), temp.resolve("cache"), List.of(), 10),
-                "test", new PlayerTable(), null));
-        center.onDisconnect(c -> { if (c.peerId() != null) HelloHandler.unregister(c.peerId(), c); });
-        P2PBrokerHandlers.register(center, config);
-        center.start();
+        start(config, temp);
         try (Peer first = new Peer(); Peer second = new Peer()) {
             String id = first.connect(second);
             assertTrue(first.exchange(id));
@@ -148,6 +225,43 @@ class P2PBrokerRelayTest {
             key.addProperty("fingerprint", "a".repeat(64));
             if (accelerated) key.addProperty("relayPreparation", true);
             connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+        }
+
+        void enableSessionEndpoint() throws Exception {
+            var key = new JsonObject();
+            key.addProperty("fingerprint", "a".repeat(64));
+            key.addProperty("sessionEndpoint", true);
+            key.addProperty("relayBarrier", true);
+            key.add("nat", new NatInfo(NatType.SYMMETRIC, host, 30000, 30000).toJson());
+            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
+        }
+
+        ControlMessage prepare(String session) throws Exception {
+            var m = received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(m);
+            assertEquals(MessageType.P2P_ENDPOINT_EXCHANGE, m.type());
+            assertEquals(session, m.json().get("sessionId").getAsString());
+            assertTrue(m.hasRid(), "中心应先索要本会话实际映射");
+            assertTrue(m.json().get("prepareEndpoint").getAsBoolean());
+            return m;
+        }
+
+        void answer(ControlMessage request, int port) {
+            var json = new JsonObject();
+            json.add("sessionId", request.json().get("sessionId"));
+            json.add("nat", new NatInfo(NatType.SYMMETRIC, port == 0 ? "" : host, port, 32123).toJson());
+            connection.send(request.reply(MessageType.P2P_ENDPOINT_EXCHANGE, json, null));
+        }
+
+        void checkEndpoint(String session, int port) throws Exception {
+            var m = received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(m);
+            assertEquals(MessageType.P2P_ENDPOINT_EXCHANGE, m.type());
+            assertEquals(session, m.json().get("sessionId").getAsString());
+            assertEquals(port, m.json().get("port").getAsInt());
+            assertTrue(m.json().get("sessionEndpoint").getAsBoolean());
+            assertEquals(port == 0, m.json().has("passive"));
         }
 
         String connect(Peer target) throws Exception {

@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 
 /**
  * UDP 打洞执行器（DESIGN.md 第 7 节"打洞流程"）。
@@ -75,7 +76,7 @@ public final class HolePuncher {
      *
      * @param socket       本地 UDP socket（优先复用 NAT 探测时的 socket 以命中
      *                     已有映射）；成功后归通道管理，失败由调用方关闭
-     * @param peerEndpoint 服务端下发的对方公网 endpoint
+     * @param peerEndpoint 服务端下发的对方公网 endpoint。仅带指纹的重载可传 null 等待对方主动探测
      * @param sessionId    服务端分配的会话 ID（写入所有握手包，防串session）
      * @param initiator    是否由本方发起密钥交换（服务端指定，双方必须相反）
      * @return 加密 P2P 通道
@@ -109,6 +110,10 @@ public final class HolePuncher {
                             String expectedPeerFingerprint, Runnable onPeerSeen) throws IOException {
         // 期望指纹先归一化：null = 未提供或非法 → 降级为"不认证"（向后兼容旧服务端）
         final String expectedFingerprint = KeyFingerprint.normalize(expectedPeerFingerprint);
+        // 只有控制通道已经给出对方指纹时才允许被动接收，不能凭第一个陌生来源建立无认证通道。
+        if (peerEndpoint == null && expectedFingerprint == null) {
+            throw new IOException("被动打洞缺少对端公钥指纹");
+        }
         long started = System.nanoTime();
         // 密钥对优先用调用方传入的（与上报给服务端的指纹同源），缺省时才自建
         KeyPair ownKeyPair = keyPair;
@@ -124,8 +129,9 @@ public final class HolePuncher {
         byte[] punchPacket = textPacket("PUNCH", sessionId);
         byte[] ackPacket = textPacket("ACK", sessionId);
 
-        long deadline = System.currentTimeMillis() + TOTAL_TIMEOUT_MILLIS;
-        long nextSendAt = 0;
+        // 使用单调时钟，避免系统校时延长打洞或让刚建立的会话立刻超时。
+        // 只有本端有可用映射时，对方先发 PUNCH，本端收到后再按实际来源回包。
+        long nextSendAt = peerEndpoint == null ? TOTAL_TIMEOUT_MILLIS : 0;
         long interval = INITIAL_BACKOFF_MILLIS;
         boolean peerSeen = false;     // 是否已收到对方任意有效包（打洞已通）
         byte[] peerKeyDer = null;     // 对方公钥（拿到即握手完成）
@@ -135,8 +141,8 @@ public final class HolePuncher {
         try {
             DatagramPacket recv = new DatagramPacket(new byte[MAX_HANDSHAKE_PACKET], MAX_HANDSHAKE_PACKET);
             while (peerKeyDer == null) {
-                long now = System.currentTimeMillis();
-                if (now >= deadline) {
+                long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                if (now >= TOTAL_TIMEOUT_MILLIS) {
                     break; // 总超时
                 }
                 // 按退避周期发送：未通前发 PUNCH；打通后 initiator 发 KEY，responder 静默等 KEY
@@ -150,7 +156,7 @@ public final class HolePuncher {
                     interval = Math.min(interval * 2, MAX_BACKOFF_MILLIS);
                 }
                 // 在"下次发送"与"总期限"之间的窗口内等待入站包
-                int wait = (int) Math.max(1, Math.min(nextSendAt, deadline) - now);
+                int wait = (int) Math.max(1, Math.min(nextSendAt, TOTAL_TIMEOUT_MILLIS) - now);
                 socket.setSoTimeout(wait);
                 try {
                     // 复用 DatagramPacket 前必须重置 length，否则 receive 只填充
@@ -163,6 +169,12 @@ public final class HolePuncher {
                 Packet packet = parse(recv.getData(), recv.getLength());
                 if (packet == null || !sessionId.equals(packet.sessionId())) {
                     continue; // 畸形包/其他会话的包：按不可信数据静默丢弃
+                }
+                // 未知命令、空 KEY 不能改变目标端口、触发首包回调或取消中转预备。
+                if ("KEY".equals(packet.cmd())) {
+                    if (packet.payload().length == 0 || packet.payload().length > MAX_KEY_BYTES) continue;
+                } else if (!"PUNCH".equals(packet.cmd()) && !"ACK".equals(packet.cmd())) {
+                    continue;
                 }
                 // 对端地址修正：以有效包实际来源为准（NAT 改写源端口的情况）
                 SocketAddress source = recv.getSocketAddress();
@@ -187,9 +199,6 @@ public final class HolePuncher {
                     }
                     case "KEY" -> {
                         byte[] der = packet.payload();
-                        if (der == null || der.length == 0 || der.length > MAX_KEY_BYTES) {
-                            continue; // 畸形公钥字段
-                        }
                         // ---- 控制信道指纹绑定校验 ----
                         // 只在"首次拿到对端公钥"时校验一次：对端密钥在本次会话内是固定的一把，
                         // 后续重发（丢包补偿）无需重复比对；P2PChannel.handshakeReply 的补偿

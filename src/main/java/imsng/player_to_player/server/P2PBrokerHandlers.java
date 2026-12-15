@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -39,8 +40,8 @@ import java.util.concurrent.TimeUnit;
  *       <b>Phase 2 中转降级</b>（规范"打洞不成功的情况下由中转服务器负责中转"）：
  *       任一方回报失败且中转可用（{@link HelloHandler#appendRelayInfo} 同一套端点
  *       口径）时，向<b>双方</b>下发 {@link MessageType#P2P_USE_RELAY}，双方各自
- *       与中转端建立同 sessionId 的 RELAY_FORWARD 会话；中转不可用则只记日志
- *       （规范：服务端选择不中转时，打洞不成功则放弃）。</li>
+ *       与中转端建立同 sessionId 的 RELAY_FORWARD 会话。中转不可用时通知支持
+ *       拒绝回执的发起方结束等待。</li>
  * </ul>
  * <p>
  * 会话跟踪表按 sessionId 记录撮合双方，供结果回报关联；条目在"双方均成功 /
@@ -79,6 +80,9 @@ public final class P2PBrokerHandlers {
      * 明显变慢。超时只是"少一层认证"，不影响连通性。
      */
     private static final long KEY_WAIT_TIMEOUT_MILLIS = 3_000;
+
+    /** 双端并行探测，各自最多约 700ms，另给排队、控制通道往返留出余量。 */
+    private static final long ENDPOINT_WAIT_MILLIS = 2_000;
 
     /** 服务端侧指纹表 + 待定撮合门控（纯逻辑类）；身份生命周期由 HelloHandler 挂钩清理。 */
     private static final P2PKeyGate KEY_GATE = P2PKeyGate.SERVER;
@@ -260,10 +264,20 @@ public final class P2PBrokerHandlers {
             boolean direct = !offer && success;
             confirm(session.first, session.successes.get(session.requester), direct);
             confirm(session.second, session.successes.get(session.target), direct);
-            if (direct) return;
+            if (direct) {
+                // 每个撮合只记录一次，避免把客户端单向握手成功、重复回报当成直连成功。
+                LOGGER.info("[P2P-DIAG] event=broker_direct session={}", sessionId);
+                return;
+            }
         }
         if (JsonUtil.getInt(session.relayInfo, "relayPort", 0) <= 0) {
             LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_unavailable", sessionId);
+            // 旧客户端不认识 rejected，收到通知会尝试连接不存在的中转，必须按能力下发。
+            if (KEY_GATE.supportsRelayBarrier(session.requester)) {
+                var rejected = useRelay(session.target, sessionId, session.relayInfo, true);
+                rejected.json().addProperty("rejected", true);
+                session.first.send(rejected);
+            }
             return;
         }
         var host = useRelay(session.requester, sessionId, session.relayInfo, false);
@@ -340,7 +354,8 @@ public final class P2PBrokerHandlers {
         String rawFingerprint = JsonUtil.getString(message.json(), "fingerprint", "");
         if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.report(clientId, rawFingerprint,
                 JsonUtil.getBoolean(message.json(), "relayPreparation", false),
-                JsonUtil.getBoolean(message.json(), "relayBarrier", false)))) {
+                JsonUtil.getBoolean(message.json(), "relayBarrier", false),
+                JsonUtil.getBoolean(message.json(), "sessionEndpoint", false)))) {
             LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
                     rawFingerprint.length(), clientId);
             return;
@@ -427,18 +442,70 @@ public final class P2PBrokerHandlers {
         session.relayPreparation = port > 0 && port <= 65535
                 && KEY_GATE.supportsRelayPreparation(pending.requester())
                 && KEY_GATE.supportsRelayPreparation(pending.target());
-        // 向请求方发目标方的 endpoint，向目标方发请求方的 endpoint；
-        // 请求方 initiator=true（由它先发探测包）
-        requesterConn.send(exchangeMessage(sessionId, pending.target(),
-                HelloHandler.natOf(pending.target()), true, targetFingerprint, session.relayPreparation));
-        targetConn.send(exchangeMessage(sessionId, pending.requester(),
-                HelloHandler.natOf(pending.requester()), false, requesterFingerprint, session.relayPreparation));
+        // 预同步和游戏隧道可以同时建连，两个 socket 即使属于同一玩家也可能有不同映射。
+        // 双方都支持时，先取本轮端点再一起放行。混用旧端时保留原来的单次通知。
+        if (requesterFingerprint != null && targetFingerprint != null
+                && KEY_GATE.supportsSessionEndpoint(session.requester)
+                && KEY_GATE.supportsSessionEndpoint(session.target)) {
+            var first = prepareEndpoint(session.first, sessionId);
+            var second = prepareEndpoint(session.second, sessionId);
+            first.thenAcceptBoth(second, (a, b) -> {
+                if (SESSIONS.get(sessionId) != session || !session.active()) {
+                    SESSIONS.remove(sessionId, session);
+                    return;
+                }
+                // 临时地址只给本次撮合使用，绝不写入按玩家索引的 HELLO 表。
+                sendExchange(sessionId, session, a, b, requesterFingerprint, targetFingerprint, true);
+            });
+        } else {
+            sendExchange(sessionId, session, HelloHandler.natOf(session.requester), HelloHandler.natOf(session.target),
+                    requesterFingerprint, targetFingerprint, false);
+        }
         if (requesterFingerprint == null || targetFingerprint == null) {
             LOGGER.warn("撮合 {} 下发时仍有指纹缺失（请求方指纹={} 目标指纹={}），缺失侧握手不做公钥认证",
                     sessionId, requesterFingerprint != null, targetFingerprint != null);
         }
         LOGGER.debug("P2P 撮合下发: session={} 请求方={} 目标={} 降级={}",
                 sessionId, pending.requester(), pending.target(), degraded);
+    }
+
+    /**
+     * 复用控制通道的请求号，把响应绑定到指定连接和请求。只保留解码后的短字段，
+     * 错误、超时或会话号不匹配都视为没有可用映射，不将旧端口冒充新 socket 的地址。
+     */
+    private static CompletableFuture<NatInfo> prepareEndpoint(ControlConnection connection, UUID id) {
+        var json = new JsonObject();
+        json.addProperty("sessionId", id.toString());
+        json.addProperty("prepareEndpoint", true);
+        return connection.request(ControlMessage.of(MessageType.P2P_ENDPOINT_EXCHANGE, json))
+                .thenApply(reply -> {
+                    var body = reply.json();
+                    if (reply.type() != MessageType.P2P_ENDPOINT_EXCHANGE
+                            || !id.toString().equals(JsonUtil.getString(body, "sessionId", ""))
+                            || !body.has("nat") || !body.get("nat").isJsonObject()) return NatInfo.UNKNOWN;
+                    var nat = NatInfo.fromJson(body.getAsJsonObject("nat"));
+                    return nat.hasEndpoint() ? nat : NatInfo.UNKNOWN;
+                })
+                .exceptionally(failure -> NatInfo.UNKNOWN)
+                .completeOnTimeout(NatInfo.UNKNOWN, ENDPOINT_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    private static void sendExchange(UUID id, PunchSession session, NatInfo a, NatInfo b,
+                                     String firstKey, String secondKey, boolean prepared) {
+        var first = exchangeMessage(id, session.target, b, true, secondKey, session.relayPreparation);
+        var second = exchangeMessage(id, session.requester, a, false, firstKey, session.relayPreparation);
+        if (prepared) {
+            first.json().addProperty("sessionEndpoint", true);
+            second.json().addProperty("sessionEndpoint", true);
+            // 一方缺少公网地址时，另一方可能有公网 IP 或允许外部先发包。
+            // 双方都无映射则各自快失败，无需在两个被动 socket 上空等。
+            if (a.hasEndpoint() && !b.hasEndpoint()) first.json().addProperty("passive", true);
+            if (b.hasEndpoint() && !a.hasEndpoint()) second.json().addProperty("passive", true);
+            LOGGER.info("[P2P-DIAG] event=broker_endpoints session={} mapped={}", id,
+                    (a.hasEndpoint() ? 1 : 0) + (b.hasEndpoint() ? 1 : 0));
+        }
+        session.first.send(first);
+        session.second.send(second);
     }
 
     /** 惰性清理超龄会话（打洞全程秒级，两分钟未完结即视为死会话）。 */

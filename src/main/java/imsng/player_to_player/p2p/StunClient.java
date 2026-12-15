@@ -13,7 +13,11 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 极简 STUN 客户端（RFC 5389 Binding Request，DESIGN.md 第 7 节"NAT 检测"）。
@@ -25,12 +29,12 @@ import java.util.Optional;
  *   <li>解析响应中的 XOR-MAPPED-ADDRESS(0x0020) 属性，缺失时兜底解析
  *       经典 MAPPED-ADDRESS(0x0001)（兼容极旧的 RFC 3489 服务器）；</li>
  *   <li>不做 MESSAGE-INTEGRITY / FINGERPRINT 校验（Binding 探测无凭据，
- *       公共服务器也不下发），事务 ID 匹配即认为响应有效。</li>
+ *       同时校验响应来源和对应请求的事务 ID）。</li>
  * </ul>
  * <b>仅支持 IPv4</b>：本模组打洞面向家庭宽带场景，规范亦只要求 ipv4 中转地址；
  * 响应中地址族为 IPv6(0x02) 的属性直接跳过。
  * <p>
- * <b>线程模型</b>：{@link #query} 内部阻塞收发（超时 3 秒、重发 2 次），
+ * <b>线程模型</b>：同一个 socket 同时向多台服务器发请求，只有一个阻塞接收者，
  * 必须在 {@code ThreadPools.io()} 上调用，严禁 MC 主线程/Netty 事件循环调用。
  */
 public final class StunClient {
@@ -50,10 +54,6 @@ public final class StunClient {
     /** 地址族：IPv4。 */
     private static final int FAMILY_IPV4 = 0x01;
 
-    /** 单次等待响应超时（毫秒）。 */
-    private static final int RECEIVE_TIMEOUT_MILLIS = 3_000;
-    /** 首发之外的重发次数（UDP 可能丢包，共尝试 1 + RETRIES 次）。 */
-    private static final int RETRIES = 2;
     /** 接收缓冲：STUN 探测响应很小，512 字节绰绰有余。 */
     private static final int RECV_BUF_BYTES = 512;
 
@@ -65,61 +65,75 @@ public final class StunClient {
     /**
      * 用给定 socket 向指定 STUN 服务器做一次 Binding 查询。
      * <p>
-     * 会临时修改 socket 的 soTimeout，返回前恢复原值 —— 调用方（NatDetector）
-     * 在同一 socket 上串行做多次查询，且随后打洞时还要复用该 socket。
+     * 会临时修改 socket 的 soTimeout，返回前恢复原值，随后打洞时还要复用该 socket。
      *
      * @param socket 已绑定的 UDP socket（不关闭，由调用方管理生命周期）
      * @param server STUN 服务器地址（须已解析；未解析地址由调用方过滤）
      * @return 服务器观测到的本机公网映射地址；超时/解析失败返回 empty
      */
     public static Optional<InetSocketAddress> query(DatagramSocket socket, InetSocketAddress server) {
-        // 事务 ID：SecureRandom 12 字节（RFC 5389 要求密码学随机，防响应欺骗）
-        byte[] transactionId = new byte[12];
-        RANDOM.nextBytes(transactionId);
-        byte[] request = buildBindingRequest(transactionId);
+        return probe(socket, List.of(server), true).values().stream().findFirst();
+    }
 
+    /**
+     * 启动时需要比较不同目的地的映射，撮合时只要首个有效结果。
+     * 各服务器有独立事务号，同一事务的重发复用该号。只向尚未回复的服务器重发。
+     * 同一 socket 不能交给多个接收线程，否则会互相取走响应。
+     */
+    static Map<InetSocketAddress, InetSocketAddress> probe(DatagramSocket socket,
+            List<InetSocketAddress> servers, boolean firstOnly) {
+        Map<InetSocketAddress, InetSocketAddress> replies = new LinkedHashMap<>();
+        Map<InetSocketAddress, byte[]> pending = new LinkedHashMap<>();
+        for (var server : servers) {
+            if (server.isUnresolved() || server.getPort() == 0) continue;
+            byte[] id = new byte[12];
+            RANDOM.nextBytes(id);
+            pending.put(server, id);
+        }
         int originalTimeout;
         try {
             originalTimeout = socket.getSoTimeout();
         } catch (IOException e) {
-            return Optional.empty(); // socket 已关闭
+            return replies;
         }
-
+        // 首轮尽早发出，丢包时仍有一次补发机会。不可达的服务器不会串行拖慢其他探测。
+        int attempts = firstOnly ? 2 : 3;
+        long window = TimeUnit.MILLISECONDS.toNanos(firstOnly ? 350 : 500);
+        long start = System.nanoTime();
+        DatagramPacket recv = new DatagramPacket(new byte[RECV_BUF_BYTES], RECV_BUF_BYTES);
         try {
-            socket.setSoTimeout(RECEIVE_TIMEOUT_MILLIS);
-            for (int attempt = 0; attempt <= RETRIES; attempt++) {
-                try {
-                    socket.send(new DatagramPacket(request, request.length, server));
-                    // 一个超时窗口内可能收到无关包（比如迟到的上一台服务器的响应），
-                    // 循环收包直到匹配事务 ID 或窗口耗尽
-                    long deadline = System.currentTimeMillis() + RECEIVE_TIMEOUT_MILLIS;
-                    while (true) {
-                        long remain = deadline - System.currentTimeMillis();
-                        if (remain <= 0) {
-                            break; // 本次尝试超时，进入重发
-                        }
-                        socket.setSoTimeout((int) remain);
-                        DatagramPacket recv = new DatagramPacket(new byte[RECV_BUF_BYTES], RECV_BUF_BYTES);
-                        socket.receive(recv);
-                        Optional<InetSocketAddress> mapped = parseResponse(
-                                Arrays.copyOf(recv.getData(), recv.getLength()), transactionId);
-                        if (mapped.isPresent()) {
-                            return mapped;
-                        }
-                        // 不匹配：继续在剩余窗口内等
+            for (int round = 1; round <= attempts && !pending.isEmpty(); round++) {
+                for (var entry : pending.entrySet()) {
+                    byte[] request = buildBindingRequest(entry.getValue());
+                    try {
+                        socket.send(new DatagramPacket(request, request.length, entry.getKey()));
+                    } catch (IOException e) {
+                        if (socket.isClosed()) return replies;
+                        LOGGER.debug("STUN 发送失败: {}", e.getClass().getSimpleName());
                     }
-                } catch (SocketTimeoutException e) {
-                    // 超时进入下一次重发
-                } catch (IOException e) {
-                    // 网络错误（ICMP 端口不可达等）：该服务器视为不可用
-                    LOGGER.debug("STUN 查询 {} 失败: {}", server, e.toString());
-                    return Optional.empty();
+                }
+                while (!pending.isEmpty()) {
+                    long remaining = round * window - (System.nanoTime() - start);
+                    if (remaining <= 0) break;
+                    socket.setSoTimeout((int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+                    recv.setLength(RECV_BUF_BYTES);
+                    try {
+                        socket.receive(recv);
+                    } catch (SocketTimeoutException e) {
+                        break;
+                    }
+                    var source = (InetSocketAddress) recv.getSocketAddress();
+                    byte[] id = pending.get(source);
+                    if (id == null) continue;
+                    var mapped = parseResponse(Arrays.copyOf(recv.getData(), recv.getLength()), id);
+                    if (mapped.isEmpty()) continue;
+                    replies.put(source, mapped.get());
+                    pending.remove(source);
+                    if (firstOnly) return replies;
                 }
             }
-            return Optional.empty();
         } catch (IOException e) {
-            // setSoTimeout 失败（socket 被并发关闭）
-            return Optional.empty();
+            LOGGER.debug("STUN 接收结束: {}", e.getClass().getSimpleName());
         } finally {
             try {
                 socket.setSoTimeout(originalTimeout);
@@ -127,6 +141,7 @@ public final class StunClient {
                 // socket 已被并发关闭，无需恢复
             }
         }
+        return replies;
     }
 
     /** 构造 Binding Request 帧：20 字节头，无属性。 */
@@ -158,8 +173,8 @@ public final class StunClient {
                 || !Arrays.equals(txId, expectTransactionId)) {
             return Optional.empty();
         }
-        // 属性区实际可用长度取声明值与真实剩余的较小者（防畸形长度越界）
-        int attrEnd = Math.min(20 + msgLen, data.length);
+        if (msgLen != data.length - 20 || (msgLen & 3) != 0) return Optional.empty();
+        int attrEnd = data.length;
 
         InetSocketAddress xorMapped = null;
         InetSocketAddress plainMapped = null;
@@ -170,7 +185,7 @@ public final class StunClient {
             int attrLen = ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
             int valueStart = pos + 4;
             if (valueStart + attrLen > attrEnd) {
-                break; // 畸形属性长度，终止解析
+                return Optional.empty();
             }
             if (attrType == ATTR_XOR_MAPPED_ADDRESS) {
                 xorMapped = parseAddressAttr(data, valueStart, attrLen, true);
@@ -196,7 +211,7 @@ public final class StunClient {
      * 仅接受 IPv4；IPv6 返回 null（本模组打洞只做 IPv4，见类 Javadoc）。
      */
     private static InetSocketAddress parseAddressAttr(byte[] data, int start, int len, boolean xor) {
-        if (len < 8) {
+        if (len != 8) {
             return null; // IPv4 属性值固定 8 字节
         }
         int family = data[start + 1] & 0xFF;
@@ -214,7 +229,7 @@ public final class StunClient {
         }
         try {
             InetAddress ip = InetAddress.getByAddress(addr);
-            if (!(ip instanceof Inet4Address)) {
+            if (!(ip instanceof Inet4Address) || port == 0 || ip.isAnyLocalAddress() || ip.isMulticastAddress()) {
                 return null;
             }
             return new InetSocketAddress(ip, port);

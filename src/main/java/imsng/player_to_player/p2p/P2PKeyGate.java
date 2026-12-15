@@ -53,7 +53,8 @@ public final class P2PKeyGate {
     }
 
     /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
-    private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier) { }
+    private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier,
+                       boolean sessionEndpoint) { }
     private final Map<UUID, Key> fingerprints = new ConcurrentHashMap<>();
 
     /** sessionId → 待定撮合。 */
@@ -79,11 +80,16 @@ public final class P2PKeyGate {
     }
 
     public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier) {
+        return report(clientId, fingerprint, relayPreparation, relayBarrier, false);
+    }
+
+    public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier,
+                          boolean sessionEndpoint) {
         String normalized = KeyFingerprint.normalize(fingerprint);
         if (clientId == null || normalized == null) {
             return false;
         }
-        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier));
+        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier, sessionEndpoint));
         return true;
     }
 
@@ -102,6 +108,12 @@ public final class P2PKeyGate {
     public boolean supportsRelayBarrier(UUID clientId) {
         Key key = fingerprints.get(clientId);
         return key != null && key.relayBarrier();
+    }
+
+    /** 仅在本次控制连接上主动声明过的客户端才能收到带请求号的端点准备消息。 */
+    public boolean supportsSessionEndpoint(UUID clientId) {
+        Key key = fingerprints.get(clientId);
+        return key != null && key.sessionEndpoint();
     }
 
     /** 清除某客户端的指纹（新 HELLO / 完全离线时调用）。 */

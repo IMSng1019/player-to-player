@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
@@ -22,9 +23,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * NAT 类型探测（规范"玩家加载模组：检查玩家的路由器的nat类型以及是否可以p2p链接"，
  * DESIGN.md 第 7 节）。
  * <p>
- * 依次向多个公共 STUN 服务器发 Binding Request，按观测结果分类：
+ * 从同一个 UDP 端口并行向多个公共 STUN 服务器发 Binding Request，按观测结果分类：
  * <ul>
- *   <li>全部无响应 → {@link NatType#UDP_BLOCKED}（UDP 出站被防火墙阻断）；</li>
+ *   <li>全部无响应 → {@link NatType#UNKNOWN}（不能据此判定所有 UDP 都被阻断）；</li>
  *   <li>映射地址 == 本机绑定地址（公网 IP 是本机网卡地址且端口一致）
  *       → {@link NatType#OPEN_INTERNET}；</li>
  *   <li>不同服务器观测到不同映射端口 → {@link NatType#SYMMETRIC}
@@ -44,10 +45,7 @@ public final class NatDetector {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/nat");
 
-    /**
-     * 公共 STUN 服务器列表（DESIGN.md：公共 STUN + 中转端内置 STUN，
-     * 后者 Phase 2 接入）。DNS 解析失败的条目直接跳过。
-     */
+    /** 只使用客户端内置的公共 STUN 服务器，控制消息不能指定探测目的地。 */
     private static final String[][] STUN_SERVERS = {
             {"stun.l.google.com", "19302"},
             {"stun.cloudflare.com", "3478"},
@@ -57,19 +55,54 @@ public final class NatDetector {
     /** 探测后寄存的 socket（供打洞复用）；探测失败/UDP 阻断时为 null。 */
     private static final AtomicReference<DatagramSocket> PROBE_SOCKET = new AtomicReference<>();
 
+    /** 撮合不等 DNS。启动时每解析出一个 IPv4 地址即可独立用于本轮探测。 */
+    private static final Set<InetSocketAddress> RESOLVED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private NatDetector() {
     }
 
     /**
-     * 异步探测 NAT 类型（在 {@link ThreadPools#io()} 上执行，探测总耗时
-     * 最长约 3 服务器 × 3 次 × 3 秒，不阻塞调用线程）。
+     * 异步探测 NAT 类型。并行解析域名，UDP 观测窗口总计约 1.5 秒。
      *
      * @param preferredLocalUdpPort 期望绑定的本地 UDP 端口（config.p2pUdpPort）；
      *                              被占用或非法时退回 0 由系统随机分配
      * @return 探测结果（永不异常完成；内部错误一律折算为 UNKNOWN/UDP_BLOCKED）
      */
     public static CompletableFuture<NatInfo> detect(int preferredLocalUdpPort) {
-        return CompletableFuture.supplyAsync(() -> detectBlocking(preferredLocalUdpPort), ThreadPools.io());
+        List<CompletableFuture<Void>> resolving = new ArrayList<>();
+        for (String[] entry : STUN_SERVERS) {
+            resolving.add(CompletableFuture.runAsync(() -> {
+                try {
+                    for (var ip : InetAddress.getAllByName(entry[0])) {
+                        if (ip instanceof Inet4Address) {
+                            RESOLVED.add(new InetSocketAddress(ip, Integer.parseInt(entry[1])));
+                            break;
+                        }
+                    }
+                } catch (UnknownHostException e) {
+                    LOGGER.debug("STUN 服务器 DNS 解析失败，跳过: {}", entry[0]);
+                }
+            }, ThreadPools.io()));
+        }
+        return CompletableFuture.allOf(resolving.toArray(CompletableFuture[]::new))
+                .thenApplyAsync(ignored -> detectBlocking(preferredLocalUdpPort), ThreadPools.io());
+    }
+
+    /**
+     * 必须在稍后执行握手的同一个 socket 上查询。多路连接并存时，首个连接通常
+     * 已经独占启动端口，新端口绝不能沿用它的映射。仅同端口查询超时保留旧候选。
+     */
+    static NatInfo sessionEndpoint(DatagramSocket socket, NatInfo previous) {
+        int port = socket.getLocalPort();
+        var mapped = StunClient.probe(socket, List.copyOf(RESOLVED), true).values().stream().findFirst();
+        if (mapped.isPresent()) {
+            var address = mapped.get();
+            var type = previous != null && previous.type() == NatType.SYMMETRIC
+                    ? NatType.SYMMETRIC : classify(List.of(address), port);
+            return new NatInfo(type, address.getAddress().getHostAddress(), address.getPort(), port);
+        }
+        if (previous != null && previous.localPort() == port && previous.hasEndpoint()) return previous;
+        return new NatInfo(NatType.UNKNOWN, "", 0, port);
     }
 
     /**
@@ -95,28 +128,12 @@ public final class NatDetector {
         }
         int localPort = socket.getLocalPort();
 
-        // 逐台服务器查询，记录每台观测到的映射地址
-        List<InetSocketAddress> observations = new ArrayList<>();
-        for (String[] entry : STUN_SERVERS) {
-            InetSocketAddress server;
-            try {
-                // 显式解析，未知主机（离线/DNS 污染）直接跳过该服务器
-                server = new InetSocketAddress(InetAddress.getByName(entry[0]), Integer.parseInt(entry[1]));
-            } catch (UnknownHostException e) {
-                LOGGER.debug("STUN 服务器 DNS 解析失败，跳过: {}", entry[0]);
-                continue;
-            }
-            StunClient.query(socket, server).ifPresent(mapped -> {
-                LOGGER.debug("STUN {} 已观测到映射", entry[0]);
-                observations.add(mapped);
-            });
-        }
+        var observations = List.copyOf(StunClient.probe(socket, List.copyOf(RESOLVED), false).values());
 
         if (observations.isEmpty()) {
-            // 所有服务器都无响应：UDP 出站被阻断（或所有服务器恰好都挂了，保守判死）
             socket.close();
-            LOGGER.info("[P2P-DIAG] event=nat_probe type=UDP_BLOCKED replies=0");
-            return new NatInfo(NatType.UDP_BLOCKED, "", 0, localPort);
+            LOGGER.info("[P2P-DIAG] event=nat_probe type=UNKNOWN replies=0");
+            return new NatInfo(NatType.UNKNOWN, "", 0, localPort);
         }
 
         NatType type = classify(observations, localPort);

@@ -34,9 +34,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * 处理服务端/中转端下发的 {@link MessageType#P2P_ENDPOINT_EXCHANGE}：
  * <ol>
  *   <li>解析对端 endpoint / NAT 类型 / initiator 标记（入站字段按不可信校验）；</li>
- *   <li>用双方 NAT 类型做 {@link NatType#punchLikely} 预判 —— 明显无望
- *       （UDP 阻断 / 双对称）直接回报失败，省掉 5 秒白等，服务端可立刻
- *       安排中转降级；</li>
+ *   <li>新版撮合先在本次 socket 上查询地址，再用同一 socket 打洞。启动时的 NAT 分类
+ *       仅供诊断，旧版一次性下发仍按 {@link NatType#punchLikely} 预判；</li>
  *   <li>否则在 {@code ThreadPools.io()} 上执行 {@link HolePuncher#punch}
  *       （优先复用 NAT 探测遗留的 socket 命中已有映射，其次按
  *       {@code NodeContext.natInfo().localPort} 新建）；</li>
@@ -80,6 +79,18 @@ public final class P2PSessions {
     private static final Map<String, Long> CANCELLED = new ConcurrentHashMap<>();
     /** 中心已选择中转或会话被取消时，立即唤醒阻塞在 UDP receive 中的打洞任务。 */
     private static final Map<String, DatagramSocket> PUNCHES = new ConcurrentHashMap<>();
+    /** 只在类锁下操作。中心合并两端应答之前，端口必须保持占用且不能有第二个接收者。 */
+    private static final Map<String, Reservation> RESERVED = new java.util.HashMap<>();
+    private static final int MAX_RESERVED = 32;
+
+    private static final class Reservation {
+        final DatagramSocket socket;
+        boolean ready;
+
+        Reservation(DatagramSocket socket) {
+            this.socket = socket;
+        }
+    }
     /** 已收到中心决定但尚未连通中转时，同一撮合号的排队 UDP 任务不得再启动。 */
     private static final Set<String> RELAY_CONNECTING = new java.util.HashSet<>();
     /** 只在当前世界短期记住使用过中转的对端，不按 NAT 类型对所有玩家降级。 */
@@ -263,6 +274,8 @@ public final class P2PSessions {
     public static synchronized void closeAll() {
         GENERATION.incrementAndGet();
         broker = null;
+        RESERVED.values().forEach(reservation -> reservation.socket.close());
+        RESERVED.clear();
         PUNCHES.keySet().forEach(P2PSessions::stopPunch);
         RELAY_CONNECTING.clear();
         RECENT_RELAY.clear();
@@ -312,6 +325,49 @@ public final class P2PSessions {
 
     // ------------------------------------------------------------ 消息处理
 
+    /** 只在 IO 线程运行。类锁只保护占位、交接和清理，绝不跨 STUN 收包持锁。 */
+    private static void prepareEndpoint(ControlConnection server, ControlMessage request, String id, long generation) {
+        var reply = new JsonObject();
+        reply.addProperty("sessionId", id);
+        NatInfo previous = NodeContext.get().natInfo();
+        try {
+            Reservation reservation;
+            synchronized (P2PSessions.class) {
+                if (generation != GENERATION.get() || !server.isOpen() || CANCELLED.containsKey(id)
+                        || RESERVED.containsKey(id) || RESERVED.size() >= MAX_RESERVED || PUNCHES.containsKey(id)
+                        || RELAY_CONNECTING.contains(id) || SESSIONS.containsKey(id)) return;
+                reservation = new Reservation(obtainSocket(previous));
+                RESERVED.put(id, reservation);
+            }
+            // 对端离线或中心未下发最终地址也能回收。按实例删除，不能关掉已交付的通道。
+            ThreadPools.scheduler().schedule(() -> {
+                synchronized (P2PSessions.class) {
+                    if (RESERVED.remove(id, reservation)) reservation.socket.close();
+                }
+            }, 5, TimeUnit.SECONDS);
+            var endpoint = NatDetector.sessionEndpoint(reservation.socket, previous);
+            synchronized (P2PSessions.class) {
+                if (RESERVED.get(id) != reservation) return;
+                reservation.ready = true;
+                reply.add("nat", endpoint.toJson());
+            }
+            LOGGER.info("[P2P-DIAG] event=endpoint_prepared session={} mapped={} port_changed={}",
+                    parseUuid(id), endpoint.hasEndpoint(), previous != null && previous.localPort() != endpoint.localPort());
+        } catch (SocketException e) {
+            LOGGER.debug("会话 {} 无法预留 UDP 端口", parseUuid(id));
+        } finally {
+            // 无法创建 socket 时仍回执，让中心无需等到准备超时。
+            if (generation == GENERATION.get() && server.isOpen()) {
+                server.send(request.reply(MessageType.P2P_ENDPOINT_EXCHANGE, reply, null));
+            }
+        }
+    }
+
+    private static synchronized void releaseReservation(String id) {
+        Reservation reservation = RESERVED.remove(id);
+        if (reservation != null) reservation.socket.close();
+    }
+
     /**
      * 处理 P2P_ENDPOINT_EXCHANGE（Netty 事件循环线程 —— 只做解析与预判，
      * 打洞阻塞逻辑丢给 IO 线程）。
@@ -329,7 +385,16 @@ public final class P2PSessions {
             LOGGER.warn("P2P_ENDPOINT_EXCHANGE 缺失/非法 sessionId，忽略");
             return; // 连 sessionId 都没有，无法回报，只能丢弃
         }
-        if (peerIp.isEmpty() || peerPort <= 0 || peerPort > 0xFFFF) {
+        if (msg.hasRid() && JsonUtil.getBoolean(json, "prepareEndpoint", false)) {
+            if (parseUuid(sessionId) != null) {
+                ThreadPools.io().execute(() -> prepareEndpoint(serverConn, msg, sessionId, generation));
+            }
+            return;
+        }
+        boolean prepared = JsonUtil.getBoolean(json, "sessionEndpoint", false);
+        boolean passive = prepared && JsonUtil.getBoolean(json, "passive", false);
+        if (!passive && (peerIp.isEmpty() || peerPort <= 0 || peerPort > 0xFFFF)) {
+            releaseReservation(sessionId);
             LOGGER.warn("[P2P-DIAG] event=punch_skipped session={} peer={} reason=invalid_endpoint",
                     parseUuid(sessionId), peerClientId);
             reportResult(serverConn, sessionId, false);
@@ -352,10 +417,16 @@ public final class P2PSessions {
                     sessionId, rawPeerFingerprint.length());
         }
 
-        // NAT 预判：明显打不通就不浪费 5 秒，直接失败让服务端走中转
+        // 会话端点交换必须有控制信道指纹。不能把无认证的旧版握手扩展到被动监听场景。
+        if (prepared && (peerFingerprint == null || peerClientId == null)) {
+            releaseReservation(sessionId);
+            reportResult(serverConn, sessionId, false);
+            return;
+        }
+        // 启动检测只能近似描述当时的映射，不能否决一次已经取得有效候选的新撮合。
         NatInfo localNat = NodeContext.get().natInfo();
         NatType localType = localNat != null ? localNat.type() : NatType.UNKNOWN;
-        if (!localType.punchLikely(peerNat)) {
+        if (!prepared && !localType.punchLikely(peerNat)) {
             LOGGER.info("[P2P-DIAG] event=punch_skipped session={} peer={} reason=nat local_nat={} peer_nat={}",
                     parseUuid(sessionId), peerClientId, localType, peerNat);
             reportResult(serverConn, sessionId, false);
@@ -369,13 +440,23 @@ public final class P2PSessions {
         ThreadPools.io().execute(() -> {
             DatagramSocket socket = null;
             try {
-                InetSocketAddress peerEndpoint =
-                        new InetSocketAddress(InetAddress.getByName(peerIp), peerPort);
+                InetSocketAddress peerEndpoint = passive ? null
+                        : new InetSocketAddress(InetAddress.getByName(peerIp), peerPort);
                 synchronized (P2PSessions.class) {
                     if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
                             || PUNCHES.containsKey(sessionId) || SESSIONS.containsKey(sessionId)
                             || RELAY_CONNECTING.contains(sessionId)) return;
-                    socket = obtainSocket(localNat);
+                    if (prepared) {
+                        Reservation reservation = RESERVED.remove(sessionId);
+                        // 新端绝不在最后一刻另开随机端口。超时或仍在探测中的 socket 直接交给中转兜底。
+                        if (reservation == null || !reservation.ready) {
+                            if (reservation != null) reservation.socket.close();
+                            throw new SocketException("本轮 UDP 端口未就绪");
+                        }
+                        socket = reservation.socket;
+                    } else {
+                        socket = obtainSocket(localNat);
+                    }
                     PUNCHES.put(sessionId, socket);
                 }
                 AtomicBoolean peerSeen = new AtomicBoolean();
@@ -383,9 +464,9 @@ public final class P2PSessions {
                 // 复用本会话密钥对：保证 KEY 包里发出的公钥与已上报给服务端的指纹同源
                 P2PChannel channel = HolePuncher.punch(socket, peerEndpoint, sessionId, initiator,
                         sessionKeyPair(), peerFingerprint, () -> peerSeen.set(true));
-                if (coordinated) {
-                    // 两端都曾预备时，打洞最后一包可能与中心的中转决定交叉。
-                    // 等待中心确认再交付 UDP，不让两条通道先后触发同一登录/合并。
+                if (prepared || coordinated) {
+                    // 单侧拿到公钥时，对侧可能尚未收到最后一个 KEY。新版即使禁用中转
+                    // 也等双端成功才交付，避免半条通道触发登录或合并。
                     serverConn.request(result(sessionId, true)).whenComplete((reply, failure) -> {
                         boolean direct = failure == null && reply != null && reply.type() == MessageType.P2P_RESULT
                                 && JsonUtil.getBoolean(reply.json(), "direct", false);
@@ -411,6 +492,7 @@ public final class P2PSessions {
     }
 
     private static void stopPunch(String id) {
+        releaseReservation(id);
         DatagramSocket socket = PUNCHES.remove(id);
         if (socket != null) socket.close();
     }
@@ -465,7 +547,7 @@ public final class P2PSessions {
             try {
                 return new DatagramSocket(preferredPort);
             } catch (SocketException e) {
-                LOGGER.warn("打洞端口 {} 绑定失败({})，改用随机端口", preferredPort, e.getMessage());
+                LOGGER.debug("首选打洞端口已被占用，改用随机端口");
             }
         }
         return new DatagramSocket(0);
@@ -597,6 +679,7 @@ public final class P2PSessions {
         json.addProperty("fingerprint", fingerprint);
         json.addProperty("relayPreparation", true);
         json.addProperty("relayBarrier", true);
+        json.addProperty("sessionEndpoint", true);
         NatInfo nat = NodeContext.get().natInfo();
         if (nat != null && nat.publicPort() > 0) json.add("nat", nat.toJson());
         try {

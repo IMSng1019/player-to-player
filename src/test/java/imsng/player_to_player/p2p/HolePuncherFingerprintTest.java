@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -185,6 +186,67 @@ class HolePuncherFingerprintTest {
                 initiator.resendKey();
                 assertTrue(initiator.awaitKeyPackets(2, 5_000),
                         "握手补偿路径必须保持可用（指纹校验不得关掉 handshakeReply）");
+            } finally {
+                channel.close();
+            }
+        }
+    }
+
+    @Test
+    void reachablePeerCanAcceptAnAuthenticatedPunchWithoutKnowingTheSourcePort() throws Exception {
+        KeyPair keyA = SessionCrypto.generateKeyPair();
+        KeyPair keyB = SessionCrypto.generateKeyPair();
+        // B 的 STUN 无响应，仍可主动向已知地址 A 发包。A 只能从实际来包获知 B 的端口。
+        try (var a = loopbackSocket(); var b = loopbackSocket()) {
+            var address = (InetSocketAddress) a.getLocalSocketAddress();
+            var active = CompletableFuture.supplyAsync(() ->
+                    punchOrFail(b, address, keyB, KeyFingerprint.of(keyA), false));
+            var first = HolePuncher.punch(a, null, SESSION, true, keyA, KeyFingerprint.of(keyB));
+            try {
+                var second = active.get(3, TimeUnit.SECONDS);
+                try {
+                    assertEquals(b.getLocalSocketAddress(), first.peer());
+                    assertEquals(address, second.peer());
+                } finally {
+                    second.close();
+                }
+            } finally {
+                first.close();
+            }
+        }
+    }
+
+    @Test
+    void invalidHandshakePacketsCannotTakeOverTheProbe() throws Exception {
+        try (var local = loopbackSocket(); var expected = loopbackSocket(); var unrelated = loopbackSocket()) {
+            var address = (InetSocketAddress) expected.getLocalSocketAddress();
+            var seen = new AtomicInteger();
+            // 先入队会话号相同的无效包。它们都不应改变探测目的地、触发 KEY 或阻止中转预备。
+            for (byte[] packet : new byte[][] { HolePuncher.textPacket("UNKNOWN", SESSION),
+                    HolePuncher.keyPacket(SESSION, new byte[0]) }) {
+                unrelated.send(new DatagramPacket(packet, packet.length, local.getLocalSocketAddress()));
+            }
+            var key = SessionCrypto.generateKeyPair();
+            var result = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return HolePuncher.punch(local, address, SESSION, true, null, KeyFingerprint.of(key),
+                            seen::incrementAndGet);
+                } catch (IOException ex) {
+                    throw new IllegalStateException(ex);
+                }
+            });
+            expected.setSoTimeout(1500);
+            var probe = new DatagramPacket(new byte[256], 256);
+            expected.receive(probe);
+            probe.setLength(256);
+            expected.receive(probe);
+            assertEquals(0, seen.get());
+            byte[] valid = HolePuncher.keyPacket(SESSION, SessionCrypto.encodePublicKey(key));
+            expected.send(new DatagramPacket(valid, valid.length, local.getLocalSocketAddress()));
+            var channel = result.get(2, TimeUnit.SECONDS);
+            try {
+                assertEquals(address, channel.peer());
+                assertEquals(1, seen.get());
             } finally {
                 channel.close();
             }
