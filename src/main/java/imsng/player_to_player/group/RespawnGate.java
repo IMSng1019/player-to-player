@@ -43,7 +43,8 @@ public final class RespawnGate {
         return prepare(overworld, overworld.getSharedSpawnPos());
     }
 
-    private static boolean prepare(ServerLevel level, BlockPos spawn) {
+    /** 末地平台也会同步读写邻列，和重生共用这张有限期的短票，离开传送门自动到期。 */
+    static boolean prepare(ServerLevel level, BlockPos spawn) {
         ChunkClaimClient claims = GroupRuntime.claims();
         if (claims == null) return false;
         ChunkPos center = new ChunkPos(spawn);

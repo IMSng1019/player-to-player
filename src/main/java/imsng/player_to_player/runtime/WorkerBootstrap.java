@@ -98,17 +98,23 @@ public final class WorkerBootstrap {
                 // 父进程死亡时先冻结唯一写者，不允许失联后继续生成/演算；再走原版保存停止。
                 GroupRuntime.setTickFrozen(true);
                 MinecraftServer server = GroupRuntime.server();
-                if (server != null) server.halt(false);
-                RELEASE.countDown();
+                remoteConnected = false;
+                if (server == null || retired || stopping) {
+                    if (server != null) server.halt(false);
+                    RELEASE.countDown();
+                    return;
+                }
+                // 突然失去父进程后无法再收到任何 release ACK。先把旧卸载快照收进本地清单，
+                // 再运行原版存盘。独立 JVM 的生命周期线程等待原子落盘，不能抢先退出。
+                stopping = true;
+                GroupRuntime.beginLocalExit(UUID.randomUUID()).whenComplete((manifest, failure) -> {
+                    server.halt(false);
+                    if (failure != null) RELEASE.countDown();
+                });
+                // JVM 退出保险只解除本模组自己的存活屏障；世界仍在保存时不强行结束。
+                ThreadPools.scheduler().schedule(RELEASE::countDown, 120, TimeUnit.SECONDS);
             });
-            ControlConnection ipc = client.connect();
-            rpc.attach(ipc);
-            JsonObject hello = new JsonObject();
-            hello.addProperty("token", spec.get("token").getAsString());
-            hello.addProperty("runtimeId", spec.get("runtimeId").getAsString());
-            ControlMessage ack = ipc.request(ControlMessage.of(MessageType.HELLO, hello)).get(20, TimeUnit.SECONDS);
-            if (ack.type() != MessageType.HELLO_ACK || !JsonUtil.getBoolean(ack.json(), "accepted", false))
-                throw new IOException("父进程IPC身份验证失败");
+            // HELLO 绑定后父进程即可并发转发消息。先发布处理器表，避免首帧元数据丢失。
             HandlerRegistry registry = (type, handler) -> {
                 if (FORWARDED.putIfAbsent(type, handler) != null) throw new IllegalStateException("重复worker处理器");
             };
@@ -119,6 +125,19 @@ public final class WorkerBootstrap {
             LocalPermissions.register(registry);
             MetadataClient.register(registry);
             MetadataEvents.install(registry);
+            registry.on(MessageType.CHUNK_OWNERSHIP_CHANGED, (connection, message) -> {
+                var claims = GroupRuntime.claims();
+                if (claims != null && message.json().has("changedGroups"))
+                    for (var id : message.json().getAsJsonArray("changedGroups")) claims.wakeBlockedClaims(UUID.fromString(id.getAsString()));
+            });
+            ControlConnection ipc = client.connect();
+            rpc.attach(ipc);
+            JsonObject hello = new JsonObject();
+            hello.addProperty("token", spec.get("token").getAsString());
+            hello.addProperty("runtimeId", spec.get("runtimeId").getAsString());
+            ControlMessage ack = ipc.request(ControlMessage.of(MessageType.HELLO, hello)).get(20, TimeUnit.SECONDS);
+            if (ack.type() != MessageType.HELLO_ACK || !JsonUtil.getBoolean(ack.json(), "accepted", false))
+                throw new IOException("父进程IPC身份验证失败");
             // Loader已解析全部模组容器；在arm之前核对真正加载的服务端模组，失败不得
             // 启动任何组世界tick。目录哈希与运行容器校验是两个不同的完成条件。
             var manifest = imsng.player_to_player.env.EnvironmentManifest.fromJson(spec.getAsJsonObject("primaryManifest"));
@@ -128,11 +147,6 @@ public final class WorkerBootstrap {
             var problems = imsng.player_to_player.env.ClientEnvironmentCompatibility.check(
                     FabricLoader.getInstance().getGameDir(), manifest, loaded.mods(), "server");
             if (!problems.isEmpty()) throw new IOException("实际服务端模组不匹配: " + String.join("; ", problems));
-            registry.on(MessageType.CHUNK_OWNERSHIP_CHANGED, (connection, message) -> {
-                var claims = GroupRuntime.claims();
-                if (claims != null && message.json().has("changedGroups"))
-                    for (var id : message.json().getAsJsonArray("changedGroups")) claims.wakeBlockedClaims(UUID.fromString(id.getAsString()));
-            });
             GroupServerHooks.register();
             net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server ->
                     rpc.emit("server_stopped", new JsonObject(), null));
@@ -158,6 +172,11 @@ public final class WorkerBootstrap {
             GroupRuntime.setExitBundleListener(bundle -> {
                 try {
                     WorkerExitBundleStore.write(bundlePath, bundle);
+                    if (rpc.connection() == null) {
+                        // IPC 永久断开时，原子本地文件即为可保留的最后副本；绝不补发中心提交。
+                        RELEASE.countDown();
+                        return;
+                    }
                     // 收到父进程已读取并接受的确认才算发布成功；现有退出发布器会在失败时
                     // 重试，同一本机文件可幂等恢复，不能把一条未确认事件当成尾部已交付。
                     rpc.request("exit_bundle", bundle.manifest().toJson()).get();
@@ -241,6 +260,28 @@ public final class WorkerBootstrap {
                     return GroupRuntime.beginExitDrain(UUID.fromString(message.json().get("shutdownId").getAsString()))
                             .thenApply(manifest -> ControlMessage.of(MessageType.WORKER_EVENT, manifest.toJson()));
                 }
+                case "exit_local" -> {
+                    // 父进程已放弃重放本事务。单向切入本地隔离，既不提交元数据，
+                    // 也不伪造中心 ACK。原版停服和最终包持久化仍走相同生命周期。
+                    UUID shutdown = UUID.fromString(message.json().get("shutdownId").getAsString());
+                    MinecraftServer server = GroupRuntime.server();
+                    if (server == null || retired) throw new IllegalStateException("无法隔离非当前计算实例");
+                    remoteConnected = false;
+                    MetadataClient.disconnected();
+                    GroupRuntime.setTickFrozen(true);
+                    stopping = true;
+                    return GroupRuntime.beginLocalExit(shutdown).thenApply(manifest -> {
+                        if (!shutdown.equals(manifest.shutdownId()))
+                            throw new IllegalStateException("本地退出请求与已有事务不一致");
+                        return ControlMessage.of(MessageType.WORKER_EVENT, manifest.toJson());
+                    });
+                }
+                case "exit_local_stop" -> {
+                    if (remoteConnected || !stopping || !GroupRuntime.isExitDraining())
+                        throw new IllegalStateException("本机退出尚未生成隔离清单");
+                    var server = GroupRuntime.server();
+                    if (server != null) server.halt(false);
+                }
                 case "exit_adopt" -> {
                     ExitManifest manifest = ExitManifest.fromJson(message.json());
                     GroupRuntime.adoptExitManifest(manifest);
@@ -258,6 +299,7 @@ public final class WorkerBootstrap {
                 case "freeze" -> GroupRuntime.setTickFrozen(message.json().get("frozen").getAsBoolean());
                 case "metadata_disconnect" -> { remoteConnected = false; MetadataClient.disconnected(); }
                 case "metadata_sync" -> {
+                    if (stopping || retired) throw new IllegalStateException("停止中的计算实例不能恢复实时网络");
                     remoteConnected = true;
                     return MetadataClient.synchronize(GroupRuntime.server(), new RemoteControl()).thenApply(snapshot -> {
                         JsonObject result = new JsonObject(); result.addProperty("worldId", snapshot.worldId());
@@ -463,6 +505,7 @@ public final class WorkerBootstrap {
             rpc.request(WorkerEnvelope.wrap("remote_send", message));
         }
         @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+            if (!isOpen()) return CompletableFuture.failedFuture(new IOException("中心控制通路已断开"));
             var envelope = WorkerEnvelope.wrap(shutdown == null ? "remote_request" : "exit_metadata", message);
             if (shutdown != null) envelope.json().addProperty("shutdownId", shutdown.toString());
             return rpc.request(envelope).thenApply(WorkerEnvelope::unwrap);

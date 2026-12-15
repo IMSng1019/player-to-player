@@ -10,6 +10,8 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.ControlServer;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
+import imsng.player_to_player.p2p.NatInfo;
+import imsng.player_to_player.p2p.NatType;
 import imsng.player_to_player.registry.PlayerTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -27,6 +29,48 @@ import static org.junit.jupiter.api.Assertions.*;
 class P2PBrokerRelayTest {
     private final String host = InetAddress.getLoopbackAddress().getHostAddress();
     private final ControlServer center = new ControlServer(host, 0);
+
+    @Test
+    void lateNatAndConfirmedHostRegistrationAreUsedInTheSameSession(@TempDir Path temp) throws Exception {
+        var config = new GlobalConfig();
+        config.serverActsAsRelay = true;
+        config.relayPort = 25581;
+        center.on(MessageType.HELLO, new HelloHandler(config, new ComputeTable(),
+                new EnvironmentSnapshotManager(temp.resolve("world"), temp.resolve("cache"), List.of(), 10),
+                "test", new PlayerTable(), null));
+        center.onDisconnect(c -> { if (c.peerId() != null) HelloHandler.unregister(c.peerId(), c); });
+        P2PBrokerHandlers.register(center, config);
+        center.start();
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            // HELLO 先于 NAT 检测。发起方补报后立刻请求连接，接待方必须拿到新端点。
+            var key = new JsonObject();
+            key.addProperty("fingerprint", "a".repeat(64));
+            key.addProperty("relayBarrier", true);
+            key.add("nat", new NatInfo(NatType.PORT_RESTRICTED_CONE, host, 12345, 12345).toJson());
+            first.connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            second.connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            // 控制通道的有序往返，保证接待方的能力协商已结束。
+            second.confirm(UUID.randomUUID().toString());
+            String id = first.connect(second);
+            first.exchange(id);
+            var exchange = second.received.poll(5, TimeUnit.SECONDS);
+            assertNotNull(exchange);
+            assertEquals(12345, exchange.json().get("port").getAsInt());
+            first.failure(id);
+            var use = second.received.poll(5, TimeUnit.SECONDS);
+            assertNotNull(use);
+            assertEquals(MessageType.P2P_USE_RELAY, use.type());
+            assertTrue(use.hasRid());
+            assertTrue(first.received.isEmpty(), "接待方未登记时不得通知请求方发送游戏数据");
+            JsonObject reply = new JsonObject();
+            reply.addProperty("sessionId", id);
+            reply.addProperty("ready", true);
+            second.connection.send(use.reply(MessageType.P2P_USE_RELAY, reply, null));
+            assertEquals(id, first.receive(MessageType.P2P_USE_RELAY));
+        } finally {
+            center.stop();
+        }
+    }
 
     @Test
     void bothMustOfferAndLateDirectCannotOverrideRelay(@TempDir Path temp) throws Exception {

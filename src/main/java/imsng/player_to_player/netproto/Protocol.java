@@ -33,7 +33,11 @@ public final class Protocol {
     /** 心跳发送间隔（秒）。 */
     public static final int HEARTBEAT_INTERVAL_SECONDS = 30;
 
-    /** 心跳超时（秒）：超过该时长无任何入站消息则判定连接死亡。 */
+    /** 读空闲时主动探活；持续写入不会掩盖半开连接。 */
+    static final int PROBE_INTERVAL_SECONDS = 5;
+    /** 活跃控制连接在第 2 个探测周期暂缓路由，第 4 个周期仍无入站帧才断开。 */
+    static final int SESSION_TIMEOUT_SECONDS = 4 * PROBE_INTERVAL_SECONDS;
+    /** 未登记的入站连接仍使用较宽松的初始超时。 */
     public static final int HEARTBEAT_TIMEOUT_SECONDS = 90;
 
     /** request() 请求-响应默认超时（毫秒）。 */

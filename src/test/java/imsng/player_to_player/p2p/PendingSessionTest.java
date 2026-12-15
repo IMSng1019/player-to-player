@@ -7,6 +7,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PendingSessionTest {
     @Test
+    void relayRejectionBeforeBrokerReplyOnlyCancelsTheMatchingSession() {
+        UUID peer = UUID.randomUUID();
+        var pending = new PendingSession(peer);
+        pending.onSessionFailed("unrelated", peer);
+        pending.onSessionFailed("expected", UUID.randomUUID());
+        assertFalse(pending.future().isDone());
+        pending.onSessionFailed("expected", peer);
+        pending.bind("expected");
+        assertTrue(pending.future().isCompletedExceptionally());
+        var stale = new Transport();
+        pending.ready("expected", peer, stale, true);
+        assertFalse(stale.open);
+    }
+
+    @Test
     void matchesSessionBeforeOrAfterBrokerReplyAndClosesLateResult() {
         UUID peer = UUID.randomUUID();
         var pending = new PendingSession(peer);

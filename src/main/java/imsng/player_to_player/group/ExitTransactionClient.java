@@ -21,8 +21,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 客户端退出事务重放器。任何连接、请求、应答或服务端重启错误都只触发下一轮重试，
- * 方法在服务端明确确认前绝不返回。
+ * 客户端退出事务重放器。临时故障时重连并重放；凭证失效或重试耗尽时明确抛出
+ * 未提交异常，交由退出协调器保存隔离副本。只有明确收到耐久回执才允许清理。
  */
 public final class ExitTransactionClient {
 
@@ -31,6 +31,14 @@ public final class ExitTransactionClient {
 
     /** 小批次沿用单区块消息形态以减少封装开销；大退出一律走 v5 批次。 */
     private static final int BATCH_MIN_CHUNKS = 3;
+    private static final int MAX_ATTEMPTS = 4;
+
+    /** 退出未获授权或确认。不能据此删除尾部，也不能把本地副本当作中心已提交数据。 */
+    public static final class UnconfirmedExit extends IllegalStateException {
+        private UnconfirmedExit(String reason, Throwable cause) {
+            super(reason, cause);
+        }
+    }
     /** 单批记录预算，留出批次头、JSON 与控制帧余量。 */
     private static final int BATCH_RECORD_BYTES = 4 * 1024 * 1024;
 
@@ -56,7 +64,7 @@ public final class ExitTransactionClient {
         this.waiter = waiter;
     }
 
-    /** 无限重试 EXIT_BEGIN，并返回服务端冻结后的权威清单。 */
+    /** 仅在中心接受退出后返回权威清单。 */
     public BeginOutcome beginUntilAccepted(ExitManifest requested) {
         int attempt = 0;
         DiagnosticThrottle failures = new DiagnosticThrottle(30);
@@ -71,13 +79,13 @@ public final class ExitTransactionClient {
                 if (connection != null) {
                     connections.invalidate(connection);
                 }
-                waiter.await(attempt);
+                retryOrStop(attempt, e);
             }
         }
     }
 
     /**
-     * 无限重放完整事务。每次连接都从 EXIT_BEGIN 开始，故服务端重启清空运行期
+     * 重放完整事务。每次连接都从 EXIT_BEGIN 开始，故服务端重启清空运行期
      * received 集合后也能恢复；begin 已返回 committed 时立即成功。
      */
     public void commitUntilAccepted(ExitBundle bundle) {
@@ -136,9 +144,16 @@ public final class ExitTransactionClient {
                 if (connection != null) {
                     connections.invalidate(connection);
                 }
-                waiter.await(attempt);
+                retryOrStop(attempt, e);
             }
         }
+    }
+
+    private void retryOrStop(int attempt, Exception failure) {
+        if (failure instanceof UnconfirmedExit terminal) throw terminal;
+        if (attempt >= MAX_ATTEMPTS)
+            throw new UnconfirmedExit("中心未确认退出，必须保留本地数据", failure);
+        waiter.await(attempt);
     }
 
     /** 重放会从头执行，故障阶段比单独的总次数更能说明数据卡在哪一步。 */
@@ -155,6 +170,10 @@ public final class ExitTransactionClient {
                                    ExitManifest requested) throws Exception {
         ControlMessage response = request(connection, ControlMessage.of(
                 MessageType.EXIT_BEGIN, requested.toJson()));
+        if (response.type() == MessageType.EXIT_BEGIN
+                && "exit_recovery_expired".equals(JsonUtil.getString(response.json(), "code", ""))) {
+            throw new UnconfirmedExit("断连退出清单已失效，禁止旧主重新提交", null);
+        }
         if (response.type() != MessageType.EXIT_BEGIN
                 || !JsonUtil.getBoolean(response.json(), "accepted", false)
                 || !response.json().has("manifest")

@@ -43,6 +43,9 @@ public final class MergeClient {
         final CompletableFuture<Void> receiveAllowed = new CompletableFuture<>();
         final CompletableFuture<Void> committed = new CompletableFuture<>();
         final CompletableFuture<Void> drained = new CompletableFuture<>();
+        final MergeLanding landing = new MergeLanding();
+        ControlConnection redirectConnection;
+        boolean retried;
         volatile PreparedTunnel tunnel;
         volatile ReliableChannel sync;
         volatile boolean commitReceived;
@@ -236,15 +239,12 @@ public final class MergeClient {
             NodeContext.get().setGroupId(merge.target);
             NodeContext.get().setClientRole(ClientRole.SECONDARY);
             GroupHost.reset();
-            SecondaryJoiner.activate(Minecraft.getInstance(), conn, merge.target, merge.tunnel,
-                    () -> {
-                        clearIfCurrent(merge);
-                        progress(conn, merge, "redirected", true);
-                    });
+            redirect(conn, merge);
         } catch (Exception error) {
             LOGGER.error("合并 {} 让出流程失败（已提交={}）", merge.id, merge.commitReceived, error);
             // 提交后不恢复旧写者；提交前若已报告 switched，也等权威 ABORT 再解冻。
             if (!merge.commitReceived) progress(conn, merge, "failed", false);
+            else if (!WorkerProcess.isRunning()) failRedirect(conn, merge);
         } finally {
             if (merge.sync != null) merge.sync.close();
         }
@@ -375,16 +375,97 @@ public final class MergeClient {
             NodeContext.get().setClientRole(ClientRole.SECONDARY);
             ThreadPools.startBlocking("merge-activate", () -> {
                 try {
-                    SecondaryJoiner.activate(Minecraft.getInstance(), conn, primary, merge.tunnel, () -> {
-                        clearIfCurrent(merge);
-                        progress(conn, merge, "redirected", true);
-                    });
+                    redirect(conn, merge);
                 } catch (Exception error) {
                     LOGGER.error("合并 {} 已提交但成员重定向失败", merge.id, error);
-                    SwitchTelemetry.finish("redirect_failed");
+                    failRedirect(conn, merge);
                 }
             });
         }
+    }
+
+    private static void redirect(ControlConnection conn, ActiveMerge merge) throws Exception {
+        SecondaryJoiner.activateTracked(Minecraft.getInstance(), conn, merge.target, merge.tunnel,
+                () -> active == merge && !merge.aborted.get(), port -> {
+                    merge.redirectConnection = conn;
+                    merge.landing.listen(port);
+                });
+    }
+
+    /** 只有当前事务预建的监听端口能登记登录。旧连接的断开/新连接的启动均不代表落地。 */
+    public static void joined(int port) {
+        ActiveMerge merge = active;
+        if (merge != null) merge.landing.joined(port);
+    }
+
+    /** 渲染线程检查。进入新世界且脚下已有地形后才允许中心回收事务、发起下一次合并。 */
+    public static void tickRedirect(Minecraft client) {
+        ActiveMerge merge = active;
+        if (merge == null || merge.redirectConnection == null) return;
+        ControlConnection conn = merge.redirectConnection;
+        if (!WorldSession.isCurrentConnection(conn)) return;
+        if (client.screen instanceof net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen
+                || client.screen instanceof net.minecraft.client.gui.screens.TitleScreen) {
+            WorldSession.teardownSession(conn);
+            return;
+        }
+        if (merge.landing.expired(System.nanoTime())) {
+            failRedirect(conn, merge);
+            return;
+        }
+        if (!merge.landing.pending()) return;
+        var server = client.getCurrentServer();
+        int port = server == null ? 0 : WorldSwitcher.matchingTunnelPort(server.ip);
+        boolean ready = client.screen == null && client.level != null && client.player != null
+                && client.getConnection() != null && client.getConnection().getConnection().isConnected()
+                && client.level.hasChunkAt(client.player.blockPosition());
+        if (merge.landing.confirm(port, ready)) {
+            clearIfCurrent(merge);
+            progress(conn, merge, "redirected", true);
+            SwitchTelemetry.finish("playable");
+        } else if (client.screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen screen) {
+            // 已提交的合并不能回滚旧写权。仅为仍停留在该失败页的玩家重建一次游戏隧道。
+            merge.landing.cancel();
+            if (merge.retried) {
+                failRedirect(conn, merge);
+                return;
+            }
+            merge.retried = true;
+            ThreadPools.startBlocking("merge-reconnect", () -> {
+                try {
+                    merge.tunnel.close();
+                    PreparedTunnel next = SecondaryJoiner.prepare(conn, merge.target, merge.id);
+                    client.execute(() -> {
+                        if (active != merge || client.screen != screen || !WorldSession.isCurrentConnection(conn)) {
+                            next.close();
+                            if (active == merge) WorldSession.teardownSession(conn);
+                            return;
+                        }
+                        merge.tunnel = next;
+                        try {
+                            redirect(conn, merge);
+                        } catch (Exception failure) {
+                            failRedirect(conn, merge);
+                        }
+                    });
+                } catch (Exception failure) {
+                    LOGGER.warn("合并 {} 已提交，重建目标隧道失败", merge.id, failure);
+                    client.execute(() -> {
+                        if (client.screen == screen) failRedirect(conn, merge);
+                        else if (active == merge) WorldSession.teardownSession(conn);
+                    });
+                }
+            });
+        }
+    }
+
+    private static void failRedirect(ControlConnection conn, ActiveMerge merge) {
+        Minecraft.getInstance().execute(() -> {
+            if (active != merge || !WorldSession.isCurrentConnection(conn)) return;
+            SwitchTelemetry.finish("redirect_failed");
+            // 权威交接已提交，旧组场景即便还可见也必须退出，不能继续停留或回滚。
+            WorldSession.committedRedirectFailed(conn);
+        });
     }
 
     private static synchronized void clearIfCurrent(ActiveMerge merge) {

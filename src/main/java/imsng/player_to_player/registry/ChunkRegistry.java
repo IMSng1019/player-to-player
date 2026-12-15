@@ -44,6 +44,12 @@ import java.util.function.Predicate;
  * 写路径以内部锁串行化（五格检查+登记必须原子），读走 ConcurrentHashMap 无锁。
  */
 public final class ChunkRegistry {
+    /** 旧主的完整清单不再有效。与短暂的交接排空、预约冲突区分，重连也不能恢复旧写权。 */
+    public static final class ExpiredExitRecovery extends IllegalStateException {
+        private ExpiredExitRecovery(String reason) {
+            super(reason);
+        }
+    }
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/registry");
 
@@ -720,14 +726,14 @@ public final class ChunkRegistry {
                         exitFrozenGroups.add(groupId);
                         return authoritativeClaims;
                     }
-                    throw new IllegalStateException("孤儿组没有服务端断连释放凭证");
+                    throw new ExpiredExitRecovery("孤儿组没有服务端断连释放凭证");
                 }
                 if (!recovery.chunks().equals(requestedChunks)) {
-                    throw new IllegalStateException(
+                    throw new ExpiredExitRecovery(
                             "孤儿组请求清单与服务端断连释放凭证不一致");
                 }
                 if (!recovery.members().equals(requestedMembers)) {
-                    throw new IllegalStateException(
+                    throw new ExpiredExitRecovery(
                             "孤儿组玩家清单与服务端断连释放凭证不一致");
                 }
                 // 只信任服务端实际释放并耐久记录的清单；仍需复核期间是否被其他组

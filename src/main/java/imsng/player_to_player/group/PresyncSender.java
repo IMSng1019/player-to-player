@@ -65,6 +65,7 @@ public final class PresyncSender {
 
     /** 单次主线程快照任务的双重上限，避免一批大 NBT 长时间占住游戏 tick。 */
     private static final int SNAPSHOT_BATCH_CHUNKS = 32;
+    private static final int COMPRESSION_BATCH_CHUNKS = 16;
     private static final long SNAPSHOT_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
 
     private final PresyncChannel channel;
@@ -141,17 +142,12 @@ public final class PresyncSender {
                 snapshotTiming.batches++;
                 snapshotTiming.queueNanos += batch.queueNanos();
                 snapshotTiming.captureNanos += batch.captureNanos();
-                for (Map.Entry<ChunkKey, CompoundTag> entry : batch.values()) {
-                    compressAndWrite(out, PresyncProtocol.TYPE_CHUNK,
-                            entry.getKey().asString(), entry.getValue(), snapshotTiming);
-                }
-                // 延续现有未加载区块的服务端拉取路径；分项日志显式记下未实发数量，
-                // 不能把“占用区块数”误认为“完整世界状态已成功迁移的数量”。
+                writeBatch(out, batch.values(), snapshotTiming, null);
             }
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_SNAPSHOT_DONE);
             timing.mark("snapshot_sent");
             LOGGER.info("预同步 {} 快照发送分项: batches={} chunks={} skipped={} players={} gzip_bytes={}"
-                            + " main_queue_ms={} main_capture_ms={} compress_ms={} channel_write_ms={}",
+                            + " main_queue_ms={} main_capture_ms={} compress_wait_ms={} channel_write_ms={}",
                     label, snapshotTiming.batches, snapshotTiming.chunks,
                     snapshot.size() - snapshotTiming.chunks, snapshotTiming.players,
                     snapshotTiming.compressedBytes, snapshotTiming.queueNanos / 1_000_000,
@@ -175,8 +171,7 @@ public final class PresyncSender {
                     throw new IOException("增量追赶超过 " + MAX_CATCHUP_ROUNDS + " 轮仍未收敛");
                 }
                 for (Map.Entry<ChunkKey, CompoundTag> e : batch.entrySet()) {
-                    compressAndWrite(out, PresyncProtocol.TYPE_CHUNK,
-                            e.getKey().asString(), e.getValue(), null);
+                    writeEncoded(out, encode(e.getKey(), e.getValue(), false), null);
                 }
             }
             progress.accept("caught_up");
@@ -203,12 +198,15 @@ public final class PresyncSender {
             // 先发送旧存盘事件，再重采集内存最终态，避免旧 NBT 覆盖未保存修改。
             Map<ChunkKey, CompoundTag> tail = drainDeltas();
             for (Map.Entry<ChunkKey, CompoundTag> e : tail.entrySet()) {
-                compressAndWrite(out, PresyncProtocol.TYPE_CHUNK,
-                        e.getKey().asString(), e.getValue(), null);
+                writeEncoded(out, encode(e.getKey(), e.getValue(), false), null);
             }
             SnapshotTiming tailTiming = new SnapshotTiming();
             sendFinalChunks(out, tailTiming, checkpoint);
             timing.mark("final_chunks_captured");
+            LOGGER.info("预同步 {} 尾部统计: batches={} main_queue_ms={} main_capture_ms={} compress_wait_ms={} channel_write_ms={}",
+                    label, tailTiming.batches, tailTiming.queueNanos / 1_000_000,
+                    tailTiming.captureNanos / 1_000_000, tailTiming.compressNanos / 1_000_000,
+                    tailTiming.writeNanos / 1_000_000);
             sendPlayerData(out, checkpoint);
             // B 能看到 TAIL_DONE 时，中心已收齐全部最终快照，A 的普通上行仍保持暂停。
             int checkpointChunks = checkpoint.finish();
@@ -261,12 +259,10 @@ public final class PresyncSender {
                 throw error;
             }
             finished = batch.finished();
-            for (var entry : batch.values()) {
-                // 即使与初始快照完全相同，中心此前也可能从未保存过该区块。
-                checkpoint.stageChunk(entry.getKey(), ChunkUploadService.compress(entry.getValue()));
-                compressAndWrite(out, PresyncProtocol.TYPE_CHUNK,
-                        entry.getKey().asString(), entry.getValue(), timing);
-            }
+            timing.batches++;
+            timing.queueNanos += batch.queueNanos();
+            timing.captureNanos += batch.captureNanos();
+            writeBatch(out, batch.values(), timing, checkpoint);
         }
     }
 
@@ -300,14 +296,36 @@ public final class PresyncSender {
         }
     }
 
-    /** 压缩与通道背压独立计时；write 时间只代表本端写流，不等同于对端已落地。 */
-    private void compressAndWrite(DataOutputStream out, byte type, String key, CompoundTag tag,
-                                  SnapshotTiming timing) throws IOException {
-        long started = System.nanoTime();
-        boolean chunk = type == PresyncProtocol.TYPE_CHUNK;
+    private record EncodedChunk(ChunkKey key, byte[] checkpoint, byte[] content, SentChunk identity) {}
+
+    /**
+     * 在已有计算池并行处理已脱离世界的 NBT。中心要求含原始时钟的完整包，
+     * P2P 端按内容与时间拆开发送。只在发送线程按抓取顺序登记摘要、暂存并写流。
+     */
+    private void writeBatch(DataOutputStream out, java.util.List<Map.Entry<ChunkKey, CompoundTag>> values,
+                            SnapshotTiming timing, PresyncCheckpoint checkpoint) throws Exception {
+        // 同一批最多保留十六份双路压缩结果，失败后未派发的区块不继续占用计算池。
+        for (int i = 0; i < values.size(); i += COMPRESSION_BATCH_CHUNKS) {
+            var tasks = new java.util.ArrayList<CompletableFuture<EncodedChunk>>();
+            for (int j = i; j < Math.min(i + COMPRESSION_BATCH_CHUNKS, values.size()); j++) {
+                var entry = values.get(j);
+                tasks.add(CompletableFuture.supplyAsync(() -> encode(entry.getKey(), entry.getValue(),
+                        checkpoint != null), imsng.player_to_player.util.ThreadPools.compute()));
+            }
+            for (var task : tasks) {
+                long started = System.nanoTime();
+                EncodedChunk chunk = task.get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                timing.compressNanos += System.nanoTime() - started;
+                if (checkpoint != null) checkpoint.stageChunk(chunk.key(), chunk.checkpoint());
+                writeEncoded(out, chunk, timing);
+            }
+        }
+    }
+
+    private static EncodedChunk encode(ChunkKey key, CompoundTag tag, boolean checkpoint) {
         Long stamp = null;
         CompoundTag content = tag;
-        if (chunk && tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
+        if (tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
             // 原版每次序列化都会重写 LastUpdate。只拆这个字段，计划刻、方块实体等
             // 其余任何字段的变化仍按整块发送。浅复制根节点避免修改存盘线程共享的标签。
             stamp = tag.getLong("LastUpdate");
@@ -317,15 +335,18 @@ public final class PresyncSender {
             }
         }
         byte[] gzip = ChunkUploadService.compress(content);
-        if (timing != null) {
-            timing.compressNanos += System.nanoTime() - started;
-        }
-        if (gzip == null) {
-            throw new IOException("预同步 NBT 压缩失败: " + key);
-        }
-        SentChunk current = chunk ? new SentChunk(Sha256.hex(gzip), stamp) : null;
+        if (gzip == null) throw new IllegalStateException("预同步 NBT 压缩失败: " + key);
+        byte[] full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(tag);
+        return new EncodedChunk(key, full, gzip, new SentChunk(Sha256.hex(gzip), stamp));
+    }
+
+    private void writeEncoded(DataOutputStream out, EncodedChunk encoded, SnapshotTiming timing) throws IOException {
+        String key = encoded.key().asString();
+        SentChunk current = encoded.identity();
+        Long stamp = current.lastUpdate();
+        byte[] gzip = encoded.content();
         SentChunk previous = sent.get(key);
-        if (chunk && previous != null && previous.digest.equals(current.digest)
+        if (previous != null && previous.digest.equals(current.digest)
                 && (stamp != null || previous.lastUpdate == null)) {
             if (!current.equals(previous)) {
                 PresyncProtocol.writeStampedChunk(out, key, stamp, null);
@@ -334,18 +355,14 @@ public final class PresyncSender {
             if (timing != null) timing.reused++;
             return;
         }
-        started = System.nanoTime();
+        long started = System.nanoTime();
         if (stamp != null) PresyncProtocol.writeStampedChunk(out, key, stamp, gzip);
-        else PresyncProtocol.writeRecord(out, type, key, gzip);
-        if (chunk) sent.put(key, current);
+        else PresyncProtocol.writeRecord(out, PresyncProtocol.TYPE_CHUNK, key, gzip);
+        sent.put(key, current);
         if (timing != null) {
             timing.writeNanos += System.nanoTime() - started;
             timing.compressedBytes += gzip.length;
-            if (type == PresyncProtocol.TYPE_CHUNK) {
-                timing.chunks++;
-            } else {
-                timing.players++;
-            }
+            timing.chunks++;
         }
     }
 

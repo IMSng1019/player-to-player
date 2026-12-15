@@ -22,6 +22,23 @@ class PresyncCheckpointTest {
     private static final ChunkKey KEY = new ChunkKey("minecraft:overworld", -1, 0);
 
     @Test
+    void smallColumnsCanFillFiveCaptureBatchesBeforeTheFirstRoundTrip() throws Exception {
+        // 模拟中心只在收满 160 格后批量回执。一次仅允许 16 格会让冻结线程停在第 17 格。
+        var replies = new ArrayList<CompletableFuture<ControlMessage>>();
+        var checkpoint = new PresyncCheckpoint("batch", frame -> {
+            var future = new CompletableFuture<ControlMessage>();
+            replies.add(future);
+            if (replies.size() == 160) replies.forEach(reply -> reply.complete(accepted()));
+            return future;
+        });
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+            for (int x = 0; x < 160; x++)
+                checkpoint.stageChunk(new ChunkKey("minecraft:overworld", x, 0), new byte[6144]);
+            assertEquals(160, checkpoint.finish());
+        });
+    }
+
+    @Test
     void waitsForEachPartAndHashesWholeRecord() throws Exception {
         byte[] bytes = new byte[ExitPayloadProtocol.FRAGMENT_BYTES + 1];
         bytes[bytes.length - 1] = 19;

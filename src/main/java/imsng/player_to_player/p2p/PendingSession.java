@@ -6,10 +6,11 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /** 撮合应答与传输就绪可能跨线程到达；必须按服务端 sessionId 认领，不能仅按 peer。 */
-final class PendingSession {
+final class PendingSession implements P2PSessions.SessionListener {
     private final UUID peer;
     private final CompletableFuture<P2PTransport> result = new CompletableFuture<>();
     private final Map<String, P2PTransport> early = new HashMap<>();
+    private final java.util.Set<String> rejected = new java.util.HashSet<>();
     private String expected;
     private P2PTransport selected;
     private boolean cancelled, taken;
@@ -21,7 +22,26 @@ final class PendingSession {
         expected = sessionId;
         P2PTransport candidate = early.get(sessionId);
         early.clear();
+        if (rejected.contains(sessionId)) onSessionFailed(sessionId, peer);
+        rejected.clear();
         if (candidate != null) ready(sessionId, peer, candidate, true);
+    }
+
+    @Override
+    public void onSessionReady(String id, UUID actualPeer, P2PTransport transport, boolean initiator) {
+        ready(id, actualPeer, transport, initiator);
+    }
+
+    /** 拒绝可能与撮合应答交叉，仅唤醒同一会话的等待者，避免再空等 30 秒。 */
+    @Override
+    public synchronized void onSessionFailed(String id, UUID actualPeer) {
+        if (!peer.equals(actualPeer)) return;
+        if (expected == null) {
+            if (rejected.size() < 16) rejected.add(id);
+        } else if (expected.equals(id) && !result.isDone()) {
+            cancelled = true;
+            result.completeExceptionally(new java.io.IOException("中转端未能确认会话"));
+        }
     }
 
     synchronized void ready(String id, UUID actualPeer, P2PTransport transport, boolean initiator) {

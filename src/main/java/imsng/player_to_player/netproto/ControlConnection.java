@@ -46,6 +46,9 @@ public interface ControlConnection {
     /** 连接是否仍然可用。 */
     boolean isOpen();
 
+    /** 允许新玩家路由到这个连接。短暂探活失败只暂缓新路由，断连清理仍以通道关闭为准。 */
+    default boolean isResponsive() { return isOpen(); }
+
     /** 关闭连接（幂等）。 */
     void close();
 }

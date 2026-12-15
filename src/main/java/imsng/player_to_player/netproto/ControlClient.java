@@ -98,7 +98,7 @@ public final class ControlClient implements HandlerRegistry {
                                     .addLast("decoder", new ControlCodec.Decoder())
                                     .addLast("encoder", new ControlCodec.Encoder())
                                     .addLast("idle", new IdleStateHandler(
-                                            Protocol.HEARTBEAT_TIMEOUT_SECONDS,
+                                            Protocol.PROBE_INTERVAL_SECONDS,
                                             Protocol.HEARTBEAT_INTERVAL_SECONDS, 0))
                                     .addLast("connection", conn);
                         }

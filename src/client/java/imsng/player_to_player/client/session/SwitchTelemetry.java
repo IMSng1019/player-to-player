@@ -35,6 +35,7 @@ public final class SwitchTelemetry {
             case "env_begin", "environment_begin" -> "正在校验和同步世界环境";
             case "env_ready", "environment_ready", "role_begin" -> "正在分配组内角色";
             case "player_state_begin", "player_state_ready" -> "正在准备玩家状态";
+            case "waiting_primary" -> "正在等待主客户端恢复连接或释放区块";
             case "transport_begin", "transport_prepared" -> "正在准备组内连接";
             case "disconnect_begin" -> "正在保存并退出旧世界";
             case "local_load_begin", "login_begin" -> "正在加载目标世界";
@@ -63,7 +64,13 @@ public final class SwitchTelemetry {
         preparingInitialJoin = false;
     }
 
-    public static synchronized void tick(Minecraft client) {
+    public static void tick(Minecraft client) {
+        // 合并确认可能同步回调网络和会话清理，不能持有计时器锁。
+        imsng.player_to_player.client.group.MergeClient.tickRedirect(client);
+        tickDisplay(client);
+    }
+
+    private static synchronized void tickDisplay(Minecraft client) {
         WorldSession.tickPendingSplit(client);
         if (active == null) return;
         // 原版在登录/配置阶段掉线时可能根本没有 PLAY 的断开回调。

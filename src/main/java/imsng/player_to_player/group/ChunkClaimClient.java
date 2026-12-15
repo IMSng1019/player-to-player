@@ -201,6 +201,73 @@ public final class ChunkClaimClient {
     /** 已登记但尚未得到正 CHUNK_RELEASE_ACK 的释放操作。 */
     private final Map<ChunkKey, ReleaseOperation> releases = new ConcurrentHashMap<>();
 
+    // 整岛分离可能同时释放上千个区块。先登记全部释放屏障，只在控制通道上保留有限在途请求。
+    // 回执回收另用小窗口，防止慢确认占满释放窗口，拖住旧 holder 卸载及退出。
+    private final ReleaseWindow releaseWindow = new ReleaseWindow(64);
+    private final ReleaseWindow receiptWindow = new ReleaseWindow(16);
+
+    private final class ReleaseWindow {
+        private final int limit;
+        private final java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        private int active;
+        private boolean draining;
+
+        ReleaseWindow(int limit) {
+            this.limit = limit;
+        }
+
+        /** 排队阶段不启动 RPC 超时。完成、拒绝、同步抛错均归还同一个名额。 */
+        CompletableFuture<ControlMessage> submit(java.util.function.Supplier<CompletableFuture<ControlMessage>> send) {
+            var reply = new CompletableFuture<ControlMessage>();
+            synchronized (lifecycleLock) {
+                if (shutdown) return CompletableFuture.failedFuture(new IllegalStateException("组运行时已关停"));
+                queue.addLast(() -> {
+                    try {
+                        send.get().whenComplete((message, error) -> {
+                            if (error == null) reply.complete(message);
+                            else reply.completeExceptionally(error);
+                        });
+                    } catch (Throwable failure) {
+                        reply.completeExceptionally(failure);
+                    }
+                });
+            }
+            reply.whenComplete((message, error) -> {
+                synchronized (lifecycleLock) {
+                    active--;
+                }
+                drain();
+            });
+            drain();
+            return reply;
+        }
+
+        /** 同步完成的 future 会重入此方法。单个发送者迭代取队首，避免逐层递归消耗线程栈。 */
+        private void drain() {
+            synchronized (lifecycleLock) {
+                if (draining || shutdown) return;
+                draining = true;
+            }
+            while (true) {
+                Runnable next;
+                synchronized (lifecycleLock) {
+                    if (shutdown || active >= limit || (next = queue.pollFirst()) == null) {
+                        draining = false;
+                        return;
+                    }
+                    active++;
+                }
+                next.run();
+            }
+        }
+    }
+
+    /** 尚未发出的内部请求无须重放。调用者持有的释放屏障由 releases 快照统一异常结束。 */
+    private void clearReleaseQueues() {
+        releaseWindow.queue.clear();
+        receiptWindow.queue.clear();
+    }
+
     private static final class ReleaseOperation {
         /**
          * 一次逻辑释放的稳定身份。网络超时只会重放该身份，服务端据此返回第一次
@@ -817,6 +884,7 @@ public final class ChunkClaimClient {
             denials.clear();
             activeReleases = new java.util.HashMap<>(releases);
             releases.clear();
+            clearReleaseQueues();
         }
         pendingClaims.forEach(operation ->
                 operation.future.completeExceptionally(new ChunkLoadRetiredException()));
@@ -1259,22 +1327,15 @@ public final class ChunkClaimClient {
         req.addProperty("z", key.z());
         req.addProperty("groupId", groupId.toString());
         req.addProperty("releaseId", operation.releaseId().toString());
-        CompletableFuture<ControlMessage> responseFuture;
-        try {
+        var responseFuture = releaseWindow.submit(() -> {
             synchronized (lifecycleLock) {
                 // 压缩/构造请求期间可能已提交迁移；在真实发送点再次线性化检查，
                 // 避免退休后继续向物理服释放已经属于新主的 key。
-                if (shutdown || releases.get(key) != operation) return;
-                responseFuture = conn.request(ControlMessage.of(
+                if (shutdown || releases.get(key) != operation) throw new ChunkLoadRetiredException();
+                return conn.request(ControlMessage.of(
                         MessageType.CHUNK_RELEASE, req, operation.gzipNbt()));
             }
-            if (responseFuture == null) {
-                throw new IllegalStateException("控制连接返回 null future");
-            }
-        } catch (Throwable error) {
-            scheduleReleaseRetry(key, operation, error);
-            return;
-        }
+        });
         responseFuture.whenComplete((resp, err) -> {
             if (err == null && isPositiveReleaseAck(resp, operation.gzipNbt())) {
                 completeRelease(key, operation);
@@ -1308,7 +1369,12 @@ public final class ChunkClaimClient {
             LOGGER.warn("区块释放第 {} 次未确认，将继续重试: {} ({})",
                     attempt, key.asString(), cause.toString());
         }
-        retryScheduler.accept(() -> attemptRelease(key, operation));
+        try {
+            retryScheduler.accept(() -> attemptRelease(key, operation));
+        } catch (RuntimeException schedulingFailure) {
+            // 调度器已关闭时让等待者收到明确失败，仍保留本地占用和数据基线。
+            failRelease(key, operation, schedulingFailure);
+        }
     }
 
     private void completeRelease(ChunkKey key, ReleaseOperation operation) {
@@ -1354,18 +1420,13 @@ public final class ChunkClaimClient {
         JsonObject req = new JsonObject();
         req.addProperty("releaseId", operation.releaseId().toString());
         req.addProperty("groupId", groupId.toString());
-        CompletableFuture<ControlMessage> responseFuture;
-        try {
-            responseFuture = conn.request(ControlMessage.of(
-                    MessageType.CHUNK_RELEASE_RECEIPT_CONFIRM, req));
-            if (responseFuture == null) {
-                throw new IllegalStateException("控制连接返回 null future");
+        var responseFuture = receiptWindow.submit(() -> {
+            synchronized (lifecycleLock) {
+                if (shutdown) throw new ChunkLoadRetiredException();
+                return conn.request(ControlMessage.of(
+                        MessageType.CHUNK_RELEASE_RECEIPT_CONFIRM, req));
             }
-        } catch (Throwable failure) {
-            scheduleReceiptConfirmationRetry(
-                    key, operation, attempt, failure);
-            return;
-        }
+        });
         responseFuture.whenComplete((response, failure) -> {
             boolean accepted = failure == null
                     && response != null
@@ -1489,6 +1550,7 @@ public final class ChunkClaimClient {
             pendingFetches.clear();
             activeReleases = new java.util.HashMap<>(releases);
             releases.clear();
+            clearReleaseQueues();
             claimed.clear();
             inherited.clear();
             uncheckedInherited.clear();

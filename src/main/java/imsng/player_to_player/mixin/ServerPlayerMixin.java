@@ -4,10 +4,13 @@ import com.mojang.authlib.GameProfile;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.PortalPreloader;
 import imsng.player_to_player.group.RespawnGate;
 import imsng.player_to_player.group.ChunkTimestamps;
 import imsng.player_to_player.metadata.MetadataClient;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Entity;
 import imsng.player_to_player.group.LoginAnchorPolicy;
 import imsng.player_to_player.group.LoginLoadGuard;
 import net.minecraft.server.MinecraftServer;
@@ -21,6 +24,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 受管组世界的登录锚点修复（P0，2026-10-18）。
@@ -50,6 +54,22 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerMixin implements RespawnGate.Request {
     @Unique private boolean player_to_player$respawnRequested;
+    @Unique private long player_to_player$nextPortalHint;
+
+    /** 原版早于 findDimensionEntryPoint 就会移除旧玩家，必须在方法入口决定是否搁置。 */
+    @Inject(method = "changeDimension(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/entity/Entity;",
+            at = @At("HEAD"), cancellable = true)
+    private void player_to_player$awaitPortal(ServerLevel target, CallbackInfoReturnable<Entity> cir) {
+        ServerPlayer player = (ServerPlayer) (Object) this;
+        if (PortalPreloader.readyToChange(player, target)) return;
+        cir.setReturnValue(null);
+        // 碰撞每 tick 触发。只向本人发送限频的动作栏提示，不广播进聊天或写入玩家存档。
+        long now = net.minecraft.Util.getMillis();
+        if (player.connection != null && now >= player_to_player$nextPortalHint) {
+            player_to_player$nextPortalHint = now + 2000;
+            player.sendSystemMessage(Component.literal("正在等待传送目标区块就绪，离开传送门可取消"), true);
+        }
+    }
 
     @Override
     public boolean player_to_player$waitingForRespawn() {

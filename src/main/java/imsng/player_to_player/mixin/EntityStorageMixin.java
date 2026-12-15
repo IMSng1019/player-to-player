@@ -5,7 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import imsng.player_to_player.group.EntityColumnCache;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.server.IdleSimulation;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import imsng.player_to_player.group.EntityColumnIndex;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
@@ -38,8 +38,7 @@ public abstract class EntityStorageMixin implements EntityColumnCache {
     @Shadow @Final private ServerLevel level;
     @Shadow @Final private IOWorker worker;
     @Shadow @Final private LongSet emptyChunks;
-    @Unique private final Long2ObjectOpenHashMap<CompoundTag> player_to_player$columns =
-            new Long2ObjectOpenHashMap<>();
+    @Unique private final EntityColumnIndex player_to_player$columns = new EntityColumnIndex();
 
     // SERVER_STOPPING 会先关闭中心服务，随后原版才保存世界。绑定必须覆盖最后一次存盘，
     // 不能在停服时重新根据已经置空的服务单例决定是否将临时空列写回。
@@ -70,13 +69,20 @@ public abstract class EntityStorageMixin implements EntityColumnCache {
 
     @Override public IOWorker player_to_player$entityWorker() { return worker; }
 
-    @Override public void player_to_player$install(long key, CompoundTag column) {
+    @Override public void player_to_player$install(long key, CompoundTag column, long tick) {
         emptyChunks.remove(key);
-        player_to_player$columns.put(key, column);
+        player_to_player$columns.put(key, column, tick,
+                ((LevelStateAccess) level).player_to_player$entityManager()::isLoaded);
+    }
+
+    @Override public boolean player_to_player$accepts(long key, java.util.UUID id) {
+        if (!GroupRuntime.isManagedLevel(level) && !IdleSimulation.owns(level)) return true;
+        return player_to_player$columns.accepts(key, id)
+                && !((LevelStateAccess) level).player_to_player$entityManager().isLoaded(id);
     }
 
     @Override public CompoundTag player_to_player$column(long key) {
-        return player_to_player$columns.get(key);
+        return player_to_player$columns.read(key, ((LevelStateAccess) level).player_to_player$entityManager()::isLoaded);
     }
 
     @Override public void player_to_player$forget(long key) {
@@ -88,7 +94,7 @@ public abstract class EntityStorageMixin implements EntityColumnCache {
     private CompletableFuture<Optional<CompoundTag>> player_to_player$read(
             IOWorker io, ChunkPos pos, Operation<CompletableFuture<Optional<CompoundTag>>> original) {
         if (!GroupRuntime.isManagedLevel(level) && !IdleSimulation.owns(level)) return original.call(io, pos);
-        CompoundTag column = player_to_player$columns.get(pos.toLong());
+        CompoundTag column = player_to_player$column(pos.toLong());
         return CompletableFuture.completedFuture(Optional.ofNullable(column == null ? null : column.copy()));
     }
 
@@ -98,11 +104,13 @@ public abstract class EntityStorageMixin implements EntityColumnCache {
             Operation<CompletableFuture<Void>> original) {
         // 中心临时接管的三列统一从同一版本的 WAL 物化，防止延迟卸载覆盖已经交回的新实体。
         if (IdleSimulation.owns(level)) {
-            if (player_to_player$columns.containsKey(pos.toLong())) player_to_player$columns.put(pos.toLong(), tag);
+            if (player_to_player$columns.containsKey(pos.toLong()))
+                player_to_player$columns.put(pos.toLong(), tag, level.getGameTime(), id -> false);
             return CompletableFuture.completedFuture(null);
         }
         if (GroupRuntime.isManagedLevel(level) && player_to_player$columns.containsKey(pos.toLong())) {
-            CompoundTag previous = player_to_player$columns.put(pos.toLong(), tag);
+            // 原版从本列的现有实体生成数据，写入时它们可能尚未从管理器注销。
+            CompoundTag previous = player_to_player$columns.put(pos.toLong(), tag, level.getGameTime(), id -> false);
             // 实体自动保存与地形脏标记相互独立。仅实体发生变化时也要触发上行。
             // 正在卸载的列由最终释放屏障接管，此处绝不反向创建或等待区块。
             if (!java.util.Objects.equals(previous, tag)) {

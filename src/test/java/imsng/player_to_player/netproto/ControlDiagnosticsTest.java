@@ -2,6 +2,7 @@ package imsng.player_to_player.netproto;
 
 import com.google.gson.JsonObject;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.timeout.IdleStateEvent;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -12,6 +13,56 @@ import java.util.concurrent.CompletionException;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ControlDiagnosticsTest {
+    @Test
+    void registeredRelayMustAnswerAnOrderedPingWithoutConsumingOtherReplies() {
+        var connection = new NettyControlConnection(Map.of(), List.of(), false, Protocol.RID_BASE_DIALER);
+        EmbeddedChannel channel = new EmbeddedChannel(connection);
+        try {
+            var request = connection.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST));
+            ControlMessage claim = channel.readOutbound();
+            var ping = connection.request(ControlMessage.of(MessageType.PING));
+            ControlMessage probe = channel.readOutbound();
+            channel.writeInbound(claim.reply(MessageType.PONG, null, null));
+            assertFalse(request.isDone());
+            channel.writeInbound(probe.reply(MessageType.PONG, null, null));
+            assertTrue(ping.isDone(), "登记后的 PONG 必须完成对应请求");
+            assertEquals(MessageType.PONG, ping.join().type());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void silentControlChannelProbesBeforeDisconnectAndInboundResetsTheCounter() {
+        var connection = new NettyControlConnection(Map.of(), List.of(), true, Protocol.RID_BASE_ACCEPTOR);
+        EmbeddedChannel channel = new EmbeddedChannel(connection);
+        try {
+            // 连续写入时也可能遭遇单向中断，必须基于读空闲探测。
+            connection.setPeerId(java.util.UUID.randomUUID());
+            for (int i = 0; i < 3; i++) {
+                channel.pipeline().fireUserEventTriggered(IdleStateEvent.READER_IDLE_STATE_EVENT);
+                assertTrue(connection.isOpen());
+                assertEquals(i == 0, connection.isResponsive());
+                assertEquals(MessageType.PING, ((ControlMessage) channel.readOutbound()).type());
+            }
+            channel.writeInbound(ControlMessage.of(MessageType.PONG));
+            assertTrue(connection.isResponsive());
+            for (int i = 0; i < 4; i++) {
+                channel.pipeline().fireUserEventTriggered(IdleStateEvent.READER_IDLE_STATE_EVENT);
+                assertEquals(i < 3, connection.isOpen());
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void exceptionReasonsUseFixedCodesRatherThanPrivateEndpointText() {
+        assertEquals("reset", NettyControlConnection.failureKind(new java.net.SocketException("connection reset")));
+        assertEquals("aborted", NettyControlConnection.failureKind(new IOException("主机中止了连接")));
+        assertEquals("unknown", NettyControlConnection.failureKind(new IOException("private contents")));
+    }
+
     @Test
     void reentrantRequestsDuringCloseMustNeverLoseTheirCompletion() {
         var connection = new NettyControlConnection(Map.of(), List.of(), false, Protocol.RID_BASE_DIALER);

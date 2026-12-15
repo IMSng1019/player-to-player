@@ -123,7 +123,7 @@ public final class ControlServer implements HandlerRegistry {
                                     .addLast("encoder", new ControlCodec.Encoder())
                                     // 心跳：读空闲超时判死，写空闲达到间隔发 PING
                                     .addLast("idle", new IdleStateHandler(
-                                            Protocol.HEARTBEAT_TIMEOUT_SECONDS,
+                                            Protocol.PROBE_INTERVAL_SECONDS,
                                             Protocol.HEARTBEAT_INTERVAL_SECONDS, 0))
                                     // requireHandshake=true：接受的连接身份未知，未握手只放行白名单类型
                                     // _rid 用接受端低位号段（与客户端发起的请求号段隔离，防互吞）

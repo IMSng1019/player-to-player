@@ -116,5 +116,6 @@ class CommandRelayClientTest {
         assertEquals(24, pending.rid());
         assertFalse(pending.json().get("executed").getAsBoolean());
         assertTrue(pending.json().get("teleportPending").getAsBoolean());
+        assertEquals("switching", pending.json().get("teleportWait").getAsString());
     }
 }

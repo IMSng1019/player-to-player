@@ -105,29 +105,40 @@ public final class LocalBenchmark {
         }
         sink = warmSink;
 
-        // ---- 正式计时：三段各自计时后加权 ----
-        long t0 = System.nanoTime();
-        long r1 = shaSegment(SHA_ITERATIONS);
-        long t1 = System.nanoTime();
-        long r2 = arithSegment(ARITH_ITERATIONS);
-        long t2 = System.nanoTime();
-        long r3 = sortSegment(SORT_ROUNDS);
-        long t3 = System.nanoTime();
-        sink = r1 ^ r2 ^ r3;
-
-        double shaScore = K_SHA / seconds(t1 - t0);
-        double arithScore = K_ARITH / seconds(t2 - t1);
-        double sortScore = K_SORT / seconds(t3 - t2);
+        // 启动时资源加载和 JIT 很容易让单次跑分失真。总工作量基本不变，
+        // 交错执行三组短样本，分项取中位耗时并换算回原量纲。
+        long[] sha = new long[3], arith = new long[3], sort = new long[3];
+        long start = System.nanoTime();
+        for (int i = 0; i < 3; i++) {
+            long t0 = System.nanoTime();
+            long r1 = shaSegment(SHA_ITERATIONS / 3);
+            long t1 = System.nanoTime();
+            long r2 = arithSegment(ARITH_ITERATIONS / 3);
+            long t2 = System.nanoTime();
+            long r3 = sortSegment(SORT_ROUNDS / 3);
+            long t3 = System.nanoTime();
+            sink = r1 ^ r2 ^ r3;
+            sha[i] = t1 - t0;
+            arith[i] = t2 - t1;
+            sort[i] = t3 - t2;
+        }
+        double shaScore = K_SHA / seconds(3 * median(sha[0], sha[1], sha[2]));
+        double arithScore = K_ARITH / seconds(3 * median(arith[0], arith[1], arith[2]));
+        double sortScore = K_SORT / seconds(3 * median(sort[0], sort[1], sort[2]));
         long score = Math.max(1, Math.round(
                 WEIGHT_SHA * shaScore + WEIGHT_ARITH * arithScore + WEIGHT_SORT * sortScore));
 
         LOGGER.info("本地单核基准完成: 总分={} (sha={} arith={} sort={}, 总耗时={}ms)",
                 score, Math.round(shaScore), Math.round(arithScore), Math.round(sortScore),
-                (t3 - t0) / 1_000_000);
+                (System.nanoTime() - start) / 1_000_000);
         return score;
     }
 
     /** 纳秒转秒，并下限保护：防止未来超高速硬件上耗时趋近 0 导致分数爆炸。 */
+    static long median(long a, long b, long c) {
+        return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+    }
+
     private static double seconds(long nanos) {
         return Math.max(nanos / 1e9, 1e-3);
     }

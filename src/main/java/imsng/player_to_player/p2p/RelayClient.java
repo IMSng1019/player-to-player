@@ -22,8 +22,7 @@ import java.util.function.Consumer;
  * <p>
  * 打洞失败且服务端允许中转时使用：数据不走 UDP 直连，而是包成
  * {@link MessageType#RELAY_FORWARD} 帧经与中转端的 TCP 控制连接转发。
- * 构造时先向中转端发 {@link MessageType#RELAY_REGISTER}（clientId）建立
- * 可被寻址的会话，之后：
+ * 使用 {@link RelayConnector} 已登记的控制连接。每个会话只在本机设置独立分发器。
  * <ul>
  *   <li>{@link #send}：载荷作二进制附件包成 RELAY_FORWARD
  *       （json: targetClientId, fromClientId, sessionId）发给中转端；</li>
@@ -68,7 +67,7 @@ public final class RelayClient implements P2PTransport {
     private final AtomicBoolean open = new AtomicBoolean(true);
 
     /**
-     * 建立中转会话：登记到静态会话表并向中转端发 RELAY_REGISTER。
+     * 共享控制连接由 RelayConnector 在建连时完成登记，新会话只加入本地分发表。
      * <p>
      * 注意：使用前须确保 {@link #registerDispatcher} 已对该中转连接的
      * 注册表调用过（客户端引导负责），否则收不到入站数据。
@@ -89,10 +88,6 @@ public final class RelayClient implements P2PTransport {
         if (previous != null && previous != this) {
             previous.close(); // 同会话重建：旧实例关闭防悬挂
         }
-        // 在中转端登记自己，使 targetClientId 指向本机的 RELAY_FORWARD 可被寻址
-        JsonObject reg = new JsonObject();
-        reg.addProperty("clientId", selfClientId.toString());
-        relayConn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
         LOGGER.debug("中转会话建立: session={}, self={}, target={}", diagnosticSession(), selfClientId, targetClientId);
     }
 

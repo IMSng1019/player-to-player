@@ -17,6 +17,26 @@ class TeleportDispatchTest {
     private final UUID player = UUID.randomUUID();
     private final TeleportDispatch dispatch = new TeleportDispatch();
 
+    @Test void timeoutIncludesOnlyLastKnownWaitReason() {
+        var retries = new java.util.ArrayDeque<Runnable>();
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var controlled = new TeleportDispatch(retries::add, clock::get);
+        var pending = result(false, true);
+        pending.json().addProperty("teleportWait", "ownership");
+        var answer = controlled.send(player, () -> CompletableFuture.completedFuture(pending));
+        clock.set(TimeUnit.SECONDS.toNanos(15));
+        retries.remove().run();
+        assertTrue(answer.join().contains("区块授权"));
+        assertTrue(answer.join().contains("未执行"));
+
+        pending.json().addProperty("teleportWait", "untrusted");
+        var unknown = controlled.send(player, () -> CompletableFuture.completedFuture(pending));
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(15));
+        retries.remove().run();
+        assertFalse(unknown.join().contains("untrusted"));
+        assertTrue(unknown.join().contains("未执行"));
+    }
+
     @Test void laterTeleportCannotBeUndoneByFirstDestinationsRetry() throws Exception {
         var initial = new CompletableFuture<ControlMessage>();
         var attempts = new AtomicInteger();

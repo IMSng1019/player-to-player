@@ -20,6 +20,7 @@
 		"EntityPortalMixin",
 		"EntityManagerAccess",
 		"EntityStorageMixin",
+		"PendingEntityMixin",
 		"LevelStateAccess",
 		"MinecartMovementMixin",
 		"PoiManagerAccess",

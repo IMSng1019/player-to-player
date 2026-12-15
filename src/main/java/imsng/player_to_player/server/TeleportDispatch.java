@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -21,30 +22,38 @@ final class TeleportDispatch {
     private static final String REPLACED = "传送已被更新的指令取代，未执行";
     private final Map<UUID, Request> active = new HashMap<>();
     private final Executor retry;
+    private final LongSupplier clock;
 
     TeleportDispatch() {
         this(CompletableFuture.delayedExecutor(250, TimeUnit.MILLISECONDS));
     }
 
     TeleportDispatch(Executor retry) {
+        this(retry, System::nanoTime);
+    }
+
+    TeleportDispatch(Executor retry, LongSupplier clock) {
         this.retry = retry;
+        this.clock = clock;
     }
 
     private static final class Request {
         final Supplier<CompletableFuture<ControlMessage>> route;
         final CompletableFuture<String> result = new CompletableFuture<>();
         // 排队也计入原始 COMMAND_RELAY 的超时预算，不能为每次重试重新计时。
-        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Protocol.REQUEST_TIMEOUT_MILLIS - 1500);
+        final long deadline;
+        String waitReason = "";
         boolean inFlight;
         Request next;
 
-        Request(Supplier<CompletableFuture<ControlMessage>> route) {
+        Request(Supplier<CompletableFuture<ControlMessage>> route, long now) {
             this.route = route;
+            this.deadline = now + TimeUnit.MILLISECONDS.toNanos(Protocol.REQUEST_TIMEOUT_MILLIS - 1500);
         }
     }
 
     CompletableFuture<String> send(UUID player, Supplier<CompletableFuture<ControlMessage>> route) {
-        Request request = new Request(route);
+        Request request = new Request(route, clock.getAsLong());
         Request replaced;
         boolean start;
         synchronized (active) {
@@ -70,8 +79,14 @@ final class TeleportDispatch {
             request.inFlight = true;
         }
         // 查组、网络调用和完成 future 都在锁外，避免回调重入时阻塞其他玩家。
-        if (System.nanoTime() - request.deadline >= 0 || request.result.isCancelled()) {
-            finish(player, request, "传送落点未及时就绪，未执行，请稍后重试");
+        if (clock.getAsLong() - request.deadline >= 0 || request.result.isCancelled()) {
+            String reason = switch (request.waitReason) {
+                case "ownership" -> "仍在等待目标区块授权或组间合并";
+                case "terrain" -> "目标区块仍在加载";
+                case "switching" -> "玩家所在组尚未就绪";
+                default -> "传送落点未及时就绪";
+            };
+            finish(player, request, reason + "，未执行，请稍后重试");
             return;
         }
         try {
@@ -89,6 +104,8 @@ final class TeleportDispatch {
                 boolean executed = confirmed && executedFlag.getAsBoolean();
                 if (confirmed && !executed && pendingFlag != null && pendingFlag.isJsonPrimitive()
                         && pendingFlag.getAsJsonPrimitive().isBoolean() && pendingFlag.getAsBoolean()) {
+                    // 只接受有限的枚举含义，不原样转发对端可控的文本。旧端无此字段时沿用原提示。
+                    request.waitReason = JsonUtil.getString(reply.json(), "teleportWait", "");
                     finish(player, request, null);
                     return;
                 }

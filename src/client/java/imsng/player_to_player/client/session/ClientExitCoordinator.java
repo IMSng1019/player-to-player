@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 客户端主客户端退出屏障。
  * <p>
  * Mixin 只负责询问“是否取消本次原版调用”；完整流程在后台执行，渲染线程保持原版
- * 进度界面可响应。只有 EXIT_COMMIT 获得 committed=true 后才旁路执行真正的 stop。
+ * 进度界面可响应。正常退出等待中心回执，失联时隔离保留本地副本并报告未提交。
  */
 public final class ClientExitCoordinator {
 
@@ -45,6 +45,7 @@ public final class ClientExitCoordinator {
 
     private enum ExitKind {
         DIRECT_DISCONNECT,
+        CLOSED_CONNECTION,
         PAUSE_DISCONNECT,
         STOP
     }
@@ -61,7 +62,9 @@ public final class ClientExitCoordinator {
             return false;
         }
         CLOSE_PROCESS_REQUESTED.set(false);
-        start(minecraft, targetScreen, ExitKind.DIRECT_DISCONNECT);
+        var listener = minecraft.getConnection();
+        boolean alreadyClosed = listener != null && !listener.getConnection().isConnected();
+        start(minecraft, targetScreen, alreadyClosed ? ExitKind.CLOSED_CONNECTION : ExitKind.DIRECT_DISCONNECT);
         return true;
     }
 
@@ -127,7 +130,13 @@ public final class ClientExitCoordinator {
         bundleFuture = finalBundle;
         long workflowStartedNanos = System.nanoTime();
 
-        // 退出流程内是 "无限重试直到服务端接受"（EXIT_BEGIN/EXIT_COMMIT），
+        // 游戏连接已经关闭时必须尽快解除本地 ClientLevel，否则原版每 tick 都会重复
+        // handleDisconnection。ACTIVE 仍保留控制通道和独立计算服的全部退出保护。
+        if (kind == ExitKind.CLOSED_CONNECTION) {
+            try { disconnectGame(minecraft, sourceScreen, progress, kind); }
+            catch (RuntimeException error) { LOGGER.warn("清理已断开的原版连接失败，继续保存计算服", error); }
+        }
+        // 退出需要等待持久化和服务端确认，
         // 且同一条线程上还要等区块批次 ACK 上行完成 —— 属长驻阻塞任务，必须走专用线程：
         // 若它占住有界 io 池的名额，等待的批次上传任务反而排不上队，自我死锁。
         ThreadPools.startBlocking("client-exit", () -> runWorkflow(
@@ -139,8 +148,9 @@ public final class ClientExitCoordinator {
                                     ProgressScreen progress, ExitKind kind,
                                     CompletableFuture<ExitBundle> finalBundle,
                                     long workflowStartedNanos) {
+        UUID shutdownId = UUID.randomUUID();
+        boolean gameClosed = kind == ExitKind.CLOSED_CONNECTION;
         try {
-            UUID shutdownId = UUID.randomUUID();
             LOGGER.info("[P2P-DIAG] event=client_exit_begin tx={} group={} trigger={}",
                     shutdownId, WorkerProcess.activeGroupId(), kind);
             long phaseStarted = System.nanoTime();
@@ -157,31 +167,10 @@ public final class ClientExitCoordinator {
                     shutdownId, begin.manifest().chunks().size(),
                     begin.manifest().playerIds().size(), prepareMillis, beginMillis);
 
-            CompletableFuture<Void> disconnected = new CompletableFuture<>();
-            minecraft.execute(() -> {
-                try {
-                    if (kind == ExitKind.PAUSE_DISCONNECT) {
-                        BYPASS_PAUSE_DISCONNECT.set(true);
-                        BYPASS_DISCONNECT.set(true);
-                        ((PauseScreenAccessor) sourceScreen)
-                                .player_to_player$invokeOnDisconnect();
-                        // 原版方法会立即切标题页；最终提交前继续显示保存进度。
-                        minecraft.setScreen(progress);
-                    } else {
-                        BYPASS_DISCONNECT.set(true);
-                        minecraft.disconnect(progress);
-                    }
-                    disconnected.complete(null);
-                } catch (Throwable t) {
-                    disconnected.completeExceptionally(t);
-                } finally {
-                    // 正常路径会在对应 Mixin 的 HEAD 消费一次性旗标；若重放调用
-                    // 在进入目标方法前异常，也必须撤销许可，避免下一次关闭绕过屏障。
-                    BYPASS_PAUSE_DISCONNECT.set(false);
-                    BYPASS_DISCONNECT.set(false);
-                }
-            });
-            disconnected.join();
+            if (!gameClosed) {
+                disconnectGame(minecraft, sourceScreen, progress, kind);
+                gameClosed = true;
+            }
             LOGGER.info("[P2P-DIAG] event=client_exit_stop_worker tx={} elapsed_ms={}",
                     shutdownId, elapsedMillis(workflowStartedNanos));
 
@@ -192,9 +181,10 @@ public final class ClientExitCoordinator {
             phaseStarted = System.nanoTime();
             for (int attempt = 1; ; attempt++) {
                 try {
-                    WorkerProcess.stopForExit().join();
+                    WorkerProcess.stopForExit().get(90, TimeUnit.SECONDS);
                     break;
-                } catch (java.util.concurrent.CompletionException failure) {
+                } catch (java.util.concurrent.ExecutionException failure) {
+                    if (attempt >= 3) throw failure;
                     LOGGER.warn("[P2P-DIAG] event=exit_stop_retry tx={} attempt={} cause={}",
                             shutdownId, attempt, failure.getCause() == null
                                     ? failure.getClass().getName() : failure.getCause().getClass().getName());
@@ -208,7 +198,7 @@ public final class ClientExitCoordinator {
             // 子服通常已在停服确认前交付最终包。save_ms 是整个保存阶段耗时，
             // stop_ms 含停服重试和环境刷新，bundle_wait_ms 只计其后额外等待。
             long stopped = System.nanoTime();
-            ExitBundle bundle = finalBundle.join();
+            ExitBundle bundle = finalBundle.get(60, TimeUnit.SECONDS);
             long saved = System.nanoTime();
             LOGGER.info("[P2P-DIAG] event=client_exit_saved shutdownId={} ownedChunks={} "
                             + "writtenChunks={} compressedBytes={} exit.save_ms={} exit.stop_ms={} exit.bundle_wait_ms={}",
@@ -231,26 +221,88 @@ public final class ClientExitCoordinator {
             LOGGER.info("[P2P-DIAG] event=client_exit_closed shutdownId={} exit.teardown_ms={}",
                     shutdownId, elapsedMillis(phaseStarted));
 
-            minecraft.execute(() -> {
-                bundleFuture = null;
-                ACTIVE.set(false);
-                if (CLOSE_PROCESS_REQUESTED.getAndSet(false)) {
-                    BYPASS_STOP.set(true);
-                    try {
-                        minecraft.stop();
-                    } finally {
-                        BYPASS_STOP.set(false);
-                    }
-                } else if (kind == ExitKind.PAUSE_DISCONNECT) {
-                    minecraft.setScreen(new TitleScreen());
-                } else {
-                    minecraft.setScreen(sourceScreen);
-                }
-            });
-        } catch (Throwable t) {
-            // 本地编排异常不能绕过数据屏障；保留进度界面与 ACTIVE，方便日志诊断。
-            LOGGER.error("主客户端耐久退出编排失败，关闭继续被阻止", t);
+            finish(minecraft, sourceScreen, kind, null);
+        } catch (Exception failure) {
+            // 退出拒绝后不能跨过确认直接写入中心。已在本机落盘的退出包原样保留；
+            // 如未停服，先隔离实时连接，再由计算端完成原版存盘和本机尾部持久化。
+            LOGGER.warn("[P2P-DIAG] event=exit_unconfirmed tx={} 中心未确认退出，改为本机保存", shutdownId, failure);
+            String notice;
+            try {
+                WorkerProcess.stopForLocalExit(shutdownId).get(90, TimeUnit.SECONDS);
+                ExitBundle saved = finalBundle.get(60, TimeUnit.SECONDS);
+                if (!saved.manifest().shutdownId().equals(shutdownId))
+                    throw new IllegalStateException("本机退出包事务不符");
+                LOGGER.warn("[P2P-DIAG] event=exit_local_saved tx={} chunks={} players={} 不向中心重放",
+                        shutdownId, saved.writtenChunks().size(), saved.playerIds().size());
+                notice = "中心服未确认本次保存。已保留本地退出包，请联系管理员核对，避免用旧数据覆盖新进度。";
+            } catch (Exception saveFailed) {
+                // IPC 中断时绝不把停服或文件存在当作提交成功。保留运行目录及未核验的尾部文件。
+                LOGGER.error("[P2P-DIAG] event=exit_local_unverified tx={} 请保留运行目录核查存档", shutdownId, saveFailed);
+                notice = "中心服与本地退出包均未确认。请保留世界运行目录并联系管理员核对存档。";
+            }
+            try {
+                if (!gameClosed) disconnectGame(minecraft, sourceScreen, progress, ExitKind.DIRECT_DISCONNECT);
+            } catch (RuntimeException error) {
+                LOGGER.warn("本地隔离后清理原版连接失败", error);
+            } finally {
+                try { WorldSession.teardownSession(); }
+                finally { finish(minecraft, sourceScreen, kind, notice); }
+            }
         }
+    }
+
+    private static void finish(Minecraft minecraft, Screen sourceScreen, ExitKind kind, String notice) {
+        minecraft.execute(() -> {
+            bundleFuture = null;
+            ACTIVE.set(false);
+            if (CLOSE_PROCESS_REQUESTED.getAndSet(false)) {
+                BYPASS_STOP.set(true);
+                try {
+                    minecraft.stop();
+                } finally {
+                    BYPASS_STOP.set(false);
+                }
+            } else if (notice != null) {
+                minecraft.setScreen(new net.minecraft.client.gui.screens.DisconnectedScreen(
+                        new TitleScreen(), net.minecraft.network.chat.Component.literal("退出保存未确认"),
+                        net.minecraft.network.chat.Component.literal(notice)));
+            } else if (kind == ExitKind.PAUSE_DISCONNECT) {
+                minecraft.setScreen(new TitleScreen());
+            } else {
+                minecraft.setScreen(sourceScreen);
+            }
+        });
+    }
+
+    private static void disconnectGame(Minecraft minecraft, Screen sourceScreen, ProgressScreen progress, ExitKind kind) {
+        CompletableFuture<Void> disconnected = new CompletableFuture<>();
+        Runnable close = () -> {
+            try {
+                if (kind == ExitKind.PAUSE_DISCONNECT) {
+                    BYPASS_PAUSE_DISCONNECT.set(true);
+                    BYPASS_DISCONNECT.set(true);
+                    ((PauseScreenAccessor) sourceScreen)
+                            .player_to_player$invokeOnDisconnect();
+                    // 原版方法会立即切标题页；最终提交前继续显示保存进度。
+                    minecraft.setScreen(progress);
+                } else {
+                    BYPASS_DISCONNECT.set(true);
+                    minecraft.disconnect(progress);
+                }
+                disconnected.complete(null);
+            } catch (Throwable t) {
+                disconnected.completeExceptionally(t);
+            } finally {
+                // 正常路径会在对应 Mixin 的 HEAD 消费一次性旗标；若重放调用
+                // 在进入目标方法前异常，也必须撤销许可，避免下一次关闭绕过屏障。
+                BYPASS_PAUSE_DISCONNECT.set(false);
+                BYPASS_DISCONNECT.set(false);
+            }
+        };
+        // 网络断开有时就在渲染线程处理连接回调，此时不能排队再等待自身执行。
+        if (minecraft.isSameThread()) close.run();
+        else minecraft.execute(close);
+        disconnected.join();
     }
 
     private static ExitManifest beginLocalUntilReady(UUID shutdownId) {
@@ -260,8 +312,10 @@ public final class ClientExitCoordinator {
         while (true) {
             attempt++;
             try {
-                return WorkerProcess.beginExitDrain(shutdownId).get();
+                return WorkerProcess.beginExitDrain(shutdownId).get(15, TimeUnit.SECONDS);
             } catch (Exception e) {
+                if (e instanceof java.util.concurrent.TimeoutException || attempt >= 3)
+                    throw new IllegalStateException("本机退出清单未就绪", e);
                 long skipped = failures.sample();
                 if (skipped >= 0) LOGGER.warn("[P2P-DIAG] event=exit_manifest_retry tx={} attempt={} suppressed={} cause={}",
                         shutdownId, attempt, skipped, e.getCause() == null ? e.getClass().getName() : e.getCause().getClass().getName());

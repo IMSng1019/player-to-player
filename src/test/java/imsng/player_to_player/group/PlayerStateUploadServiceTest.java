@@ -25,6 +25,20 @@ class PlayerStateUploadServiceTest {
             UUID.fromString("9207ce8d-2b04-4fd8-a9f7-a437ce1211a0");
 
     @Test
+    void disconnectedWorkerRetainsPlayerWithoutResubmitting() throws Exception {
+        FakeConnection connection = new FakeConnection();
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        var service = new PlayerStateUploadService(connection, tasks::add, tasks::add);
+        service.offer(PLAYER_ID, playerAt(3));
+        connection.close();
+        tasks.remove().run();
+        service.offer(PLAYER_ID, playerAt(7));
+        assertTrue(tasks.isEmpty());
+        assertEquals(0, connection.requests);
+        assertEquals(7, PlayerStateNbt.decodeValidated(service.latestEncoded(PLAYER_ID)).getList("Pos", 6).getDouble(0));
+    }
+
+    @Test
     void transferPausesQueuedAndNewPlayerWritesUntilAbort() throws Exception {
         FakeConnection connection = new FakeConnection();
         connection.responses.add(success());
@@ -211,13 +225,16 @@ class PlayerStateUploadServiceTest {
         public void setPeerId(UUID peerId) {
         }
 
+        private boolean open = true;
+
         @Override
         public boolean isOpen() {
-            return true;
+            return open;
         }
 
         @Override
         public void close() {
+            open = false;
         }
     }
 }

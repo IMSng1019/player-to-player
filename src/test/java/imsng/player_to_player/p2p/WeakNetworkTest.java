@@ -15,6 +15,28 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 直接控制到达顺序和缺口，不依赖真实时钟或随机丢包概率。 */
 class WeakNetworkTest {
+    @Test
+    void droppedSharedTransportWakesBlockedReaderEvenWithoutNewWrites() throws Exception {
+        var open = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var wire = new Wire() {
+            @Override public boolean isOpen() { return open.get(); }
+        };
+        var channel = new ReliableChannel(wire, "transport-lost");
+        try {
+            var reader = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try {
+                    return channel.inputStream().read();
+                } catch (java.io.IOException closed) {
+                    return -2;
+                }
+            });
+            open.set(false);
+            assertEquals(-2, reader.get(3, TimeUnit.SECONDS));
+        } finally {
+            channel.abort();
+        }
+    }
+
     private record Keys(SessionCrypto send, SessionCrypto receive) {
         static Keys create() throws GeneralSecurityException {
             var a = SessionCrypto.generateKeyPair();

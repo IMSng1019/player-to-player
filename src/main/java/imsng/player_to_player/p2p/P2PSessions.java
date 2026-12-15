@@ -100,6 +100,8 @@ public final class P2PSessions {
      * 与"一把密钥对 ↔ 一个控制会话"的粒度对齐（见类 Javadoc）。
      */
     private static final AtomicReference<KeyPair> SESSION_KEY_PAIR = new AtomicReference<>();
+    /** 后台 NAT 检测可能晚于握手。只允许补报到本次世界登记过的控制连接。 */
+    private static volatile ControlConnection broker;
 
     /**
      * 会话就绪回调：直连打洞成功或中转会话建立时触发（io/Netty 线程，不得阻塞）。
@@ -113,6 +115,8 @@ public final class P2PSessions {
     public interface SessionListener {
         void onSessionReady(String sessionId, UUID peerClientId, P2PTransport transport,
                             boolean initiator);
+
+        default void onSessionFailed(String id, UUID peer) { }
     }
 
     private P2PSessions() {
@@ -124,7 +128,7 @@ public final class P2PSessions {
      */
     public static P2PTransport connect(ControlConnection conn, UUID peer) throws Exception {
         PendingSession pending = new PendingSession(peer);
-        SessionListener listener = pending::ready;
+        SessionListener listener = pending;
         addListener(listener);
         String sessionId = null;
         boolean transferred = false;
@@ -185,12 +189,21 @@ public final class P2PSessions {
             if (generation == GENERATION.get()) handleEndpointExchange(serverConn, msg, generation);
         });
         reg.on(MessageType.P2P_USE_RELAY, (conn, msg) -> {
-            if (generation == GENERATION.get()) handleUseRelay(msg, generation);
+            if (generation == GENERATION.get()) handleUseRelay(serverConn, msg, generation);
         });
         reg.on(MessageType.P2P_KEY_REQUEST, (conn, msg) -> {
             if (generation == GENERATION.get()) reportOwnFingerprint(serverConn);
         });
+        synchronized (P2PSessions.class) {
+            if (generation != GENERATION.get()) return;
+            broker = serverConn;
+        }
         reportOwnFingerprint(serverConn);
+    }
+
+    public static void onNatReady() {
+        ControlConnection active = broker;
+        if (active != null && active.isOpen()) reportOwnFingerprint(active);
     }
 
     /** 挂接会话就绪监听器（重复挂接自负；回调线程见 {@link SessionListener}）。 */
@@ -249,6 +262,7 @@ public final class P2PSessions {
      */
     public static synchronized void closeAll() {
         GENERATION.incrementAndGet();
+        broker = null;
         PUNCHES.keySet().forEach(P2PSessions::stopPunch);
         RELAY_CONNECTING.clear();
         RECENT_RELAY.clear();
@@ -466,7 +480,7 @@ public final class P2PSessions {
      * relayAddress 空串 = 服务端兼任中转（RelayConnector 已在 WorldSession
      * 握手后按 HELLO_ACK 配置好端点，这里的字段仅作覆盖）。
      */
-    private static void handleUseRelay(ControlMessage msg, long generation) {
+    private static void handleUseRelay(ControlConnection server, ControlMessage msg, long generation) {
         JsonObject json = msg.json();
         String sessionId = JsonUtil.getString(json, "sessionId", "");
         UUID peerClientId = parseUuid(JsonUtil.getString(json, "peerClientId", ""));
@@ -474,6 +488,10 @@ public final class P2PSessions {
         boolean initiator = JsonUtil.getBoolean(json, "initiator", false);
         if (sessionId.isEmpty() || sessionId.length() > MAX_SESSION_ID_CHARS || peerClientId == null) {
             LOGGER.warn("P2P_USE_RELAY 字段非法，忽略");
+            return;
+        }
+        if (JsonUtil.getBoolean(json, "rejected", false)) {
+            if (initiator) LISTENERS.forEach(listener -> listener.onSessionFailed(sessionId, peerClientId));
             return;
         }
         String relayAddress = JsonUtil.getString(json, "relayAddress", "");
@@ -492,26 +510,44 @@ public final class P2PSessions {
         ready.thenAccept(relayConn -> {
             RelayClient transport;
             synchronized (P2PSessions.class) {
+                if (generation != GENERATION.get()) return;
                 RELAY_CONNECTING.remove(sessionId);
-                if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId) || !relayConn.isOpen()) return;
+                if (CANCELLED.containsKey(sessionId) || !server.isOpen() || !relayConn.isOpen()) {
+                    throw new IllegalStateException("中转登记期间会话已结束");
+                }
                 UUID selfId = NodeContext.get().clientId();
                 transport = new RelayClient(relayConn, selfId, peerClientId, sessionId);
                 RECENT_RELAY.put(peerClientId, System.nanoTime());
                 put(sessionId, transport);
             }
             fireSessionReady(sessionId, peerClientId, transport, initiator);
+            // 若中心要求接待回执，必须在接收传输已经发布到当前会话后回复。
+            confirmRelay(server, msg, sessionId, transport.isOpen());
             if (transport.isOpen()) {
                 LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} elapsed_ms={}",
                         transport.diagnosticSession(), peerClientId, initiator,
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
             }
         }).exceptionally(e -> {
-            synchronized (P2PSessions.class) { RELAY_CONNECTING.remove(sessionId); }
+            synchronized (P2PSessions.class) {
+                if (generation != GENERATION.get()) return null;
+                RELAY_CONNECTING.remove(sessionId);
+            }
+            confirmRelay(server, msg, sessionId, false);
+            if (initiator) LISTENERS.forEach(listener -> listener.onSessionFailed(sessionId, peerClientId));
             LOGGER.warn("[P2P-DIAG] event=relay_failed session={} peer={} elapsed_ms={} error={}",
                     parseUuid(sessionId), peerClientId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
                     e.getClass().getSimpleName());
             return null;
         });
+    }
+
+    private static void confirmRelay(ControlConnection server, ControlMessage request, String session, boolean ready) {
+        if (!request.hasRid() || !server.isOpen()) return;
+        JsonObject ack = new JsonObject();
+        ack.addProperty("sessionId", session);
+        ack.addProperty("ready", ready);
+        server.send(request.reply(MessageType.P2P_USE_RELAY, ack, null));
     }
 
     // ------------------------------------------------------------ 密钥对与指纹上报
@@ -560,6 +596,9 @@ public final class P2PSessions {
         json.addProperty("clientId", selfId != null ? selfId.toString() : "");
         json.addProperty("fingerprint", fingerprint);
         json.addProperty("relayPreparation", true);
+        json.addProperty("relayBarrier", true);
+        NatInfo nat = NodeContext.get().natInfo();
+        if (nat != null && nat.publicPort() > 0) json.add("nat", nat.toJson());
         try {
             serverConn.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, json));
             LOGGER.debug("已上报 P2P 公钥指纹");

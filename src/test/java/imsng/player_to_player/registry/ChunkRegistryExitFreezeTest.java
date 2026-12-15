@@ -293,6 +293,20 @@ class ChunkRegistryExitFreezeTest {
     }
 
     @Test
+    void reassignmentExpiresEntireExitRecoveryWithoutFreezingNewOwner() {
+        ChunkRegistry registry = new ChunkRegistry(new MemoryStore(), null);
+        assertTrue(registry.tryClaim(FIRST, GROUP).granted());
+        assertTrue(registry.tryClaim(SECOND, GROUP).granted());
+        assertEquals(2, registry.releaseAllDurably(GROUP));
+        assertTrue(registry.tryClaim(FIRST, OTHER_GROUP).granted());
+        assertThrows(ChunkRegistry.ExpiredExitRecovery.class, () ->
+                registry.freezeOrRecoverForExit(GROUP, Set.of(FIRST, SECOND), true));
+        assertFalse(registry.isExitFrozen(GROUP));
+        assertFalse(registry.isExitFrozen(OTHER_GROUP));
+        assertEquals(java.util.List.of(FIRST), registry.claimsOf(OTHER_GROUP));
+    }
+
+    @Test
     void orphanRecoveryRejectsRequestedFourNeighborConflictWhenClaimsWereReleased() {
         ChunkKey neighbor = new ChunkKey(
                 FIRST.dimension(), FIRST.x() + 1, FIRST.z());

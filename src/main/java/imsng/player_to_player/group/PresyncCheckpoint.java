@@ -23,7 +23,9 @@ import java.util.function.Function;
  * 每个键的分片逐片确认，不同键共用有界窗口。等待网络发生在预同步线程，不占用游戏主线程。
  */
 final class PresyncCheckpoint {
-    private static final int MAX_IN_FLIGHT = 16;
+    // 小区块允许连续提交五批，避免每 16 格串行等待一个公网往返。
+    // 大记录仍受下方 8 MiB 字节窗口约束，每个键的分片必须逐一确认。
+    private static final int MAX_IN_FLIGHT = 160;
     private static final int MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
     private record Pending(int bytes, CompletableFuture<Void> accepted) { }

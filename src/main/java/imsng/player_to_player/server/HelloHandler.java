@@ -261,6 +261,19 @@ public final class HelloHandler implements MessageHandler {
         return NAT_TABLE.getOrDefault(clientId, NatInfo.UNKNOWN);
     }
 
+    /** 仅在当前 HELLO 会话锁内补登迟到的 NAT 结果。空结果不得冲掉已知可用端点。 */
+    static void updateNat(ControlConnection connection, NatInfo endpoint) {
+        if (endpoint.publicIp().isBlank() || endpoint.publicIp().length() > 64
+                || endpoint.publicPort() <= 0 || endpoint.publicPort() > 65535) return;
+        withCurrentSession(connection, () -> {
+            NatInfo previous = NAT_TABLE.put(connection.peerId(), endpoint);
+            if (!endpoint.equals(previous)) {
+                LOGGER.info("[P2P-DIAG] event=nat_updated peer={} type={}", connection.peerId(), endpoint.type());
+            }
+            return true;
+        });
+    }
+
     /** 仅ROLE准入读取当前HELLO声明；已有组/合并使用EnvironmentAdmissionGate的固定证据。 */
     static String runtimeHashOf(UUID clientId) { return RUNTIME_HASHES.getOrDefault(clientId, ""); }
 

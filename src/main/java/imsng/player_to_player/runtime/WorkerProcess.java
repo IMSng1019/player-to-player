@@ -76,7 +76,7 @@ public final class WorkerProcess {
         final Path worldFolder;
         volatile Process process;
         volatile WorkerRuntimeLease lease;
-        volatile boolean retired, exiting, closing, cancelled;
+        volatile boolean retired, exiting, closing, cancelled, localExit;
         volatile int gamePort;
         volatile String expectedRuntimeHash;
         volatile String expectedManifestHash;
@@ -443,6 +443,8 @@ public final class WorkerProcess {
         String op = JsonUtil.getString(message.json(), "op", "");
         try {
             if (current != session || session.closing) throw new IOException("计算进程代次已过期");
+            if (session.localExit && (op.equals("remote_request") || op.equals("remote_send") || op.equals("exit_metadata")))
+                throw new IOException("本地隔离退出期间禁止写入中心");
             switch (op) {
                 case "remote_request" -> {
                     return session.remote.request(WorkerEnvelope.unwrap(message)).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
@@ -538,7 +540,9 @@ public final class WorkerProcess {
         });
     }
     public static void adoptExitManifest(ExitManifest manifest) {
-        Session session = requireSession(); session.rpc.request("exit_adopt", manifest.toJson()).join(); session.exitManifest = manifest;
+        Session session = requireSession();
+        session.rpc.request("exit_adopt", manifest.toJson()).orTimeout(15, TimeUnit.SECONDS).join();
+        session.exitManifest = manifest;
     }
     /** 仅由退出后台线程在新 HELLO 成功后调用。先于 EXIT_BEGIN 和最终包重放核对身份，
      * 避免把另一个同种子世界、同一世界的回档或更旧的中心误认为本轮退出目标。 */
@@ -556,6 +560,28 @@ public final class WorkerProcess {
         LOGGER.info("退出专用通路已核验: shutdownId={} term={} version={}",
                 session.exitManifest.shutdownId(), latest.term(), latest.version());
     }
+    /**
+     * 离线退出只允许当前实例调用。隔离后禁止上传实时数据或停服环境变更，
+     * 不触发任何服务端授权；保存使用与正常退出相同的原子文件写入和清单核验。
+     */
+    public static CompletableFuture<Void> stopForLocalExit(UUID shutdown) {
+        Session session = requireSession();
+        if (!session.exiting || session.retired)
+            return CompletableFuture.failedFuture(new IOException("计算实例不能转入本地退出"));
+        session.localExit = true;
+        if (session.stopped.isDone()) return session.stopped;
+        JsonObject payload = new JsonObject();
+        payload.addProperty("shutdownId", shutdown.toString());
+        return session.rpc.request("exit_local", payload).thenCompose(reply -> {
+            ExitManifest manifest = ExitManifest.fromJson(reply.json());
+            if (current != session || !manifest.shutdownId().equals(shutdown)
+                    || !manifest.groupId().equals(session.group) || !manifest.clientId().equals(session.group))
+                return CompletableFuture.failedFuture(new IOException("本地退出清单不属于当前进程"));
+            session.exitManifest = manifest;
+            return session.rpc.request("exit_local_stop", payload).thenCompose(ignored -> session.stopped);
+        });
+    }
+
     public static CompletableFuture<Void> stopForExit() {
         Session session = requireSession();
         JsonObject request = new JsonObject();
@@ -749,9 +775,10 @@ public final class WorkerProcess {
                     return;
                 }
                 if (!session.stopped.isDone() && session.rpc.connection() != null) {
-                    session.rpc.request("stop", null).get(); session.stopped.get();
+                    if (!session.localExit) session.rpc.request("stop", null).get(30, TimeUnit.SECONDS);
+                    session.stopped.get(60, TimeUnit.SECONDS);
                 }
-                if (session.workingDirectory != null) flushStopped(session).get();
+                if (!session.localExit && session.workingDirectory != null) flushStopped(session).get();
             } catch (Exception error) { LOGGER.warn("计算进程停止异常，保存日志供恢复", error); }
             finally { dispose(session); }
         });

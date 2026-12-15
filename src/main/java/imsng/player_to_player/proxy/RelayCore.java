@@ -138,7 +138,7 @@ public final class RelayCore {
     /** RELAY_FORWARD：填 fromClientId 后把帧原样转发给目标客户端。 */
     private void handleForward(ControlConnection connection, ControlMessage message) {
         UUID fromId = connection.peerId();
-        if (fromId == null) {
+        if (fromId == null || registered.get(fromId) != connection) {
             // 未登记就转发：拒绝（无法告知接收方来源身份，也无法防伪造）
             sendError(connection, message, "转发前须先 RELAY_REGISTER");
             return;

@@ -464,6 +464,10 @@ public final class ExitTransactionHandlers {
                         out.addProperty("committed", false);
                     }
                 }
+                // 旧版客户端仍按 accepted=false 处理；只有无可能恢复的旧清单才给出终态。
+                // 暂时性的中心写盘、成员交接及预约冲突仍可使用同一事务重放。
+                if (cause[0] instanceof imsng.player_to_player.registry.ChunkRegistry.ExpiredExitRecovery)
+                    out.addProperty("code", "exit_recovery_expired");
                 if (!JsonUtil.getBoolean(out, "accepted", false)) logRejection(connection, message, cause[0]);
                 connection.send(message.reply(MessageType.EXIT_BEGIN, out, null));
                 ExitManifest cleanupManifest = cleanupAfterReply.get();

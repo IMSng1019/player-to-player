@@ -100,7 +100,8 @@ public final class PlayerStateUploadService {
     }
 
     private void startWorkerLocked() {
-        if (!workerRunning && !pending.isEmpty() && !shutdown && !transferPaused) {
+        // 失联后保留最新 NBT 供最终本地保存。退出重连不会恢复这一代玩家写权。
+        if (!workerRunning && !pending.isEmpty() && !shutdown && !transferPaused && connection.isOpen()) {
             workerRunning = true;
             executor.execute(this::drainLoop);
         }
@@ -113,7 +114,7 @@ public final class PlayerStateUploadService {
             synchronized (pending) {
                 Map.Entry<UUID, QueuedState> entry = pending.entrySet().stream()
                         .findFirst().orElse(null);
-                if (entry == null || transferPaused) {
+                if (entry == null || transferPaused || !connection.isOpen()) {
                     workerRunning = false;
                     return;
                 }
@@ -158,11 +159,11 @@ public final class PlayerStateUploadService {
                 }
                 confirm(playerId, state, gzip);
             } catch (Exception e) {
-                LOGGER.warn("玩家实时状态上行失败，保留最新状态等待重试: {}",
-                        playerId, e);
                 synchronized (pending) {
                     workerRunning = false;
                 }
+                if (!connection.isOpen()) return;
+                LOGGER.warn("玩家实时状态上行失败，保留最新状态等待重试: {}", playerId, e);
                 retryScheduler.accept(() -> {
                     synchronized (pending) {
                         startWorkerLocked();

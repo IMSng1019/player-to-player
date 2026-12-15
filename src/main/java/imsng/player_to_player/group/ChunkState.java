@@ -203,12 +203,8 @@ public final class ChunkState {
         if (sleeping != null) {
             var known = new HashSet<UUID>();
             for (Tag raw : live) addIdentities((CompoundTag) raw, known);
-            for (Tag raw : sleeping.getList("Entities", Tag.TAG_COMPOUND)) {
-                var tag = (CompoundTag) raw;
-                if (tag.hasUUID("UUID") && known.contains(tag.getUUID("UUID"))) continue;
-                addIdentities(tag, known);
-                live.add(tag);
-            }
+            var retained = EntityColumnIndex.filter(sleeping, id -> !known.contains(id));
+            if (retained != null) live.addAll(retained.getList("Entities", Tag.TAG_COMPOUND));
         }
         CompoundTag column = NbtUtils.addCurrentDataVersion(new CompoundTag());
         column.putIntArray("Position", new int[]{pos.x, pos.z});
@@ -333,7 +329,8 @@ public final class ChunkState {
                 state.get(POI));
         // readColumn 只为非空分区触发回调。旧村庄变成空列也要撤掉原有的距离源。
         previous.forEach(access::player_to_player$refreshDistance);
-        entityCache(level).player_to_player$install(pos.toLong(), (CompoundTag) state.get(ENTITIES));
+        entityCache(level).player_to_player$install(pos.toLong(), (CompoundTag) state.get(ENTITIES),
+                terrain.map(tag -> tag.getLong("LastUpdate")).orElse(0L));
         var events = ((LevelStateAccess) level).player_to_player$blockEvents();
         events.removeIf(event -> inside(pos, event.pos()));
         events.addAll(pending);

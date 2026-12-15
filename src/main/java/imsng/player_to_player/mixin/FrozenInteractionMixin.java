@@ -32,12 +32,14 @@ public abstract class FrozenInteractionMixin {
     @Unique private volatile boolean player_to_player$needsInventorySync;
     @Unique private volatile boolean player_to_player$closeAfterThaw;
     @Unique private ServerPlayer player_to_player$respawnAfterThaw;
+    @Unique private long player_to_player$nextRespawnHint;
 
     @Unique
     private boolean player_to_player$frozen() {
-        // HEAD 也可能从网络线程进入。这里只读服务器身份和 volatile 冻结标记，
-        // 所有菜单读取、写回都留给下方监听器的主线程 tick。
-        return GroupRuntime.isTickFrozen() && GroupRuntime.isManagedServer(player.server);
+        // 与 ServerLevelMixin 共用演算条件。中心失联后元数据失效，但合并的显式冻结标志
+        // 可能仍为 false。此时玩家 tick 和交互也必须暂停，不能继续触发碰撞、传送和写入。
+        return GroupRuntime.isManagedServer(player.server)
+                && (!GroupRuntime.canSimulate() || GroupRuntime.isExitDraining());
     }
 
     @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
@@ -61,7 +63,8 @@ public abstract class FrozenInteractionMixin {
             return;
         }
         if (packet.getAction() != ServerboundClientCommandPacket.Action.PERFORM_RESPAWN
-                || player.wonGame || player.getHealth() > 0 || !GroupRuntime.isManagedServer(player.server)) return;
+                || (!player.wonGame && player.getHealth() > 0) || !GroupRuntime.isManagedServer(player.server)) return;
+        // 通关画面可停留数分钟，进入前取得的短票可能已经过期。实际重生时重新核验。
         boolean waiting = !RespawnGate.ready(player);
         ((RespawnGate.Request) player).player_to_player$setWaitingForRespawn(waiting);
         if (waiting) ci.cancel();
@@ -81,11 +84,15 @@ public abstract class FrozenInteractionMixin {
         }
         RespawnGate.Request request = (RespawnGate.Request) player;
         if (!request.player_to_player$waitingForRespawn()) return;
-        if (player.getHealth() > 0 || !GroupRuntime.isManagedServer(player.server)) {
+        if ((!player.wonGame && player.getHealth() > 0) || !GroupRuntime.isManagedServer(player.server)) {
             request.player_to_player$setWaitingForRespawn(false);
-        } else if (player.server.getTickCount() % 4 == 0 && RespawnGate.ready(player)) {
+        } else if (!player_to_player$frozen() && player.server.getTickCount() % 4 == 0 && RespawnGate.ready(player)) {
             player.connection.handleClientCommand(new ServerboundClientCommandPacket(
                     ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
+        } else if (net.minecraft.Util.getMillis() >= player_to_player$nextRespawnHint) {
+            player_to_player$nextRespawnHint = net.minecraft.Util.getMillis() + 2500;
+            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(player_to_player$frozen()
+                    ? "重生请求已保留，正在等待组世界恢复" : "正在准备重生区块，就绪后将自动重生"), true);
         }
     }
 

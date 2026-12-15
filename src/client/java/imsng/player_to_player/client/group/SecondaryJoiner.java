@@ -40,6 +40,13 @@ public final class SecondaryJoiner {
     public static void activate(Minecraft minecraft, ControlConnection conn, UUID primary,
                                 PreparedTunnel prepared, java.util.function.BooleanSupplier beforeSwitch,
                                 Runnable disconnected) throws Exception {
+        activateTracked(minecraft, conn, primary, prepared, beforeSwitch, port -> disconnected.run());
+    }
+
+    /** 返回本次实际监听的端口，跨组合并以此关联后续原版 JOIN。 */
+    static void activateTracked(Minecraft minecraft, ControlConnection conn, UUID primary,
+                                PreparedTunnel prepared, java.util.function.BooleanSupplier beforeSwitch,
+                                java.util.function.IntConsumer connecting) throws Exception {
         if (!WorldSession.isCurrentConnection(conn)) {
             prepared.close();
             throw new IllegalStateException("世界会话已过期");
@@ -57,7 +64,7 @@ public final class SecondaryJoiner {
                 }
                 WorldSwitcher.markTunnelPort(port);
                 WorldSwitcher.switchToTunnel(minecraft, port, primary.toString());
-                disconnected.run();
+                connecting.accept(port);
             } catch (RuntimeException failure) {
                 prepared.close();
                 SwitchTelemetry.finish("switch_failed");

@@ -22,6 +22,25 @@ class ChunkPreUnloadServiceTest {
             new ChunkKey("minecraft:overworld", -7, 0);
 
     @Test
+    void localFallbackKeepsLastSnapshotWithoutFabricatingReleaseAck() {
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        AtomicInteger forgotten = new AtomicInteger();
+        ChunkPreUnloadService service = service(false, false, true,
+                new AtomicInteger(), new AtomicReference<>(), release, forgotten);
+        var unloading = service.begin(KEY, true, this::snapshotFuture);
+        var expected = service.snapshotForTransfer(KEY);
+        var quiescent = service.awaitQuiescent();
+        assertFalse(quiescent.isDone());
+        var fallback = new java.util.HashMap<ChunkKey, CompoundTag>();
+        service.sealForLocalExit(fallback::put);
+        assertEquals(expected, fallback.get(KEY));
+        assertTrue(quiescent.isDone());
+        assertTrue(unloading.isDone());
+        release.complete(null);
+        assertEquals(0, forgotten.get());
+    }
+
+    @Test
     void immediateReloadWaitsForOldAckAndUploadCleanupOnlyAtSameCoordinate() {
         CompletableFuture<Void> release = new CompletableFuture<>();
         AtomicInteger forgotten = new AtomicInteger();

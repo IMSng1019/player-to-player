@@ -35,7 +35,7 @@ import java.util.function.Consumer;
  * initChannel 时挂到管线尾部。职责：
  * <ul>
  *   <li>心跳：写空闲 {@link Protocol#HEARTBEAT_INTERVAL_SECONDS} 秒发 PING，
- *       读空闲 {@link Protocol#HEARTBEAT_TIMEOUT_SECONDS} 秒判死断开；
+ *       读空闲时主动探测，连续多个周期无响应才断开；
  *       收到 PING 自动应答 PONG（携带 _rid 原样回带）；</li>
  *   <li>请求-响应：{@link #request} 自动填写自增 {@code _rid} 并登记 pending 表，
  *       入站帧若命中 pending 表则完成对应 future（不再走处理器分发）；
@@ -111,6 +111,9 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     private volatile Channel channel;
     /** 对端身份（HELLO/RELAY_REGISTER 处理器设置）。 */
     private volatile UUID peerId;
+    /** 事件循环独占写，组调度线程只读。按实际收到的空闲事件计数，避免 JVM 暂停后一次判死。 */
+    private volatile int silentIntervals;
+    private volatile long lastReadNanos = System.nanoTime();
 
     @Override
     public void restrictToEnvironment() {
@@ -214,6 +217,11 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     }
 
     @Override
+    public boolean isResponsive() {
+        return isOpen() && silentIntervals < 2;
+    }
+
+    @Override
     public void close() {
         Channel ch = channel;
         if (ch != null) {
@@ -253,12 +261,22 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, ControlMessage msg) {
         lastReceived = msg.type();
-        // 1. 心跳：PING 自动回 PONG；PONG 静默吞掉（IdleStateHandler 已因该读活动复位计时）
+        lastReadNanos = System.nanoTime();
+        silentIntervals = 0;
+        // 1. 旧版控制端同样会回显 PING 的关联号。带号 PONG 可用于确认 TCP 前序帧已处理，
+        // 但不能冒充任意业务应答，否则迟到或错误的心跳会吞掉区块写入等请求。
         if (msg.type() == MessageType.PING) {
             send(msg.reply(MessageType.PONG, null, null));
             return;
         }
         if (msg.type() == MessageType.PONG) {
+            if (msg.hasRid()) {
+                PendingRequest probe = pending.get(msg.rid());
+                if (probe != null && probe.type() == MessageType.PING && pending.remove(msg.rid(), probe)) {
+                    probe.timeout().cancel(false);
+                    probe.future().complete(msg);
+                }
+            }
             return;
         }
         // 2. 请求-响应匹配：命中在途请求则完成 future，不再进处理器分发
@@ -359,9 +377,16 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
                 // 写空闲达到心跳间隔：主动 PING 保活
                 send(ControlMessage.of(MessageType.PING));
             } else if (idle.state() == IdleState.READER_IDLE) {
-                // 读空闲达到心跳超时：判定连接死亡
+                int timeout = requireHandshake && peerId == null
+                        ? Protocol.HEARTBEAT_TIMEOUT_SECONDS : Protocol.SESSION_TIMEOUT_SECONDS;
+                int silent = ++silentIntervals * Protocol.PROBE_INTERVAL_SECONDS;
+                if (silent < timeout) {
+                    send(ControlMessage.of(MessageType.PING));
+                    return;
+                }
                 closeReason = "heartbeat_timeout";
-                LOGGER.warn("[P2P-DIAG] event=control_idle conn={} peer={} timeout_s={}", connectionId, peerId, Protocol.HEARTBEAT_TIMEOUT_SECONDS);
+                LOGGER.warn("[P2P-DIAG] event=control_idle conn={} peer={} timeout_s={} last_rx={} pending={}",
+                        connectionId, peerId, timeout, lastReceived, pending.size());
                 ctx.close();
             }
             return;
@@ -373,8 +398,24 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         // 入站数据不可信：解码/处理异常记日志并断开，不向上抛
         closeReason = "exception";
-        LOGGER.warn("[P2P-DIAG] event=control_exception conn={} peer={} cause={}", connectionId, peerId, cause.getClass().getName());
+        // 仅记录已知故障分类，避免把异常内的地址和载荷原样带入诊断日志。
+        LOGGER.warn("[P2P-DIAG] event=control_exception conn={} peer={} cause={} detail={} last_rx={} silence_ms={} pending={}",
+                connectionId, peerId, cause.getClass().getName(), failureKind(cause), lastReceived,
+                elapsedMillis(lastReadNanos), pending.size());
         LOGGER.debug("控制连接异常详情 conn={}", connectionId, cause);
         ctx.close();
+    }
+
+    static String failureKind(Throwable cause) {
+        if (cause instanceof java.net.SocketTimeoutException) return "timeout";
+        if (cause instanceof java.nio.channels.ClosedChannelException) return "closed";
+        if (cause instanceof IOException) {
+            String reason = String.valueOf(cause.getMessage()).toLowerCase(java.util.Locale.ROOT);
+            if (reason.contains("reset") || reason.contains("重置") || reason.contains("强迫关闭")) return "reset";
+            if (reason.contains("abort") || reason.contains("中止")) return "aborted";
+            if (reason.contains("timed out") || reason.contains("超时")) return "timeout";
+            if (reason.contains("broken pipe")) return "broken_pipe";
+        }
+        return "unknown";
     }
 }

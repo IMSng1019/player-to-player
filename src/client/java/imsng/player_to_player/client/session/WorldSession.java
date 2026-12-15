@@ -235,6 +235,44 @@ public final class WorldSession {
     }
 
     /** 失败仅结束本客户端会话，不在提交结果不明时恢复旧世界写者。 */
+    private static void controlLost(ControlConnection conn, long expectedGeneration) {
+        ControlClient current = controlClient;
+        if (expectedGeneration != generation || current == null || !current.ownsConnection(conn)
+                || ClientExitCoordinator.isActive()) return;
+        Minecraft client = Minecraft.getInstance();
+        var screen = new net.minecraft.client.gui.screens.DisconnectedScreen(
+                new net.minecraft.client.gui.screens.TitleScreen(),
+                net.minecraft.network.chat.Component.literal("中心连接已断开"),
+                net.minecraft.network.chat.Component.literal("与中心服的连接已中断，请重新加入。"));
+        if (WorkerProcess.connection() == conn && WorkerProcess.isManagedWorld()) {
+            // 先保留最终数据再销毁计算服。切换中的短暂旁路不能触发普通清理。
+            ClientExitCoordinator.interceptDisconnect(client, screen);
+            return;
+        }
+        teardownSession();
+        if (client.level != null) {
+            client.level.disconnect();
+            client.disconnect();
+        }
+        client.setScreen(screen);
+    }
+
+    /** 仅供原组已失去写权且已降级的合并成员使用，清理时再次检查会话和角色。 */
+    public static void committedRedirectFailed(ControlConnection conn) {
+        if (!isCurrentConnection(conn) || WorkerProcess.isManagedWorld()
+                || NodeContext.get().clientRole() != ClientRole.SECONDARY) return;
+        Minecraft client = Minecraft.getInstance();
+        teardownSession(conn);
+        if (client.level != null) {
+            client.level.disconnect();
+            client.disconnect();
+        }
+        client.setScreen(new net.minecraft.client.gui.screens.DisconnectedScreen(
+                new net.minecraft.client.gui.screens.TitleScreen(),
+                net.minecraft.network.chat.Component.literal("无法进入新主客户端"),
+                net.minecraft.network.chat.Component.literal("组已完成交接，但连接新主客户端失败，请重新加入。")));
+    }
+
     public static void transitionFailed(ControlConnection conn, String reason) {
         transitionFailed(conn, reason, generation);
     }
@@ -290,6 +328,7 @@ public final class WorldSession {
         // 与物理服务端的会话仍然活跃，绝不能对隧道口再开一个会话
         int bridgePort = WorldSwitcher.matchingTunnelPort(rawAddress);
         if (bridgePort > 0) {
+            MergeClient.joined(bridgePort);
             UUID transaction = pendingSplit;
             clearPendingTransition();
             SwitchTelemetry.joined();
@@ -560,6 +599,15 @@ public final class WorldSession {
             MergeClient.register(cc, conn);
             // 世界逻辑消息由实际运行独立服务端的 worker 消费，渲染进程仅持有中心会话。
             WorkerProcess.registerForwarders(cc, conn);
+            // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
+            // 只处理正式会话；退出专用连接的重连由退出事务自己负责。
+            cc.onDisconnect(closed -> {
+                if (closed == conn) Minecraft.getInstance().execute(() -> controlLost(conn, myGeneration));
+            });
+            if (!conn.isOpen()) {
+                Minecraft.getInstance().execute(() -> controlLost(conn, myGeneration));
+                return;
+            }
             WorkerProcess.setMetadataRestartListener((connection, fields) -> Minecraft.getInstance().execute(() -> {
                 if (!isCurrentConnection(connection)) return;
                 Minecraft client = Minecraft.getInstance();
@@ -651,7 +699,7 @@ public final class WorldSession {
         if (score != null) {
             hello.add("compute", score.toJson());
         }
-        NatInfo nat = ctx.natInfo();
+        NatInfo nat = ClientBootstrap.natForHello();
         if (nat != null) {
             hello.add("nat", nat.toJson());
         }
@@ -964,18 +1012,31 @@ public final class WorldSession {
 
         try {
             SwitchTelemetry.mark("role_request");
-            ControlMessage assign = conn.request(ControlMessage.of(MessageType.ROLE_REQUEST,
-                            new JsonObject()))
-                    .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            ControlMessage assign;
+            // 等待中心探活或完成旧组释放。每次重新查询落点，只接受本代会话的应答。
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+            while (true) {
+                assign = conn.request(ControlMessage.of(MessageType.ROLE_REQUEST, new JsonObject()))
+                        .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                if (myGeneration != generation || !isCurrentConnection(conn)) return;
+                if (assign.type() != MessageType.ERROR
+                        || !"primary_unresponsive".equals(JsonUtil.getString(assign.json(), "code", ""))
+                        || System.nanoTime() >= deadline) break;
+                SwitchTelemetry.mark("waiting_primary");
+                TimeUnit.SECONDS.sleep(1);
+                if (myGeneration != generation || !isCurrentConnection(conn)) return;
+            }
             if (assign.type() != MessageType.ROLE_ASSIGN) {
                 // 中心的 message 可能含磁盘路径或地址，只记录已知错误码。
                 String code = JsonUtil.getString(assign.json(), "code", "");
                 LOGGER.warn("[P2P-DIAG] event=role_rejected generation={} client={} type={} code={}",
                         myGeneration, ctx.clientId(), assign.type(), switch (code) {
-                            case "not_authenticated", "environment_version_blocked", "assign_failed", "stale_session" -> code;
+                            case "primary_unresponsive", "not_authenticated", "environment_version_blocked", "assign_failed", "stale_session" -> code;
                             default -> "unknown";
                         });
-                transitionFailed(conn, "服务端拒绝角色分配，请检查日志后重新连接。", myGeneration);
+                transitionFailed(conn, "primary_unresponsive".equals(code)
+                        ? "目标主客户端暂未恢复，已保留原区块归属，请稍后重新加入。"
+                        : "服务端拒绝角色分配，请检查日志后重新连接。", myGeneration);
                 return;
             }
             String role = JsonUtil.getString(assign.json(), "role", "");
@@ -1029,7 +1090,7 @@ public final class WorldSession {
 
     /**
      * 创建耐久退出发送器。连接工厂优先复用当前控制连接；断线时用保存的物理服端点
-     * 重新 TCP 建连并完成 HELLO。重试次数没有上限，等待器只提供封顶退避。
+     * 重新 TCP 建连并完成 HELLO。重试预算由退出事务控制，等待器提供封顶退避。
      */
     public static ExitTransactionClient createExitTransactionClient() {
         return new ExitTransactionClient(new ExitTransactionClient.ConnectionFactory() {
@@ -1113,7 +1174,7 @@ public final class WorldSession {
         }
     }
 
-    /** 1 秒起、最高 30 秒；忽略中断，因为用户已要求退出提交不可取消。 */
+    /** 单轮等待从 1 秒起，次数由退出事务统一限制，避免关窗时跳过本地保护。 */
     private static void waitBeforeExitRetry(int attempt) {
         long delayMillis = Math.min(30_000L,
                 1_000L << Math.min(5, Math.max(0, attempt - 1)));

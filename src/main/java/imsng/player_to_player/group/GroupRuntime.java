@@ -479,6 +479,22 @@ public final class GroupRuntime {
         return future;
     }
 
+    /**
+     * 只生成离线核对副本。父端已禁止重放本次事务，子端已永久断开实时通路。
+     * 普通退出可能已经挂在旧连接的释放屏障上，因此先解除该等待再复用同一次清单构建。
+     */
+    public static CompletableFuture<ExitManifest> beginLocalExit(UUID shutdownId) {
+        var claims = claimClient;
+        var uploads = uploadService;
+        var unloads = preUnloadService;
+        if (claims == null || uploads == null || unloads == null || canSimulate())
+            return CompletableFuture.failedFuture(new IllegalStateException("离线退出前必须停止实时模拟"));
+        claims.stopPendingLoads();
+        uploads.freezeForExit();
+        unloads.sealForLocalExit(uploads::enqueue);
+        return beginExitDrain(shutdownId);
+    }
+
     private static void failExitPreparation(
             CompletableFuture<ExitManifest> future, Throwable error) {
         synchronized (EXIT_LOCK) {

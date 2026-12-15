@@ -303,6 +303,12 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
 
     /** 重传检查（scheduler 线程）：无进展时按指数退避试探，恢复后逐批追赶积压。 */
     private void checkRetransmit() {
+        // 中转 TCP 被关闭时可能没有任何待确认帧。单靠下一次写入检测断线，
+        // 会使只等会话头或游戏下行的线程永久等下去。先在锁外唤醒所有阻塞读写。
+        if (open.get() && !transport.isOpen()) {
+            closeOnError(new IOException("底层传输已关闭"), "transport_closed");
+            return;
+        }
         int first, end;
         long timeout = 0;
         synchronized (sendLock) {

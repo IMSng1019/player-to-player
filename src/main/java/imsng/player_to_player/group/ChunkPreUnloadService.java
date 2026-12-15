@@ -369,6 +369,28 @@ public final class ChunkPreUnloadService {
         }
     }
 
+    /**
+     * 仅由已永久停止网络写入的本地隔离停服路径调用。中心无法再确认 release，
+     * 但原版停服仍需解除 holder 的卸载依赖。先把预卸载最后一帧交给本地退出包，
+     * 再摘除屏障；不调用 uploadForgetter，迟到的旧 ACK 也不能清掉本地副本。
+     */
+    void sealForLocalExit(java.util.function.BiConsumer<ChunkKey, CompoundTag> retain) {
+        Map<ChunkKey, CompletableFuture<Void>> active;
+        CompletableFuture<Void> quiescent;
+        synchronized (lock) {
+            exitPreparing = freezeRequested = exitFrozen = true;
+            finalSnapshots.forEach(retain);
+            finalSnapshots.clear();
+            localRetryCounts.clear();
+            active = new HashMap<>(barriers);
+            barriers.clear();
+            quiescent = quiescentFuture;
+            quiescentFuture = null;
+        }
+        if (quiescent != null) quiescent.complete(null);
+        active.values().forEach(barrier -> barrier.complete(null));
+    }
+
     /** 仅在权威迁移 COMMIT 之后放行旧实例的保存依赖，不发送普通 release。 */
     public void retireAfterTransfer() {
         Map<ChunkKey, CompletableFuture<Void>> active;

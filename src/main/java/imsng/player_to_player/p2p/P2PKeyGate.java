@@ -53,7 +53,7 @@ public final class P2PKeyGate {
     }
 
     /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
-    private record Key(String fingerprint, boolean relayPreparation) { }
+    private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier) { }
     private final Map<UUID, Key> fingerprints = new ConcurrentHashMap<>();
 
     /** sessionId → 待定撮合。 */
@@ -75,11 +75,15 @@ public final class P2PKeyGate {
     }
 
     public boolean report(UUID clientId, String fingerprint, boolean relayPreparation) {
+        return report(clientId, fingerprint, relayPreparation, false);
+    }
+
+    public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier) {
         String normalized = KeyFingerprint.normalize(fingerprint);
         if (clientId == null || normalized == null) {
             return false;
         }
-        fingerprints.put(clientId, new Key(normalized, relayPreparation));
+        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier));
         return true;
     }
 
@@ -92,6 +96,12 @@ public final class P2PKeyGate {
     public boolean supportsRelayPreparation(UUID clientId) {
         Key key = fingerprints.get(clientId);
         return key != null && key.relayPreparation();
+    }
+
+    /** 只有新版接待方才会在中转登记完成后确认，独立于是否支持打洞期间预备中转。 */
+    public boolean supportsRelayBarrier(UUID clientId) {
+        Key key = fingerprints.get(clientId);
+        return key != null && key.relayBarrier();
     }
 
     /** 清除某客户端的指纹（新 HELLO / 完全离线时调用）。 */

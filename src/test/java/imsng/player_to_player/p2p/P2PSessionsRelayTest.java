@@ -68,14 +68,19 @@ class P2PSessionsRelayTest {
             assertTrue(offer.json().get("relayPrepared").getAsBoolean());
             assertTrue(ready.isEmpty());
             assertNull(P2PSessions.get(session));
-            server.send(ControlMessage.of(MessageType.P2P_USE_RELAY, exchange));
+            var confirm = server.request(ControlMessage.of(MessageType.P2P_USE_RELAY, exchange));
             assertEquals(session, ready.poll(3, TimeUnit.SECONDS));
+            var accepted = confirm.get(3, TimeUnit.SECONDS);
+            assertTrue(accepted.json().get("ready").getAsBoolean());
+            assertEquals(session, accepted.json().get("sessionId").getAsString());
             assertInstanceOf(RelayClient.class, P2PSessions.get(session));
             assertSame(RelayConnector.getOrConnect(), RelayConnector.getOrConnect());
             // 同一 TCP 通道上的后续请求作为屏障，重复决定不得再次触发组宿主。
+            exchange.remove(imsng.player_to_player.netproto.Protocol.RID_FIELD);
             server.send(ControlMessage.of(MessageType.P2P_USE_RELAY, exchange));
             conn.request(ControlMessage.of(MessageType.HELLO)).get(5, TimeUnit.SECONDS);
             assertTrue(ready.isEmpty());
+            assertTrue(registrations.isEmpty(), "共享同一控制连接时不应重复登记");
         } finally {
             P2PSessions.closeAll();
             RelayConnector.closeAll();

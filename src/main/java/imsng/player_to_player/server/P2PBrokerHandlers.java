@@ -145,7 +145,7 @@ public final class P2PBrokerHandlers {
         }
 
         ControlConnection targetConn = HelloHandler.connectionOf(targetId);
-        if (targetConn == null || !targetConn.isOpen()) {
+        if (targetConn == null || !targetConn.isResponsive()) {
             sendError(connection, message, "目标客户端不在线: " + targetId);
             return;
         }
@@ -266,8 +266,31 @@ public final class P2PBrokerHandlers {
             LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_unavailable", sessionId);
             return;
         }
-        sendUseRelay(session.first, session.target, sessionId, session.relayInfo, true);
-        sendUseRelay(session.second, session.requester, sessionId, session.relayInfo, false);
+        var host = useRelay(session.requester, sessionId, session.relayInfo, false);
+        var dialer = useRelay(session.target, sessionId, session.relayInfo, true);
+        if (KEY_GATE.supportsRelayBarrier(session.target)) {
+            // 预备连接只说明 TCP 已建立。接待方完成登记并挂好会话后再让发起方写首帧。
+            // 只在当前控制连接上确认，重连后到达的旧 ACK 不能为新会话放行。
+            session.second.request(host).whenComplete((reply, failure) -> {
+                if (HelloHandler.connectionOf(session.requester) != session.first || !session.first.isOpen()) return;
+                boolean ready = session.active() && failure == null && reply != null && reply.type() == MessageType.P2P_USE_RELAY
+                        && sessionId.toString().equals(JsonUtil.getString(reply.json(), "sessionId", ""))
+                        && JsonUtil.getBoolean(reply.json(), "ready", false);
+                if (ready) {
+                    session.first.send(dialer);
+                } else {
+                    LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_host_unconfirmed", sessionId);
+                    if (KEY_GATE.supportsRelayBarrier(session.requester)) {
+                        dialer.json().addProperty("rejected", true);
+                        session.first.send(dialer);
+                    }
+                }
+            });
+        } else {
+            // 旧客户端不认识带号登记回执。保持原有双端通知顺序语义。
+            session.second.send(host);
+            session.first.send(dialer);
+        }
         LOGGER.info("[P2P-DIAG] event=broker_relay session={} requester={} target={} early={}",
                 sessionId, session.requester, session.target, offer);
     }
@@ -281,7 +304,7 @@ public final class P2PBrokerHandlers {
     }
 
     /** 始终用最初的两条控制连接，玩家重连后不能把旧会话的中转通知送给新实例。 */
-    private static void sendUseRelay(ControlConnection conn, UUID peer, UUID sessionId,
+    private static ControlMessage useRelay(UUID peer, UUID sessionId,
                                      JsonObject relayInfo, boolean initiator) {
         JsonObject json = new JsonObject();
         json.addProperty("sessionId", sessionId.toString());
@@ -289,7 +312,7 @@ public final class P2PBrokerHandlers {
         json.addProperty("initiator", initiator);
         json.addProperty("relayAddress", JsonUtil.getString(relayInfo, "relayAddress", ""));
         json.addProperty("relayPort", JsonUtil.getInt(relayInfo, "relayPort", 0));
-        conn.send(ControlMessage.of(MessageType.P2P_USE_RELAY, json));
+        return ControlMessage.of(MessageType.P2P_USE_RELAY, json);
     }
 
     // ------------------------------------------------------------ 公钥指纹门控
@@ -316,10 +339,14 @@ public final class P2PBrokerHandlers {
         }
         String rawFingerprint = JsonUtil.getString(message.json(), "fingerprint", "");
         if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.report(clientId, rawFingerprint,
-                JsonUtil.getBoolean(message.json(), "relayPreparation", false)))) {
+                JsonUtil.getBoolean(message.json(), "relayPreparation", false),
+                JsonUtil.getBoolean(message.json(), "relayBarrier", false)))) {
             LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
                     rawFingerprint.length(), clientId);
             return;
+        }
+        if (message.json().has("nat") && message.json().get("nat").isJsonObject()) {
+            HelloHandler.updateNat(connection, NatInfo.fromJson(message.json().getAsJsonObject("nat")));
         }
         LOGGER.debug("客户端 {} 已上报 P2P 公钥指纹", clientId);
         // 指纹齐备的撮合立即下发（takeReady 取出即移除，与超时定时器互斥，不会重复）

@@ -186,7 +186,8 @@ public final class ChunkUploadService {
                         oldest.getKey().asString());
                 queue.remove(oldest.getKey());
             }
-            if (!workerRunning && !exitFrozen && !transferPaused) {
+            // 每一轮组的实时通路只绑定旧连接。重连通道仅供退出，不可重新发送旧主修改。
+            if (!workerRunning && !exitFrozen && !transferPaused && conn.isOpen()) {
                 workerRunning = true;
                 executor.execute(this::drainLoop);
             }
@@ -199,6 +200,10 @@ public final class ChunkUploadService {
      */
     private void drainLoop() {
         while (true) {
+            if (!conn.isOpen()) {
+                synchronized (queue) { workerRunning = false; }
+                return;
+            }
             List<Candidate> candidates;
             try {
                 candidates = collectCandidates();
@@ -288,6 +293,10 @@ public final class ChunkUploadService {
     }
 
     private void scheduleRetry(ChunkKey key, Exception error) {
+        if (!conn.isOpen()) {
+            synchronized (queue) { workerRunning = false; }
+            return;
+        }
         if (key != null) {
             LOGGER.warn("区块上行失败，保留最新状态等待重试: {}",
                     key.asString(), error);
@@ -300,7 +309,7 @@ public final class ChunkUploadService {
         retryScheduler.accept(() -> {
             synchronized (queue) {
                 if (!workerRunning && !queue.isEmpty()
-                        && !shutdown && !exitFrozen && !transferPaused) {
+                        && !shutdown && !exitFrozen && !transferPaused && conn.isOpen()) {
                     workerRunning = true;
                     executor.execute(this::drainLoop);
                 }

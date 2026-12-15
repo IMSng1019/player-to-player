@@ -33,6 +33,20 @@ class ChunkUploadServiceTest {
             new ChunkKey("minecraft:overworld", -7, 0);
 
     @Test
+    void disconnectedWorkerKeepsSnapshotsWithoutRetryTasks() {
+        FakeConnection connection = new FakeConnection();
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        ChunkUploadService service = new ChunkUploadService(connection, GROUP_ID, tasks::add, tasks::add, key -> true);
+        service.enqueue(KEY, chunkAt(1));
+        connection.close();
+        tasks.remove().run();
+        service.enqueue(KEY, chunkAt(2));
+        assertTrue(tasks.isEmpty());
+        assertEquals(0, connection.requests.get());
+        assertEquals(chunkAt(2), service.latestUnacknowledged(KEY));
+    }
+
+    @Test
     void transferPausesOrdinaryChunkWritesUntilAbort() {
         FakeConnection connection = new FakeConnection();
         connection.responses.add(success());
@@ -619,13 +633,16 @@ class ChunkUploadServiceTest {
         public void setPeerId(UUID peerId) {
         }
 
+        private boolean open = true;
+
         @Override
         public boolean isOpen() {
-            return true;
+            return open;
         }
 
         @Override
         public void close() {
+            open = false;
         }
     }
 }

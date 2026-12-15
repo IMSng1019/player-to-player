@@ -206,6 +206,18 @@ class OwnershipMergeTest {
         assertEquals(1, coordinator.contactStats().directPlans());
     }
 
+    @Test
+    void halfOpenOwnerCannotReceiveAnotherPlayerOrLoseOwnership() {
+        assertTrue(registry.release(key, source.id));
+        target.responsive = false;
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, new PlayerTable(), new PermissionRelay(null, groups));
+        roles.assignRole(source, ControlMessage.of(MessageType.ROLE_REQUEST), source.id, blocker);
+        assertEquals("primary_unresponsive", source.message(MessageType.ERROR).get("code").getAsString());
+        assertFalse(source.messages.containsKey(MessageType.ROLE_ASSIGN));
+        assertEquals(target.id, registry.ownerOf(blocker));
+    }
+
     private JsonObject assignNewcomer(ChunkKey entry) {
         var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
                 null, null, new PlayerTable(), new PermissionRelay(null, groups));
@@ -485,6 +497,8 @@ class OwnershipMergeTest {
     }
 
     private static final class Peer implements ControlConnection {
+        boolean responsive = true;
+        @Override public boolean isResponsive() { return responsive; }
         private final UUID id;
         Peer() { this(UUID.randomUUID()); }
         Peer(UUID id) { this.id = id; }

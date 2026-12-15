@@ -187,7 +187,13 @@ public final class RoleAssignHandler implements MessageHandler {
         if (owningGroup != null) {
             // ---- 3. 有在线组占用：算力比较决定加入方式（规范"玩家加入世界"）----
             UUID primary = groups.primaryOf(owningGroup);
-            if (primary != null && !joinerIsStronger(peer, primary)) {
+            // TCP 半开时仍须保留现任的独占权。不能安排副端连入，也不能把存疑占用当空地。
+            ControlConnection host = primary == null ? null : HelloHandler.connectionOf(primary);
+            if (host == null || !host.isResponsive()) {
+                conn.send(error(msg, "primary_unresponsive", "目标主客户端暂未响应，正在核实连接"));
+                return;
+            }
+            if (!joinerIsStronger(peer, primary)) {
                 // 加入者不更强（或算力未知）→ 副客户端加入该组（Phase 2 路径）
                 if (groups.addSecondary(owningGroup, peer)) {
                     out.addProperty("role", "secondary");
@@ -204,7 +210,7 @@ public final class RoleAssignHandler implements MessageHandler {
                 // 组表与注册表短暂不一致（主客户端刚掉线等）：落到建组路径
                 LOGGER.warn("区块 {} 的占用组 {} 已不在线，改走主客户端指派",
                         target.asString(), owningGroup);
-            } else if (primary != null) {
+            } else {
                 // 玩家首次 tick 可能先同步读取脚下区块，等到原版登录后再申请会令
                 // 计算线程卡在尚未完成的合并上。仅提示落点，不授予任何区块读写权。
                 // 即使冲突来自四邻也要申请玩家自己的落点；等待新进程启动期间旧组

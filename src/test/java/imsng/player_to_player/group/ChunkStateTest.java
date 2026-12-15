@@ -121,6 +121,81 @@ class ChunkStateTest {
     }
 
     @Test
+    void sleepingMountCannotDuplicatePassengerNowLivingIndependently() {
+        var child = entity();
+        var other = entity();
+        var mount = entity();
+        mount.put("Passengers", list(child, other));
+        var sleeping = ChunkState.mergeEntities(pos, list(mount), null);
+        var merged = ChunkState.mergeEntities(pos, list(child.copy()), sleeping);
+        var retained = merged.getList("Entities", 10).getCompound(1);
+        assertEquals(list(other), retained.get("Passengers"));
+        assertEquals(2, mount.getList("Passengers", 10).size(), "不能改写已提交的快照");
+    }
+
+    @Test
+    void newestSleepingColumnWinsRegardlessOfArrivalOrderAndForgetCannotReviveGhost() {
+        var sheep = entity();
+        var next = new ChunkPos(-3, 1);
+        var moved = sheep.copy();
+        moved.getList("Pos", 6).set(0, net.minecraft.nbt.DoubleTag.valueOf(-34.0));
+        var older = ChunkState.mergeEntities(pos, list(sheep), null);
+        var newer = ChunkState.mergeEntities(next, list(moved), null);
+        for (boolean newestFirst : new boolean[]{true, false}) {
+            var index = new EntityColumnIndex();
+            if (newestFirst) index.put(next.toLong(), newer, 55, id -> false);
+            index.put(pos.toLong(), older, 50, id -> false);
+            if (!newestFirst) index.put(next.toLong(), newer, 55, id -> false);
+            assertNull(index.read(pos.toLong(), id -> false));
+            assertEquals(newer, index.read(next.toLong(), id -> false));
+            assertFalse(index.accepts(pos.toLong(), sheep.getUUID("UUID")));
+            index.remove(next.toLong());
+            assertNull(index.read(pos.toLong(), id -> false));
+            assertEquals(1, older.getList("Entities", 10).size());
+        }
+    }
+
+    @Test
+    void liveIdentityBeatsSleepingCopyAndARealReturnCanUseSameColumn() {
+        var index = new EntityColumnIndex();
+        var sleeping = ChunkState.mergeEntities(pos, list(entity()), null);
+        index.put(pos.toLong(), sleeping, 58, id -> true);
+        assertNull(index.read(pos.toLong(), id -> false));
+        index.put(pos.toLong(), sleeping, 60, id -> false);
+        assertEquals(sleeping, index.read(pos.toLong(), id -> false));
+        index.put(pos.toLong(), null, 61, id -> false);
+        assertTrue(index.containsKey(pos.toLong()));
+        assertNull(index.read(pos.toLong(), id -> false));
+    }
+
+    @Test
+    void duplicateVehicleCannotOrphanItsOnlySleepingPassengerAcrossBorder() {
+        var vehicle = entity();
+        var old = vehicle.copy();
+        var rider = entity();
+        rider.getList("Pos", 6).set(0, net.minecraft.nbt.DoubleTag.valueOf(-15.9));
+        old.put("Passengers", list(rider));
+        var sleeping = ChunkState.mergeEntities(pos, list(old), null);
+        var merged = ChunkState.mergeEntities(pos, list(vehicle), sleeping);
+        assertEquals(2, merged.getList("Entities", 10).size());
+        assertEquals(rider.getUUID("UUID"), merged.getList("Entities", 10).getCompound(1).getUUID("UUID"));
+        assertDoesNotThrow(() -> ChunkState.validate(pos, terrain(merged, null)));
+        assertEquals(-15.9, rider.getList("Pos", 6).getDouble(0));
+    }
+
+    @Test
+    void missingLegacyUuidMayBeAssignedByVanillaButExpiredColumnsCannotPublish() {
+        var legacy = entity();
+        legacy.remove("UUID");
+        var index = new EntityColumnIndex();
+        index.put(pos.toLong(), ChunkState.mergeEntities(pos, list(legacy), null), 55, id -> false);
+        UUID generated = UUID.randomUUID();
+        assertTrue(index.accepts(pos.toLong(), generated));
+        index.remove(pos.toLong());
+        assertFalse(index.accepts(pos.toLong(), generated));
+    }
+
+    @Test
     void oldTerrainAndAnExplicitlyClearedColumnRemainDistinct() {
         var legacy = new CompoundTag();
         assertDoesNotThrow(() -> ChunkState.validate(pos, legacy));

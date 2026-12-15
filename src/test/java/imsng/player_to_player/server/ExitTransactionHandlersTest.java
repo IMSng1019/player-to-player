@@ -73,6 +73,28 @@ class ExitTransactionHandlersTest {
     }
 
     @Test
+    void expiredRecoveryIsTerminalButTemporaryFailureStillAllowsRetry() throws Exception {
+        var claims = new imsng.player_to_player.registry.ChunkRegistry(
+                new imsng.player_to_player.registry.JsonRegistryStore(temporary), null);
+        AtomicInteger attempts = new AtomicInteger();
+        ExitTransactionHandlers handlers = new ExitTransactionHandlers(
+                new ExitTransactionLedger(new InMemoryPersistence()), (peer, requested) -> {
+                    if (attempts.incrementAndGet() == 1) throw new IllegalStateException("短暂排空");
+                    claims.freezeOrRecoverForExit(peer, requested.chunks(), requested.playerIds(), true);
+                    return requested;
+                }, ignored -> { }, (player, data) -> true, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        FakeRegistry registry = new FakeRegistry();
+        handlers.register(registry);
+        FakeConnection connection = new FakeConnection(CLIENT_ID);
+        registry.handle(connection, ControlMessage.of(MessageType.EXIT_BEGIN, manifest().toJson()));
+        assertFalse(connection.last().json().get("accepted").getAsBoolean());
+        assertFalse(connection.last().json().has("code"));
+        registry.handle(connection, ControlMessage.of(MessageType.EXIT_BEGIN, manifest().toJson()));
+        assertFalse(connection.last().json().get("accepted").getAsBoolean());
+        assertEquals("exit_recovery_expired", connection.last().json().get("code").getAsString());
+    }
+
+    @Test
     void malformedExitIdStillGetsNegativeReplyWhenLoggingAndThrottled() throws Exception {
         ExitTransactionHandlers handlers = new ExitTransactionHandlers(
                 new ExitTransactionLedger(new InMemoryPersistence()), (peer, requested) -> requested,

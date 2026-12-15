@@ -22,6 +22,7 @@ import java.util.function.Function;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ExitTransactionClientTest {
 
@@ -147,7 +148,41 @@ class ExitTransactionClientTest {
     }
 
     @Test
-    void beginRetriesForeverPolicyUntilConnectionReturnsAcceptedManifest()
+    void expiredRecoveryRejectsBeginAndReplayWithoutReconnecting() {
+        ExitManifest manifest = manifest(Set.of(CHUNK));
+        ExitBundle data = new ExitBundle(manifest, Map.of(ID, new byte[]{1}), Map.of(CHUNK, new byte[]{2}));
+        for (boolean replay : List.of(false, true)) {
+            FakeFactory factory = new FakeFactory();
+            factory.connections.add(new ScriptedConnection(message -> {
+                assertEquals(MessageType.EXIT_BEGIN, message.type());
+                JsonObject reply = new JsonObject();
+                reply.addProperty("accepted", false);
+                reply.addProperty("code", "exit_recovery_expired");
+                return CompletableFuture.completedFuture(ControlMessage.of(MessageType.EXIT_BEGIN, reply));
+            }));
+            ExitTransactionClient client = new ExitTransactionClient(factory, attempt -> {
+                throw new AssertionError("已失效的断连凭证不得一再重连");
+            });
+            assertThrows(IllegalStateException.class, () -> {
+                if (replay) client.commitAndCheckDiscard(data);
+                else client.beginUntilAccepted(manifest);
+            });
+            assertEquals(1, factory.connectCount);
+        }
+    }
+
+    @Test
+    void unreachableServerEventuallyReturnsControlToLocalSave() {
+        FakeFactory factory = new FakeFactory();
+        ExitTransactionClient client = new ExitTransactionClient(factory, attempt -> {
+            assertTrue(attempt < 4, "断网应在有限次数内退回本机保存");
+        });
+        assertThrows(IllegalStateException.class, () -> client.beginUntilAccepted(manifest(Set.of())));
+        assertEquals(4, factory.connectCount);
+    }
+
+    @Test
+    void beginRetriesUntilConnectionReturnsAcceptedManifest()
             throws Exception {
         ExitManifest requested = manifest(Set.of());
         ExitManifest canonical = manifest(Set.of(CHUNK));

@@ -9,6 +9,7 @@ import imsng.player_to_player.registry.SplitRegion;
 import imsng.player_to_player.util.JsonUtil;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
@@ -95,7 +96,26 @@ public final class PortalPreloader {
         probeArea(conn, groupId, targetKey.location().toString(), pos.getX() >> 4, pos.getZ() >> 4);
     }
 
-    /** 使用原版求得的目标位置。末地平台与返回位置无需本模组再加载一次地形。 */
+    /**
+     * 在任何移除实体、发送换维包、写平台的动作之前决定能否放行。原版末地门每次碰撞
+     * 都会重试，无须保存实体引用，也不会在玩家已经离开门、换组后补做一次旧传送。
+     * 末地平台横跨 Z=0，不能仅检查出生点所在的一列。出末地时玩家走通关重生分支，
+     * 非玩家直接用主世界出生点查高度图。下界门和模组维度仍由原版选择实际出口。
+     */
+    public static boolean readyToChange(Entity entity, ServerLevel target) {
+        if (!(entity.level() instanceof ServerLevel source) || !GroupRuntime.isManagedLevel(source)) return true;
+        if (!GroupRuntime.canSimulate() || GroupRuntime.isExitDraining()) return false;
+        if (target.dimension() == Level.END) {
+            return RespawnGate.prepare(target, ServerLevel.END_SPAWN_POINT);
+        }
+        if (source.dimension() == Level.END && target.dimension() == Level.OVERWORLD) {
+            return entity instanceof ServerPlayer player ? RespawnGate.ready(player)
+                    : RespawnGate.prepare(target, target.getSharedSpawnPos());
+        }
+        return true;
+    }
+
+    /** 使用原版求得的目标位置，保留下界门和模组提供的实际出口探测。 */
     public static void onResolvedExit(ServerLevel target, Vec3 position) {
         ControlConnection conn = GroupRuntime.conn();
         UUID group = GroupRuntime.activeGroupId();

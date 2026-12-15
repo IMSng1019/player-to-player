@@ -52,6 +52,13 @@ public abstract class EntityPortalMixin {
         }
     }
 
+    /** 物品、矿车等使用 Entity 的换维实现，玩家重写了该方法，在 ServerPlayerMixin 单独检查。 */
+    @Inject(method = "changeDimension(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/entity/Entity;",
+            at = @At("HEAD"), cancellable = true)
+    private void p2p$awaitPortal(ServerLevel target, CallbackInfoReturnable<Entity> cir) {
+        if (!PortalPreloader.readyToChange((Entity) (Object) this, target)) cir.setReturnValue(null);
+    }
+
     /** 原版非玩家跨维度会建立新实体。仅成功返回了新实体才建立两端的分离依赖。 */
     @Inject(method = "changeDimension(Lnet/minecraft/server/level/ServerLevel;)Lnet/minecraft/world/entity/Entity;",
             at = @At("RETURN"))

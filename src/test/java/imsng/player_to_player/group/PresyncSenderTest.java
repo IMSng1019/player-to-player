@@ -136,6 +136,39 @@ class PresyncSenderTest {
     }
 
     @Test
+    void parallelTailKeepsFullCheckpointAndExactPlayerVisibleStateAcrossBatches() throws Exception {
+        TestWorld world = new TestWorld();
+        // 跨越捕获批次、并行编码批次和回执窗口，混合纯时间变化和真实内容变化。
+        for (int i = 0; i < 660; i++) {
+            ChunkKey key = new ChunkKey("minecraft:overworld", i % 30 - 15, i / 30 - 11);
+            CompoundTag initial = tag(key, i);
+            initial.putLong("LastUpdate", 100);
+            world.chunks.put(key, initial);
+        }
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            var proof = new PresyncSender(pair.a, world, "parallel-tail", phase -> {
+                if (!"snapshot_done".equals(phase)) return;
+                world.chunks.replaceAll((key, original) -> {
+                    var next = original.copy();
+                    next.putLong("LastUpdate", 101);
+                    if (key.x() % 3 == 0) next.putInt("revision", 999);
+                    return next;
+                });
+            }).run();
+            assertEquals(660, proof.checkpointChunks());
+            var receiver = received.get(10, TimeUnit.SECONDS);
+            assertEquals(proof.tailDigest(), receiver.tailDigest());
+            receiver.commit(Set.copyOf(world.chunks.keySet()), proof.tailDigest());
+            for (var entry : world.chunks.entrySet()) {
+                assertEquals(entry.getValue(), PresyncStore.take(entry.getKey()));
+                byte[] bytes = world.checkpoints.get(entry.getKey().asString());
+                assertArrayEquals(ChunkUploadService.compress(entry.getValue()), bytes);
+            }
+        }
+    }
+
+    @Test
     void timeOnlyTailRestoresFinalTimestampAndDropsReleasedChunk() throws Exception {
         TestWorld world = new TestWorld();
         ChunkKey key = new ChunkKey("minecraft:overworld", -9, -6);

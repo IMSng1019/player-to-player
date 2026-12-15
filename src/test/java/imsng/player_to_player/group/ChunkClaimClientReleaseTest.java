@@ -23,6 +23,58 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChunkClaimClientReleaseTest {
+    @Test
+    void splitBurstIsBoundedAndUnconfirmedReceiptsCannotHoldReleaseBarrier() {
+        var releases = new ArrayDeque<CompletableFuture<ControlMessage>>();
+        var receipts = new ArrayDeque<CompletableFuture<ControlMessage>>();
+        FakeConnection connection = new FakeConnection() {
+            @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                var reply = new CompletableFuture<ControlMessage>();
+                (message.type() == MessageType.CHUNK_RELEASE ? releases : receipts).add(reply);
+                return reply;
+            }
+        };
+        var client = new ChunkClaimClient(connection, GROUP_ID, 1);
+        var keys = java.util.stream.IntStream.range(0, 1000)
+                .mapToObj(i -> new ChunkKey(KEY.dimension(), i, 0)).toList();
+        client.adoptInherited(java.util.Set.copyOf(keys));
+        var barriers = keys.stream().map(key -> client.releaseWhenConfirmed(key, null)).toList();
+        assertTrue(releases.size() <= 64, "单次分离不应把整组释放请求塞进控制连接");
+        assertTrue(barriers.stream().noneMatch(CompletableFuture::isDone));
+        var ack = releaseAck(true, false).join();
+        for (int i = 0; i < keys.size(); i++) {
+            releases.remove().complete(ack);
+            assertTrue(barriers.get(i).isDone());
+            assertTrue(releases.size() <= 64 && receipts.size() <= 16);
+        }
+        assertTrue(barriers.stream().noneMatch(CompletableFuture::isCompletedExceptionally));
+        client.shutdown();
+        while (!receipts.isEmpty()) receipts.remove().complete(receiptConfirmationAck(true).join());
+        assertTrue(releases.isEmpty());
+    }
+
+    @Test
+    void retirementCancelsQueuedReleasesAndLateAcknowledgementsCannotRestartThem() {
+        var replies = new ArrayList<CompletableFuture<ControlMessage>>();
+        FakeConnection connection = new FakeConnection() {
+            @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                var reply = new CompletableFuture<ControlMessage>();
+                replies.add(reply);
+                return reply;
+            }
+        };
+        var client = new ChunkClaimClient(connection, GROUP_ID, 1);
+        var keys = java.util.stream.IntStream.range(0, 128)
+                .mapToObj(i -> new ChunkKey(KEY.dimension(), i, 0)).toList();
+        client.adoptInherited(java.util.Set.copyOf(keys));
+        var barriers = keys.stream().map(key -> client.releaseWhenConfirmed(key, null)).toList();
+        assertTrue(replies.size() <= 64);
+        client.forgetAllLocal();
+        assertTrue(barriers.stream().allMatch(CompletableFuture::isCompletedExceptionally));
+        int before = replies.size();
+        List.copyOf(replies).forEach(f -> f.complete(releaseAck(true, false).join()));
+        assertEquals(before, replies.size());
+    }
 
     private static final UUID GROUP_ID =
             UUID.fromString("9207ce8d-2b04-4fd8-a9f7-a437ce1211a0");
@@ -245,7 +297,7 @@ class ChunkClaimClientReleaseTest {
                 ControlMessage.of(MessageType.CHUNK_CLAIM_RESPONSE, json));
     }
 
-    private static final class FakeConnection implements ControlConnection {
+    private static class FakeConnection implements ControlConnection {
         private final Queue<CompletableFuture<ControlMessage>> responses =
                 new ArrayDeque<>();
         private final List<ControlMessage> requests = new ArrayList<>();

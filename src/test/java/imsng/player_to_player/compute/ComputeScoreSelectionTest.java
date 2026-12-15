@@ -20,6 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * 两个候选的内存都给足（8 GB &gt; 默认门槛 0.5 GB），避免内存门槛语义干扰本测试关注的排序。
  */
 class ComputeScoreSelectionTest {
+    @Test
+    void shortPauseOrBoostDoesNotDecideSingleCoreRank() {
+        assertEquals(21L, LocalBenchmark.median(20, 250, 21));
+        assertEquals(21L, LocalBenchmark.median(21, 1, 22));
+        assertEquals(21L, LocalBenchmark.median(22, 21, 21));
+    }
 
     private static final long GIB = 1024L * 1024 * 1024;
     /** GlobalConfig.minFreeMemoryBytes 的默认值（0.5 GB）。 */

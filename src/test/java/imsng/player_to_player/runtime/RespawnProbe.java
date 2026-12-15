@@ -11,6 +11,16 @@ final class RespawnProbe {
                 var listener = departing.connection;
                 if (!requestedRespawn) {
                     requestedRespawn = true;
+                    // 换维入口必须在原版发送 Respawn、移除玩家和同步创建末地平台之前拦截。
+                    var end = server.getLevel(net.minecraft.world.level.Level.END);
+                    imsng.player_to_player.group.GroupRuntime.setTickFrozen(true);
+                    try {
+                        if (host.changeDimension(end) != null || host.serverLevel() != server.overworld()
+                                || host.isChangingDimension() || host.isRemoved())
+                            throw new IllegalStateException("冻结期间提前切换维度");
+                    } finally {
+                        imsng.player_to_player.group.GroupRuntime.setTickFrozen(false);
+                    }
                     departing.setHealth(0);
                     // 让点击恰好落入一次可回滚冻结，恢复后无需玩家再次点击。
                     imsng.player_to_player.group.GroupRuntime.setTickFrozen(true);

@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 中转连接管理器（客户端侧，Phase 2）：维护到中转端（{@code RelayCore}）的
@@ -88,7 +89,11 @@ public final class RelayConnector {
         if (client != null) {
             ControlConnection existing = client.connection();
             if (existing != null) {
-                return CompletableFuture.completedFuture(existing);
+                // 闲置的中转 TCP 可能早已半开。新会话先确认这条管道仍能双向收发。
+                return probe(existing).whenComplete((connection, error) -> {
+                    // 保留仍有其他业务入站的连接。若心跳也连续失联，下一次撮合应重新拨号。
+                    if (error != null && !existing.isResponsive()) existing.close();
+                });
             }
             // 旧连接已死：整体丢弃重建（ControlClient 的事件循环随 close 释放）
             client.close();
@@ -112,6 +117,14 @@ public final class RelayConnector {
                     JsonObject reg = new JsonObject();
                     reg.addProperty("clientId", selfId.toString());
                     conn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
+                }
+                // 登记处理在中转端事件循环内同步完成，同连接紧随其后的 PONG 就是有序回执。
+                // 旧中转端也会回显 _rid，不要求新消息或版本升级。等待不能持有换服锁。
+                probe(conn).get(5, TimeUnit.SECONDS);
+                synchronized (RelayConnector.class) {
+                    if (pending != future || !conn.isOpen()) {
+                        throw new IOException("中转登记期间连接失效");
+                    }
                     client = cc;
                     pending = null;
                 }
@@ -126,6 +139,17 @@ public final class RelayConnector {
             }
         });
         return future;
+    }
+
+    private static CompletableFuture<ControlConnection> probe(ControlConnection connection) {
+        return connection.request(ControlMessage.of(MessageType.PING))
+                .orTimeout(5, TimeUnit.SECONDS)
+                .thenApply(reply -> {
+                    if (reply.type() != MessageType.PONG || !connection.isOpen()) {
+                        throw new IllegalStateException("中转双向确认失败");
+                    }
+                    return connection;
+                });
     }
 
     /** 关闭共享中转连接（世界会话结束时调用；幂等）。 */

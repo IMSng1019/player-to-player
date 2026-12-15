@@ -13,6 +13,7 @@ import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.p2p.NatDetector;
 import imsng.player_to_player.p2p.NatInfo;
+import imsng.player_to_player.p2p.P2PSessions;
 import imsng.player_to_player.util.ThreadPools;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -46,6 +47,23 @@ public final class ClientBootstrap {
      * （最多 20 秒；规范：玩家加入世界时向服务端给出算力能力）。
      */
     private static volatile CompletableFuture<ComputeScore> computeScoreFuture;
+    private static volatile CompletableFuture<NatInfo> natProbe;
+
+    /** HELLO 在登录后台线程组装。重启后首连可能比探测快几百毫秒，只做有界等待。
+     * 超时不取消探测，稍后经已认证的 P2P_KEY_REPORT 补报，避免整个会话都沿用空端点。 */
+    public static NatInfo natForHello() {
+        NatInfo current = NodeContext.get().natInfo();
+        var probe = natProbe;
+        if (current != null || probe == null) return current;
+        try {
+            return probe.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException ignored) {
+            // 探测失败由下方完成回调统一记录。
+        }
+        return NodeContext.get().natInfo();
+    }
 
     private ClientBootstrap() {
     }
@@ -92,13 +110,14 @@ public final class ClientBootstrap {
         //    失败按 UNKNOWN 处理：服务端打洞协助时会倾向直接走中转降级。
         // ---------------------------------------------------------------
         try {
-            NatDetector.detect(config.p2pUdpPort).whenComplete((nat, err) -> {
+            natProbe = NatDetector.detect(config.p2pUdpPort).whenComplete((nat, err) -> {
                 if (err != null || nat == null) {
                     LOGGER.warn("NAT 探测失败（降级：按 UNKNOWN 上报，P2P 可能改走中转）", err);
                     NodeContext.get().setNatInfo(NatInfo.UNKNOWN);
                     return;
                 }
                 NodeContext.get().setNatInfo(nat);
+                P2PSessions.onNatReady();
                 LOGGER.info("[P2P-DIAG] event=nat_detected type={} mapped={}",
                         nat.type(), nat.publicPort() > 0);
             });

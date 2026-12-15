@@ -433,10 +433,21 @@ public final class CommandRelayClient {
                 reply(conn, msg, false, "目标维度不存在，未执行传送");
                 return;
             }
-            if (!prepareDestination(server, level, key, server.getPlayerList().getPlayer(target.player()) != null)) {
-                conn.send(pendingTeleport(msg));
+            boolean present = server.getPlayerList().getPlayer(target.player()) != null;
+            if (!prepareDestination(server, level, key, present)) {
+                var claims = GroupRuntime.claims();
+                // 仅报告等待类别，保留原请求编号。中心只在明确未执行时重试，绝不信任远端提供的提示文本。
+                var pending = pendingTeleport(msg);
+                if (present && claims != null && GroupRuntime.canSimulate() && !GroupRuntime.isExitDraining()) {
+                    pending.json().addProperty("teleportWait", claims.diagnostics(key) != null ? "ownership" : "terrain");
+                }
+                conn.send(pending);
                 return;
             }
+        }
+        if (GroupRuntime.isManagedServer(server) && !GroupRuntime.canSimulate()) {
+            reply(conn, msg, false, "组世界暂停中，未执行指令");
+            return;
         }
         if (GroupRuntime.isExitDraining()) {
             // 退出事务冻结期：本组的认领会被注册表直接拒绝（exitFrozenGroups），
@@ -583,6 +594,7 @@ public final class CommandRelayClient {
         JsonObject out = new JsonObject();
         out.addProperty("executed", false);
         out.addProperty("teleportPending", true);
+        out.addProperty("teleportWait", "switching");
         return msg.reply(MessageType.COMMAND_RELAY, out, null);
     }
 

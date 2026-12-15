@@ -74,7 +74,15 @@ class WorkerProcessSmokeTest {
         exerciseWorker(true, true);
     }
 
+    @Test void expiredRecoveryStopsOfflineWithoutAdoptingOrSendingMetadata() throws Exception {
+        exerciseWorker(false, false, true);
+    }
+
     private void exerciseWorker(boolean warm, boolean invalidate) throws Exception {
+        exerciseWorker(warm, invalidate, false);
+    }
+
+    private void exerciseWorker(boolean warm, boolean invalidate, boolean isolate) throws Exception {
         Path environment = temporary.resolve("environment");
         Files.createDirectories(environment.resolve("mods"));
         Files.createDirectories(environment.resolve("config"));
@@ -256,12 +264,18 @@ class WorkerProcessSmokeTest {
                 public boolean isOpen() { return true; }
                 public void close() { }
             };
-            assertThrows(IOException.class, () -> WorkerProcess.verifyExitConnection(replacement, UUID.randomUUID()));
-            WorkerProcess.verifyExitConnection(replacement, context.clientId());
-            assertSame(remote, WorkerProcess.connection(), "退出通路不能恢复普通写入权");
-            WorkerProcess.adoptExitManifest(exit);
-            WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
-            assertEquals(2, exitReads.get());
+            if (isolate) {
+                // 旧组已解散，退出保护被拒绝。不要伪造中心授权或重放最终包。
+                WorkerProcess.stopForLocalExit(exit.shutdownId()).get(45, TimeUnit.SECONDS);
+                assertEquals(0, exitReads.get());
+            } else {
+                assertThrows(IOException.class, () -> WorkerProcess.verifyExitConnection(replacement, UUID.randomUUID()));
+                WorkerProcess.verifyExitConnection(replacement, context.clientId());
+                assertSame(remote, WorkerProcess.connection(), "退出通路不能恢复普通写入权");
+                WorkerProcess.adoptExitManifest(exit);
+                WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
+                assertEquals(2, exitReads.get());
+            }
             var finalBundle = bundle.get(30, TimeUnit.SECONDS);
             assertEquals(exit, finalBundle.manifest());
             assertEquals(170024L, imsng.player_to_player.group.PlayerStateNbt.decodeValidated(
@@ -279,6 +293,13 @@ class WorkerProcessSmokeTest {
             while (WorkerProcess.isRunning() && System.nanoTime() < deadline) Thread.sleep(20);
         }
         assertFalse(WorkerProcess.isRunning(), "子服停止后父进程必须归还IPC和当前实例");
+        if (isolate) {
+            try (var files = Files.newDirectoryStream(folder.resolve("runtime"), "exit-*.bin")) {
+                var saved = files.iterator();
+                assertTrue(saved.hasNext());
+                assertEquals(context.clientId(), WorkerExitBundleStore.read(saved.next()).manifest().clientId());
+            }
+        }
         // 只匹配 ASCII 诊断字段，不依赖 Windows 控制台、游戏和测试 JVM 采用相同中文编码。
         String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
                 StandardCharsets.ISO_8859_1);

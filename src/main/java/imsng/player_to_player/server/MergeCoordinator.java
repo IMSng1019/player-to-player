@@ -79,7 +79,7 @@ public final class MergeCoordinator {
     private static final long MERGE_TIMEOUT_SECONDS = 300;
 
     /** 只有失败才进入组对冷却。真实需求自然消失或已成功合并均不妨碍下一次接触。 */
-    private static final long RETRY_COOLDOWN_MILLIS = 30_000;
+    private static final long RETRY_COOLDOWN_MILLIS = 3_000;
 
     /** 合并会话状态。 */
     private enum State { PLANNED, RECHECKING, PRESYNCING, COMMITTED, ABORTED }
@@ -112,6 +112,7 @@ public final class MergeCoordinator {
         final long metadataVersion = imsng.player_to_player.metadata.MetadataService.version();
         final long metadataTerm = imsng.player_to_player.metadata.MetadataService.term();
         boolean drainSent;
+        long landingDeadline;
         volatile State state = State.PLANNED;
         volatile ScheduledFuture<?> timeoutTask;
 
@@ -137,7 +138,7 @@ public final class MergeCoordinator {
         boolean participantsCurrent() {
             for (UUID member : preparingMembers) {
                 ControlConnection planned = participants.get(member);
-                if (planned == null || !planned.isOpen() || HelloHandler.connectionOf(member) != planned) {
+                if (planned == null || !planned.isResponsive() || HelloHandler.connectionOf(member) != planned) {
                     return false;
                 }
             }
@@ -297,7 +298,7 @@ public final class MergeCoordinator {
         UUID targetPrimary = groups.primaryOf(targetGroup);
         ControlConnection targetConn =
                 targetPrimary != null ? HelloHandler.connectionOf(targetPrimary) : null;
-        if (targetPrimary == null || targetConn == null || !targetConn.isOpen()) {
+        if (targetPrimary == null || targetConn == null || !targetConn.isResponsive()) {
             conn.send(error(msg, "target_offline", "目标组不在线: " + targetGroup));
             return;
         }
@@ -416,7 +417,7 @@ public final class MergeCoordinator {
 
         // 超时兜底：到点仍未 switched → 双方 MERGE_ABORT，A 继续运行
         session.timeoutTask = ThreadPools.scheduler().schedule(
-                () -> abort(session, "合并超时（" + MERGE_TIMEOUT_SECONDS + "s）", false, "timeout"),
+                () -> expireSession(session, false),
                 MERGE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
         // 所有需要重定向的成员在旧世界仍运行时准备隧道；B 原组副客户端继续使用原连接。
@@ -531,7 +532,8 @@ public final class MergeCoordinator {
         if ("contact_checked".equals(phase)
                 && (session.state != State.RECHECKING || !session.awaitingContacts.remove(reporter))) return;
         if (session.state == State.COMMITTED) {
-            if ("redirected".equals(phase)) {
+            if ("redirected".equals(phase) && session.participants.get(reporter) == conn
+                    && JsonUtil.getBoolean(msg.json(), "success", false)) {
                 if (reporter.equals(session.oldPrimary) && session.drainSent) {
                     cancelTimeout(session);
                     sessions.remove(session.mergeId);
@@ -725,6 +727,9 @@ public final class MergeCoordinator {
             return;
         }
         session.state = State.COMMITTED;
+        // 仅延长登录排空阶段的互斥，超时释放会话时绝不能回滚已提交的区块归属。
+        cancelTimeout(session);
+        armLandingTimeout(session);
         commits++;
         session.checkpoint = null;
         // 只有接管端需要迁入清单。排除预同步期间已被 A 正常卸载、释放的区块。
@@ -755,14 +760,34 @@ public final class MergeCoordinator {
     }
 
     /** 先让副客户端主动断开旧连接，再允许 A 关服，避免旧隧道先断导致控制会话被拆。 */
+    /** 取消任务时旧回调可能已在等协调器锁，必须在锁内二次核验阶段。 */
+    private synchronized void expireSession(MergeSession session, boolean landing) {
+        if (sessions.get(session.mergeId) != session || (session.state == State.COMMITTED) != landing) return;
+        if (landing) {
+            if (System.nanoTime() - session.landingDeadline < 0) return;
+            finishRedirects(session, true, "landing_timeout");
+        } else abort(session, "合并超时", false, "timeout");
+    }
+
+    private void armLandingTimeout(MergeSession session) {
+        session.landingDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(REDIRECT_FLUSH_TIMEOUT_SECONDS);
+        session.timeoutTask = ThreadPools.scheduler().schedule(
+                () -> expireSession(session, true), REDIRECT_FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
     private void finishRedirects(MergeSession session, boolean forced, String logCause) {
         // 超时和停服都强制收尾；单独传递原因，以免日志影响是否等待剩余成员的判断。
         if (session.state != State.COMMITTED || (!forced && !session.awaitingRedirects.isEmpty())) return;
         JsonObject drained = new JsonObject();
         drained.addProperty("mergeId", session.mergeId.toString());
         ControlConnection source = HelloHandler.connectionOf(session.oldPrimary);
+        if (source != session.participants.get(session.oldPrimary)) source = null;
         if (!session.drainSent && source != null && source.isOpen()) {
             session.drainSent = true;
+            // 原主须等待副端先离开旧组，其登录预算从收到允许排空时重新计算。
+            cancelTimeout(session);
+            armLandingTimeout(session);
+            forced = false;
             source.send(ControlMessage.of(MessageType.MERGE_DRAINED, drained));
         }
         // A 自身也完成原版断开前，组仍被本事务占用，防第三组计划覆盖客户端的 active。
