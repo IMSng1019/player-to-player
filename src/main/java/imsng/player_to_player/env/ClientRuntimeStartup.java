@@ -24,18 +24,23 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
     private static volatile Snapshot startup;
     private static volatile String runtimeHash = "";
 
-    public record Snapshot(Map<String, EnvironmentManifest.Entry> files) {
+    public record Snapshot(Map<String, EnvironmentManifest.Entry> files, boolean complete) {
         public Snapshot { files = Map.copyOf(files); }
 
         public boolean matches(EnvironmentManifest expected, String worldPath) {
+            if (!complete) return false;
+            int count = 0;
+            String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
             for (var file : expected.files().entrySet()) {
                 // 旧服务端清单可能仍携带 options.txt；语言、音量等属于本机玩家，
                 // 不得因恢复个人偏好而否认已经加载的玩法环境并再次重启。
                 if (ClientLocalSettings.isLocalPath(file.getKey())) continue;
-                if (file.getKey().startsWith(EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/")) continue;
+                if (file.getKey().startsWith(prefix)) continue;
                 if (!file.getValue().equals(files.get(file.getKey()))) return false;
+                count++;
             }
-            return true;
+            // 同时检查删除项。已加载的旧配置不能因为它从新清单中消失就被视为兼容。
+            return count == files.size();
         }
     }
 
@@ -64,23 +69,25 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
         }
     }
 
-    public static boolean matches(String requiredHash, EnvironmentManifest expected, String worldPath) {
+    public static boolean matches(String launchHash, EnvironmentManifest expected, String worldPath) {
         Snapshot value = startup;
-        return value != null && requiredHash.equals(runtimeHash) && value.matches(expected, worldPath);
+        return value != null && runtimeHash.equals(launchHash) && value.matches(expected, worldPath);
     }
 
     public static Snapshot capture(Path gameDir, EnvironmentManifest installed) throws IOException {
         Path root = gameDir.toAbsolutePath().normalize();
         Map<String, EnvironmentManifest.Entry> files = new TreeMap<>();
+        int required = 0;
         for (String relative : installed.files().keySet()) {
             // 本机选项不属于启动证据；即使旧安装记录包含它，也不读取或哈希此文件。
             if (ClientLocalSettings.isLocalPath(relative)) continue;
+            required++;
             Path path = root.resolve(relative).normalize();
             if (!path.startsWith(root) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
             // 拒绝由父目录软链接指向实例外的文件，不能拿外部配置冒充独立安装。
             if (!path.toRealPath().startsWith(root.toRealPath())) continue;
             files.put(relative, new EnvironmentManifest.Entry(Sha256.hexOfFile(path), Files.size(path)));
         }
-        return new Snapshot(files);
+        return new Snapshot(files, required == files.size());
     }
 }

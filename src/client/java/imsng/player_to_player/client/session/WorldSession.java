@@ -300,6 +300,10 @@ public final class WorldSession {
                     && isCurrentConnection(worker) && !ClientExitCoordinator.isActive()) {
                 GroupHost.onHostJoined(worker, group, bridgePort);
             }
+            if (context.clientRole() == ClientRole.SECONDARY) {
+                ControlClient active = controlClient;
+                if (active != null) prewarmSecondary(active.connection(), context);
+            }
             LOGGER.info("[P2P-DIAG] event=group_joined generation={} tx={} client={} group={} role={}",
                     generation, transaction, context.clientId(), group, context.clientRole());
             return;
@@ -409,6 +413,24 @@ public final class WorldSession {
     }
 
     // ------------------------------------------------------------ 会话主流程
+
+    /** 副端已经进入组世界，后台准备未来分离或主端退出时需要的 JVM，不占用任何区块。 */
+    private static void prewarmSecondary(ControlConnection connection, NodeContext context) {
+        var ready = EnvironmentPreflightClient.prepared();
+        if (ready == null || !isCurrentConnection(connection)) return;
+        long threshold = context.config().workerPrewarmMinFreeBytes;
+        if (threshold <= 0 || imsng.player_to_player.compute.MemoryInfo.freeMemoryBytes() < threshold
+                || !EnvironmentPreflightClient.supportsWorkerPrewarm(ready)) return;
+        Path folder = ready.worldFolder();
+        P2PPaths paths = context.paths();
+        synchronized (SESSION_LOCK) {
+            if (!isCurrentConnection(connection) || context.clientRole() != ClientRole.SECONDARY) return;
+            WorkerProcess.prewarm(folder, paths.environmentDir(folder, ClientRole.PRIMARY),
+                    ready.info().worldPath(), paths.dataDir(folder, ClientRole.PRIMARY),
+                    P2PPaths.sanitize(ready.info().worldName()), connection, runtimeProperties,
+                    ready.environments().primaryManifest(), ready.info().runtimeHash());
+        }
+    }
 
     /** 会话建立主流程（io 线程，可阻塞）；连接资源的清理由本方法自理。 */
     private static void openSession(long myGeneration, String rawAddress,

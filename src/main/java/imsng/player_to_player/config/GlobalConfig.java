@@ -67,6 +67,12 @@ public final class GlobalConfig {
      */
     public int chunkClaimRetrySeconds = 10;
 
+    /**
+     * 副端进入组世界后，可用物理内存达到该阈值才提前加载一个计算 JVM。
+     * 设为 0 或负值关闭预热。这个门槛只影响本机资源消耗，不改变中心的选主判定。
+     */
+    public long workerPrewarmMinFreeBytes = 4L * 1024 * 1024 * 1024;
+
     // ------------------------------------------------------------ 算力与内存
 
     /**

@@ -15,7 +15,11 @@ import imsng.player_to_player.server.HelloHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /**
  * 区块注册表子系统的控制协议消息处理器（服务端侧，DESIGN.md 第 5 节；
@@ -36,7 +40,7 @@ import java.util.UUID;
  *   <li>{@code PLAYER_POS_UPDATE}（json: uuid, dimension, x, y, z）：刷新玩家表，无应答。</li>
  * </ul>
  * <p>
- * 线程模型：claim 是纯内存操作 + 授予路径的磁盘探测，转 io() 池后应答；
+ * 线程模型：claim 在同一会话内合批，耐久化后按区域探测存档，转 io() 池后应答；
  * release 因可能携带写回数据（解压 + MCA 写 + 刷盘），一律转 io() 池。
  */
 public final class RegistryHandlers {
@@ -59,9 +63,10 @@ public final class RegistryHandlers {
                                 ExitTransactionHandlers exits, GroupTable groups) {
         ChunkReleaseExecutionTracker releaseTracker =
                 new ChunkReleaseExecutionTracker();
-        ChunkClaimQueue claims = new ChunkClaimQueue();
+        var claims = new ChunkClaimQueue<Claim>(ThreadPools.io(),
+                (conn, batch) -> processClaims(conn, batch, registry, exits), RegistryHandlers::stale);
         reg.on(MessageType.CHUNK_CLAIM_REQUEST,
-                (conn, msg) -> handleClaim(conn, msg, registry, exits, groups, claims));
+                (conn, msg) -> handleClaim(conn, msg, groups, claims));
         reg.on(MessageType.CHUNK_RELEASE,
                 (conn, msg) -> handleRelease(
                         conn, msg, registry, writeback, exits, releaseTracker));
@@ -75,10 +80,14 @@ public final class RegistryHandlers {
 
     // ------------------------------------------------------------ 区块申请
 
+    private record Claim(UUID group, ControlMessage request, BooleanSupplier authority) { }
+
+    private static void stale(ControlConnection conn, Claim claim) {
+        conn.send(error(claim.request(), "stale_session", "申请已被替换或会话正在退出"));
+    }
+
     private static void handleClaim(ControlConnection conn, ControlMessage msg,
-                                    ChunkRegistry registry,
-                                    ExitTransactionHandlers exits, GroupTable groups,
-                                    ChunkClaimQueue claims) {
+                                    GroupTable groups, ChunkClaimQueue<Claim> claims) {
         ChunkKey key = parseKey(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         if (key == null || groupId == null || !groupId.equals(conn.peerId())) {
@@ -91,29 +100,46 @@ public final class RegistryHandlers {
         var hint = msg.json().get("forward");
         Boolean forward = hint != null && hint.isJsonPrimitive() && hint.getAsJsonPrimitive().isBoolean()
                 ? hint.getAsBoolean() : null;
-        Runnable stale = () -> conn.send(error(msg, "stale_session", "申请已被替换或会话正在退出"));
-        claims.submit(conn, key, forward, ThreadPools.io(), attempt -> {
-            try {
-                java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
-                        new java.util.concurrent.atomic.AtomicReference<>();
-                boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
-                    // 在同会话写锁内摘取最新一代。超时请求若先执行，重试随后幂等确认；
-                    // 若重试抢先，旧任务也不能在 RELEASE 已确认后把区块重新登记回来。
-                    if (!attempt.dequeue()) return false;
-                    resultRef.set(registry.tryClaim(key, groupId, authority));
-                    return true;
-                });
-                if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
-                    stale.run();
-                    return;
+        claims.submit(conn, key, forward, new Claim(groupId, msg, authority));
+    }
+
+    /** 保留逐帧应答和请求编号，旧客户端不需要协商批量协议。锁序始终为会话 → 注册表 → 组。 */
+    private static void processClaims(ControlConnection conn, List<ChunkClaimQueue.Attempt<Claim>> batch,
+                                      ChunkRegistry registry, ExitTransactionHandlers exits) {
+        UUID group = conn.peerId();
+        Map<ChunkKey, ChunkRegistry.ClaimResult> results = new LinkedHashMap<>();
+        boolean current;
+        try {
+            current = group != null && exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
+                Map<ChunkKey, BooleanSupplier> authorized = new LinkedHashMap<>();
+                for (var attempt : batch) {
+                    Claim claim = attempt.value();
+                    // 同坐标超时重试可以替换已取出但仍在等待会话锁的申请。不同组代次分别校验。
+                    if (group.equals(claim.group()) && attempt.dequeue()) {
+                        authorized.put(attempt.key(), claim.authority());
+                    }
                 }
-                ChunkRegistry.ClaimResult result = resultRef.get();
-                conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
-                LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
-            } finally {
-                attempt.dequeue();
+                if (authorized.isEmpty()) return false;
+                results.putAll(registry.tryClaimBatch(group, authorized));
+                return true;
+            });
+        } catch (RuntimeException failure) {
+            LOGGER.error("批量区块申请未完成 group={} count={}", group, batch.size(), failure);
+            for (var attempt : batch) {
+                conn.send(error(attempt.value().request(), "claim_failed", "区块申请未完成，请重试"));
             }
-        }, stale);
+            return;
+        }
+        for (var attempt : batch) {
+            Claim claim = attempt.value();
+            ChunkRegistry.ClaimResult result = results.get(attempt.key());
+            if (!current || result == null || !claim.authority().getAsBoolean()) {
+                stale(conn, claim);
+                continue;
+            }
+            conn.send(claim.request().reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
+            LOGGER.debug("区块申请: {} 组={} granted={}", attempt.key().asString(), group, result.granted());
+        }
     }
 
     /** 只有真实占用允许触发合并。临时预约仍保留组号供定向唤醒，中心交还模拟权时只重试。 */

@@ -16,7 +16,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -105,9 +107,20 @@ public final class RegistryMutationJournal {
     }
 
     public void appendPut(ChunkKey key, UUID groupId) {
-        JsonObject json = base("put", groupId);
-        json.addProperty("chunk", key.asString());
-        append(json);
+        appendPuts(Set.of(key), groupId);
+    }
+
+    /** 批内沿用已有 put 帧格式，旧版重放和末帧截断恢复逻辑不变。先校验所有帧，
+     * 再共享一次打开、写入及 force，任何失败都退回整批开始前的偏移。 */
+    synchronized void appendPuts(Set<ChunkKey> keys, UUID groupId) {
+        if (file == null || keys.isEmpty()) return;
+        List<ByteBuffer> buffers = new ArrayList<>(keys.size());
+        for (ChunkKey key : keys) {
+            JsonObject json = base("put", groupId);
+            json.addProperty("chunk", key.asString());
+            buffers.add(encodeFrame(json));
+        }
+        appendFrames(buffers);
     }
 
     public void appendRemove(ChunkKey key, UUID groupId) {
@@ -452,13 +465,21 @@ public final class RegistryMutationJournal {
         if (file == null) {
             return;
         }
-        if (requiresRecovery) throw new IllegalStateException("注册表日志异常，须重启恢复: " + file);
+        appendFrames(List.of(encodeFrame(json)));
+    }
+
+    private ByteBuffer encodeFrame(JsonObject json) {
         byte[] line = (JsonUtil.GSON.toJson(frame(json)) + "\n").getBytes(
                 StandardCharsets.UTF_8);
         if (line.length - 1 > maxRecordBytes) {
             throw new IllegalStateException("注册表变更日志单帧超过上限 "
                     + maxRecordBytes + " 字节");
         }
+        return ByteBuffer.wrap(line);
+    }
+
+    private void appendFrames(List<ByteBuffer> buffers) {
+        if (requiresRecovery) throw new IllegalStateException("注册表日志异常，须重启恢复: " + file);
         try {
             Files.createDirectories(file.toAbsolutePath().getParent());
             try (FileChannel channel = FileChannel.open(file,
@@ -466,9 +487,8 @@ public final class RegistryMutationJournal {
                     StandardOpenOption.APPEND)) {
                 long start = channel.size();
                 try {
-                    ByteBuffer buffer = ByteBuffer.wrap(line);
-                    while (buffer.hasRemaining()) {
-                        channel.write(buffer);
+                    for (ByteBuffer buffer : buffers) {
+                        while (buffer.hasRemaining()) channel.write(buffer);
                     }
                     channel.force(true);
                 } catch (IOException | RuntimeException failure) {

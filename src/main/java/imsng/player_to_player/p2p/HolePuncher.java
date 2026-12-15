@@ -100,6 +100,13 @@ public final class HolePuncher {
                                    String sessionId, boolean initiator,
                                    KeyPair keyPair, String expectedPeerFingerprint)
             throws IOException {
+        return punch(socket, peerEndpoint, sessionId, initiator, keyPair, expectedPeerFingerprint, () -> { });
+    }
+
+    /** 收到第一份符合本会话的探测包后停止提前回退，仍须按正常规则完成密钥校验。 */
+    static P2PChannel punch(DatagramSocket socket, InetSocketAddress peerEndpoint,
+                            String sessionId, boolean initiator, KeyPair keyPair,
+                            String expectedPeerFingerprint, Runnable onPeerSeen) throws IOException {
         // 期望指纹先归一化：null = 未提供或非法 → 降级为"不认证"（向后兼容旧服务端）
         final String expectedFingerprint = KeyFingerprint.normalize(expectedPeerFingerprint);
         long started = System.nanoTime();
@@ -166,6 +173,7 @@ public final class HolePuncher {
                 if (!peerSeen) {
                     // 首次收到对方包：打洞已通；重置退避让 initiator 立即发 KEY
                     peerSeen = true;
+                    onPeerSeen.run();
                     nextSendAt = 0;
                     interval = INITIAL_BACKOFF_MILLIS;
                     LOGGER.debug("会话 {} 打洞探测已通", P2PSessions.parseUuid(sessionId));

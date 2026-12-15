@@ -56,6 +56,15 @@ public final class WorkerBootstrap {
         imsng.player_to_player.env.FabricRuntimeMods.logStartup("worker");
         try {
             Path session = Path.of(raw).toAbsolutePath().normalize();
+            // 预热子进程到达模组入口后停在父进程的匿名管道上。尚无 IPC 令牌、组号、
+            // 权威快照或世界访问权。父进程异常退出会关闭管道，绝不退回普通服务端。
+            if (Boolean.getBoolean("p2p.worker.prewarm")) {
+                var logger = org.slf4j.LoggerFactory.getLogger("player_to_player/worker");
+                logger.info("[P2P-DIAG] event=worker_parked");
+                if (System.in.read() != WorkerWarmup.ACTIVATE)
+                    throw new IOException("预热已取消，拒绝打开存档");
+                logger.info("[P2P-DIAG] event=worker_unparked");
+            }
             JsonObject spec = JsonUtil.parseObject(Files.readString(session, StandardCharsets.UTF_8));
             worker = true;
             bundlePath = session.resolveSibling("exit-" + spec.get("runtimeId").getAsString() + ".bin");

@@ -185,7 +185,9 @@ public final class RuntimeInstallation {
                 "banned-players.json", "banned-ips.json", "usercache.json", "session.lock").contains(lower);
     }
 
-    private static void writeSettings(Path directory, Map<String, String> exported) throws IOException {
+    static void writeSettings(Path directory, Map<String, String> exported) throws IOException {
+        requireNoLinks(directory.resolve("server.properties"));
+        requireNoLinks(directory.resolve("eula.txt"));
         Properties properties = new Properties();
         exported.forEach((name, value) -> {
             if (WORLD_SETTINGS.contains(name) && value != null) properties.setProperty(name, value);

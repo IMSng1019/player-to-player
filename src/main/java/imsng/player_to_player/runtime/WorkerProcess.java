@@ -36,6 +36,9 @@ public final class WorkerProcess {
             MessageType.PEARL_HANDOFF, MessageType.PEARL_LANDED,
             MessageType.METADATA_PATCH, MessageType.METADATA_SNAPSHOT, MessageType.METADATA_EVENT);
     private static volatile Session current;
+    // 预热不具有世界权限，不能通过 current 暴露给命令、上传和退出处理器。
+    private static WorkerWarmup parked;
+    private static CompletableFuture<Void> cooling = CompletableFuture.completedFuture(null);
     private static volatile Consumer<ControlConnection> stopListener;
     private static volatile Consumer<ExitBundle> exitBundleListener;
     private static volatile java.util.function.BiConsumer<ControlConnection, String> metadataRestartListener;
@@ -48,7 +51,7 @@ public final class WorkerProcess {
     private WorkerProcess() { }
 
     private static final class Session {
-        final UUID id = UUID.randomUUID();
+        final UUID id;
         final UUID group;
         final ControlConnection remote;
         // 退出专用通路不替换运行期 remote，避免恢复一个已经失去实时写权的模拟进程。
@@ -81,7 +84,8 @@ public final class WorkerProcess {
         volatile long metadataTerm;
         volatile ExitManifest exitManifest;
         boolean bundleDelivered;
-        Session(UUID group, ControlConnection remote, Path runtimeRoot) {
+        Session(UUID group, ControlConnection remote, Path runtimeRoot, UUID id) {
+            this.id = id;
             this.group = group; this.remote = remote;
             this.worldFolder = runtimeRoot.getParent();
             byte[] secret = new byte[32]; new SecureRandom().nextBytes(secret); token = HexFormat.of().formatHex(secret);
@@ -101,6 +105,7 @@ public final class WorkerProcess {
             MEMBER_LOCK.notifyAll();
         }
         client.onDisconnect(connection -> {
+            if (connection == remote) cancelPrewarm(remote);
             synchronized (MEMBER_LOCK) {
                 if (connection == remote && registeredRemote == remote) {
                     registeredRemote = null;
@@ -170,6 +175,23 @@ public final class WorkerProcess {
     public static Path currentWorldFolder() { Session session = current; return session == null ? null : session.worldFolder; }
     public static Path currentSaveDirectory() { Session session = current; return session == null ? null : session.saveDirectory; }
     public static boolean isRunning() { return current != null; }
+
+    public static synchronized void prewarm(Path folder, Path environment, String worldPath,
+                                            Path savesRoot, String saveName, ControlConnection remote,
+                                            Map<String, String> properties, EnvironmentManifest manifest,
+                                            String runtimeHash) {
+        if (current != null || parked != null || !remote.isOpen() || runtimeHash.isBlank()) return;
+        var key = new WorkerWarmup.Key(folder, environment, worldPath, savesRoot, saveName,
+                NodeContext.get().clientId(), runtimeHash, manifest.globalHash(), properties);
+        parked = new WorkerWarmup(key, remote);
+        parked.begin(manifest, cooling);
+    }
+
+    private static synchronized void cancelPrewarm(ControlConnection remote) {
+        if (parked == null || (remote != null && parked.remote != remote)) return;
+        cooling = parked.cancel();
+        parked = null;
+    }
     public static boolean isStarting() {
         Session session = current;
         return session != null && session.gamePort <= 0 && !session.closing;
@@ -197,15 +219,38 @@ public final class WorkerProcess {
                             Map<String, String> properties, EnvironmentManifest primaryManifest,
                             String runtimeHash, Consumer<String> progress) throws Exception {
         Path runtimeRoot = worldFolder.resolve("runtime");
-        Session session = new Session(group, remote, runtimeRoot);
-        session.saveDirectory = savesRoot.resolve(saveName).toAbsolutePath().normalize();
+        Session session;
+        WorkerWarmup candidate;
+        CompletableFuture<Void> previous;
         synchronized (WorkerProcess.class) {
             if (current != null) throw new IllegalStateException("旧计算进程尚未结束，拒绝并发打开同一世界");
+            if (!remote.isOpen() || (parked != null && parked.remote != remote))
+                throw new IOException("启动请求来自已失效的控制会话");
+            if (parked != null && (!Objects.equals(group, NodeContext.get().clientId())
+                    || primaryManifest == null || !parked.key.equals(new WorkerWarmup.Key(worldFolder,
+                    environment, worldPath, savesRoot, saveName, group, runtimeHash,
+                    primaryManifest.globalHash(), properties)))) cancelPrewarm(null);
+            candidate = parked;
+            parked = null;
+            previous = cooling;
+            session = new Session(group, remote, runtimeRoot, candidate == null ? UUID.randomUUID() : candidate.id);
+            session.saveDirectory = savesRoot.resolve(saveName).toAbsolutePath().normalize();
             current = session;
         }
         var startup = new imsng.player_to_player.util.WorkflowTrace("worker_start", session.id.toString());
         try {
-            session.lease = WorkerRuntimeLease.acquire(runtimeRoot);
+            previous.join();
+            if (candidate != null) {
+                candidate.launched.join();
+                if (candidate.process != null && candidate.process.isAlive()) {
+                    // 进程和目录锁成对转交。即使玩家此刻取消，也统一由本次会话清理。
+                    session.process = candidate.process;
+                    session.lease = candidate.lease;
+                    session.workingDirectory = candidate.working;
+                } else candidate.release();
+            }
+            requireStarting(session);
+            if (session.lease == null) session.lease = WorkerRuntimeLease.acquire(runtimeRoot);
             session.rpc.register(session.listener);
             session.listener.on(MessageType.HELLO, (connection, message) -> {
                 boolean valid = connection.remoteAddress() instanceof InetSocketAddress inet
@@ -214,7 +259,8 @@ public final class WorkerProcess {
                         && MessageDigest.isEqual(session.token.getBytes(StandardCharsets.US_ASCII),
                         JsonUtil.getString(message.json(), "token", "").getBytes(StandardCharsets.US_ASCII));
                 synchronized (session) {
-                    valid &= session.rpc.connection() == null && current == session && !session.closing;
+                    valid &= session.rpc.connection() == null && current == session && !session.closing
+                            && !session.cancelled && remote.isOpen();
                     if (valid) { connection.setPeerId(session.id); session.rpc.attach(connection); }
                 }
                 JsonObject ack = new JsonObject(); ack.addProperty("accepted", valid);
@@ -251,12 +297,34 @@ public final class WorkerProcess {
             // bind 时分配并保留端口，通过已认证的本机 IPC 报回真实监听地址。
             localProperties.put("p2p.local-port", "0");
             startupPhase(startup, progress, "worker_install_begin");
-            Path working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
-                    localProperties, runtimeHash, primaryManifest);
+            Path working = session.workingDirectory;
+            if (working != null) {
+                try {
+                    // 预热时还没有最新的游戏模式与难度。子服放行前以中心快照重写启动属性。
+                    RuntimeInstallation.writeSettings(working, localProperties);
+                    WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, primaryManifest);
+                    if (!session.process.isAlive()) throw new IOException("预热进程已退出");
+                } catch (IOException invalid) {
+                    // 其他模组在初始化时可能提前改写配置。拒绝放行旧副本，等进程退出后，
+                    // 持有同一目录锁重新安装；冷启动依然需要完成全量校验。
+                    LOGGER.warn("[P2P-DIAG] event=worker_prewarm_fallback runtime={} cause={}",
+                            session.id, invalid.getClass().getSimpleName());
+                    session.process.destroyForcibly().onExit().join();
+                    session.lease.clearExited(session.process);
+                    session.process = null;
+                    session.workingDirectory = working = null;
+                    requireStarting(session);
+                }
+            }
+            if (working == null) {
+                working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
+                        localProperties, runtimeHash, primaryManifest);
+            }
             requireStarting(session);
             session.workingDirectory = working;
             startupPhase(startup, progress, "worker_verify_begin");
-            WorkerEnvironmentProof.verifyInstalled(working, savesRoot.resolve(saveName), worldPath, primaryManifest);
+            if (session.process == null)
+                WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, primaryManifest);
             if (runtimeHash == null || runtimeHash.isBlank()) throw new IOException("缺少环境运行版本");
             session.expectedRuntimeHash = runtimeHash;
             session.expectedManifestHash = primaryManifest.globalHash();
@@ -272,21 +340,21 @@ public final class WorkerProcess {
             spec.addProperty("metadataSnapshot", Base64.getEncoder().encodeToString(
                     MetadataWire.encode(MetadataWire.snapshotToTag(metadata))));
             JsonUtil.writeFileAtomic(session.sessionFile, spec);
-            String executable = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java";
-            Path java = Path.of(System.getProperty("java.home"), "bin", executable);
-            List<String> command = RuntimeLaunchCommand.build(java, working, savesRoot, saveName, session.sessionFile);
-            Path console = runtimeRoot.resolve("worker-console.log");
-            RuntimeInstallation.requireNoLinks(console);
-            try { imsng.player_to_player.util.LogRotation.rotateIfNeeded(console, 0); }
-            catch (IOException failure) { LOGGER.warn("计算进程控制台轮转失败，本次继续追加", failure); }
             // ProcessBuilder 不经过 shell；环境中任何脚本/JVM 参数均不能借此执行。
             synchronized (session) {
                 // 与dispose标记互斥：安装IO结束期间玩家可能已退出，不能在监听器被清理后
                 // 又创建一个失去管理的JVM，也不能把取消前的READY当成新会话的启动完成。
                 requireStarting(session);
-                session.process = new ProcessBuilder(command).directory(working.toFile())
-                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(console.toFile())).start();
-                session.lease.register(session.process);
+                if (session.process == null) {
+                    session.process = WorkerWarmup.spawn(working, savesRoot, saveName, session.sessionFile, false);
+                    session.lease.register(session.process);
+                } else {
+                    var signal = session.process.getOutputStream();
+                    signal.write(WorkerWarmup.ACTIVATE);
+                    signal.flush();
+                    LOGGER.info("[P2P-DIAG] event=worker_prewarm_hit runtime={} pid={}",
+                            session.id, session.process.pid());
+                }
             }
             // 工作者的控制台追加写入独立文件。这里把父进程的启动计时和子 JVM 的 PID 连起来，
             // 即使 Fabric 初始化前就失败，也能定位到本次启动及其退出码。
@@ -663,6 +731,7 @@ public final class WorkerProcess {
         dispose(session);
     }
     public static void closeSession() {
+        cancelPrewarm(null);
         Session session = current;
         if (session == null) return;
         boolean starting;
@@ -773,7 +842,7 @@ public final class WorkerProcess {
         if (session == null || session.closing) throw new IllegalStateException("没有可用的独立计算进程"); return session;
     }
     private static void requireStarting(Session session) throws IOException {
-        if (current != session || session.cancelled || session.closing)
+        if (current != session || session.cancelled || session.closing || !session.remote.isOpen())
             throw new IOException("计算进程启动所属世界会话已取消");
     }
 }

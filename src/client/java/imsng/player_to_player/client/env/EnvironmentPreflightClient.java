@@ -245,17 +245,21 @@ public final class EnvironmentPreflightClient {
             ClientRuntimeProfile.Loaded current = loaded.get(60, TimeUnit.SECONDS);
             var view = new imsng.player_to_player.env.ClientEnvironmentView(primary, secondary, pair);
             List<String> mismatches = ClientEnvironmentCompatibility.check(view, current.mods());
-            boolean launchedForRuntime = ClientRuntimeProfile.wasLaunchedFor(info.runtimeHash(), worldFolder);
-            boolean startupMatches = ClientRuntimeStartup.matches(info.runtimeHash(), view.manifest(), info.worldPath());
-            if (!launchedForRuntime || !startupMatches || !mismatches.isEmpty()) {
+            var renderFiles = ClientRuntimeProfile.renderFiles(view, info, current);
+            // 全局 runtimeHash 包括主端专属模组、数据包和服务器属性。仅这些内容变化时，
+            // 同一世界的渲染进程可继续用启动时的证据，正式 HELLO 和子服仍绑定中心最新版本。
+            boolean sameWorld = ClientRuntimeProfile.belongsToWorld(worldFolder);
+            String launchHash = System.getProperty(ClientRuntimeProfile.RUNTIME_PROPERTY, "");
+            boolean startupMatches = ClientRuntimeStartup.matches(launchHash, renderFiles.manifest(), info.worldPath());
+            if (!sameWorld || !startupMatches || !mismatches.isEmpty()) {
                 // 只记录校验结论与模组ID，不打印启动参数/身份令牌。区分首次隔离启动和真正
                 // 的文件/模组差异，避免日志中只剩“下载成功→退出”却无法确定为何再次重启。
-                LOGGER.info("客户端需要环境重启：运行版本及服务器目录匹配={}，启动文件匹配={}，模组差异={}",
-                        launchedForRuntime, startupMatches, mismatches);
+                LOGGER.info("客户端需要环境重启：服务器目录匹配={}，启动文件匹配={}，模组差异={}",
+                        sameWorld, startupMatches, mismatches);
                 client.execute(() -> { if (STATE.current(active.epoch)) screen.status("正在安装独立的客户端游戏环境…"); });
                 phase = "install";
                 ClientRuntimeProfile.Installation installation = ClientRuntimeProfile.install(
-                        worldFolder, view, view.manifest(), info, current, active.key);
+                        worldFolder, renderFiles, info, active.key);
                 LOGGER.info("[P2P-DIAG] event=preflight_installed epoch={} can_restart={} elapsed_ms={}",
                         active.epoch, installation.canLaunch(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                 String reason = mismatches.isEmpty() ? "环境已同步。启动配置需要在独立游戏实例中加载。"
@@ -271,6 +275,8 @@ public final class EnvironmentPreflightClient {
                 });
                 return;
             }
+            if (!launchHash.equals(info.runtimeHash()))
+                LOGGER.info("[P2P-DIAG] event=render_runtime_reused epoch={} reason=worker_only_change", active.epoch);
             EnvironmentPreflightInfo ready = info;
             client.execute(() -> {
                 if (request != active || client.screen != screen || !STATE.ready(active.epoch, ready.runtimeHash())) return;
@@ -328,6 +334,18 @@ public final class EnvironmentPreflightClient {
     }
 
     public static Prepared prepared() { return prepared; }
+
+    /** 仅在主端清单含当前已加载的同一份 P2P 模组时才预热，避免旧子服不认识等待信号。 */
+    public static boolean supportsWorkerPrewarm(Prepared active) {
+        var captured = loaded.getNow(null);
+        if (captured == null || active == null || active != prepared) return false;
+        var mod = captured.mods().get(imsng.player_to_player.Player_to_player.MOD_ID);
+        if (mod == null) return false;
+        if (mod.developmentOnly()) return !System.getProperty("p2p.worker.developmentSpec", "").isBlank();
+        return !mod.sha256().isBlank() && active.environments().primaryManifest().files().entrySet().stream()
+                .anyMatch(file -> file.getKey().startsWith("mods/") && file.getKey().endsWith(".jar")
+                        && file.getValue().sha256().equals(mod.sha256()));
+    }
     public static Prepared preparedFor(String rawAddress) {
         Prepared value = prepared;
         if (value == null || rawAddress == null) return null;

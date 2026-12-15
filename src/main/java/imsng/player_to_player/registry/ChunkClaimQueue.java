@@ -3,66 +3,70 @@ package imsng.player_to_player.registry;
 import imsng.player_to_player.netproto.ControlConnection;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import java.util.function.Consumer;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 /**
- * 只跟踪已入队、尚未拿到会话写锁的区块申请。不依赖客户端报送的编号或本地时钟。
- * 同一连接同一坐标只有一次逻辑申请，重试替换旧排队项。不同连接即使组号相同也须隔离，
- * 否则断线旧连接的残余帧可挤掉新连接的申请。会话是否仍有写权另由 SessionGuard 检查。
+ * 按实际控制连接合并积压，绝不凭 UUID 把新旧连接放进同一批。没有积压时立即调度，
+ * 每次最多处理 32 个坐标再回到 IO 队尾，让写回、登录和其他组有机会继续执行。
+ * 队列锁只用于维护顺序与去重。会话、注册表、磁盘和网络均在放锁后访问。
  */
-final class ChunkClaimQueue {
-    private record Slot(ControlConnection connection, ChunkKey key) { }
+final class ChunkClaimQueue<T> {
+    private static final int BATCH_SIZE = 32;
+    private static final int MAX_BURST = 3;
+    private final Map<ControlConnection, Lane<T>> lanes = new IdentityHashMap<>();
+    private final Executor io;
+    private final BiConsumer<ControlConnection, List<Attempt<T>>> process;
+    private final BiConsumer<ControlConnection, T> superseded;
 
-    private final ConcurrentHashMap<Slot, Attempt> queued = new ConcurrentHashMap<>();
-    private final Map<ControlConnection, Lane> moving = new IdentityHashMap<>();
-    private record Pending(Runnable work, Runnable superseded) { }
-    /** 只记录还没开始运行的任务，和方向队列共享短锁。已运行但尚未拿到会话锁的请求由 queued 管理。 */
-    private final Map<Slot, Pending> waiting = new HashMap<>();
-
-    /**
-     * 飞行、传送后 IO 池可能尚未处理首帧就已收到重试。复用首帧的调度位置，执行内容换成
-     * 最新请求（含新的请求编号和组授权），被替换的帧在锁外单独应答。已出队的任务不能
-     * 被原地修改，仍要在会话写锁内用 dequeue 复核代次，避免释放后的旧申请重新占用。
-     */
-    void submit(ControlConnection connection, ChunkKey key, Boolean forward, Executor io,
-                Consumer<Attempt> work, Runnable superseded) {
-        Pending previous;
-        synchronized (moving) {
-            Attempt latest = enqueue(connection, key);
-            Slot slot = latest.slot;
-            previous = waiting.put(slot, new Pending(() -> work.accept(latest), superseded));
-            if (previous == null) {
-                try {
-                    execute(connection, forward, io, () -> {
-                        Pending selected;
-                        synchronized (moving) {
-                            selected = waiting.remove(slot);
-                        }
-                        selected.work().run();
-                    });
-                } catch (RuntimeException rejected) {
-                    waiting.remove(slot);
-                    latest.dequeue();
-                    throw rejected;
-                }
-            }
-        }
-        if (previous != null) previous.superseded().run();
+    ChunkClaimQueue(Executor io, BiConsumer<ControlConnection, List<Attempt<T>>> process,
+                    BiConsumer<ControlConnection, T> superseded) {
+        this.io = io;
+        this.process = process;
+        this.superseded = superseded;
     }
 
-    /** 前方有连续新请求时，普通请求也至少拿到每四次中的一次。各方向内部保持先到先取。 */
-    private static final class Lane {
-        private static final int MAX_BURST = 3;
-        final ArrayDeque<Runnable> forward = new ArrayDeque<>();
-        final ArrayDeque<Runnable> normal = new ArrayDeque<>();
+    /** 取批不等于获得写权。等待会话锁时到达的重试仍可以使旧代失效。 */
+    static final class Attempt<T> {
+        private final ChunkKey key;
+        private final T value;
+        private final AtomicBoolean current = new AtomicBoolean(true);
+        private boolean running; // 只在 lanes 锁下读写
+
+        Attempt(ChunkKey key, T value) {
+            this.key = key;
+            this.value = value;
+        }
+
+        ChunkKey key() { return key; }
+        T value() { return value; }
+        boolean dequeue() { return current.getAndSet(false); }
+    }
+
+    /** 只在带方向提示的排队位置之间交换顺序，无提示的登录请求保留原位置。 */
+    private static final class Lane<T> {
+        final Map<ChunkKey, Attempt<T>> latest = new HashMap<>();
+        final ArrayDeque<Boolean> hinted = new ArrayDeque<>();
+        final ArrayDeque<ChunkKey> neutral = new ArrayDeque<>();
+        final ArrayDeque<ChunkKey> forward = new ArrayDeque<>();
+        final ArrayDeque<ChunkKey> normal = new ArrayDeque<>();
         int burst;
 
-        Runnable take() {
+        void add(ChunkKey key, Boolean direction) {
+            hinted.addLast(direction != null);
+            if (direction == null) neutral.addLast(key);
+            else (direction ? forward : normal).addLast(key);
+        }
+
+        ChunkKey take() {
+            if (!hinted.removeFirst()) return neutral.removeFirst();
             if (!forward.isEmpty() && (normal.isEmpty() || burst < MAX_BURST)) {
                 if (!normal.isEmpty()) burst++;
                 return forward.removeFirst();
@@ -70,63 +74,60 @@ final class ChunkClaimQueue {
             burst = 0;
             return normal.removeFirst();
         }
+    }
 
-        boolean empty() {
-            return forward.isEmpty() && normal.isEmpty();
+    void submit(ControlConnection connection, ChunkKey key, Boolean forward, T value) {
+        boolean schedule;
+        Lane<T> lane;
+        Attempt<T> previous;
+        boolean replaceWaiting;
+        synchronized (lanes) {
+            schedule = !lanes.containsKey(connection);
+            lane = lanes.computeIfAbsent(connection, ignored -> new Lane<>());
+            previous = lane.latest.put(key, new Attempt<>(key, value));
+            // 尚未出队则复用原排队位置。已取入批次的旧帧由原任务应答，不能重复发送。
+            if (previous != null) previous.dequeue();
+            replaceWaiting = previous != null && !previous.running;
+            if (!replaceWaiting) lane.add(key, forward);
+        }
+        if (replaceWaiting) superseded.accept(connection, previous.value);
+        if (schedule) schedule(connection, lane);
+    }
+
+    private void schedule(ControlConnection connection, Lane<T> lane) {
+        try {
+            io.execute(() -> drain(connection, lane));
+        } catch (RejectedExecutionException rejected) {
+            // 线程池关闭时连同调度期间到达的请求一起摘除，后续重试可重新建立队列。
+            synchronized (lanes) {
+                lanes.remove(connection, lane);
+            }
+            for (var abandoned : lane.latest.values()) superseded.accept(connection, abandoned.value);
         }
     }
 
-    /**
-     * 每个排队位置只向固定 IO 池投递一个任务。只在带方向提示的同连接申请之间交换执行位置，
-     * 不挤占其他组、卸载、写回、登录等任务的排队位置。没有积压时不等待凑批，旧客户端、
-     * 无活动预测、登录和无关区域仍直接提交。提示不能改变会话校验、去重代次或占用判断。
-     */
-    void execute(ControlConnection connection, Boolean forward, Executor io, Runnable task) {
-        if (forward == null) {
-            io.execute(task);
-            return;
-        }
-        synchronized (moving) {
-            Lane lane = moving.computeIfAbsent(connection, ignored -> new Lane());
-            ArrayDeque<Runnable> tasks = forward ? lane.forward : lane.normal;
-            tasks.addLast(task);
-            try {
-                // 生产环境 io 为异步固定线程池。先提交再放开短锁，拒绝时可安全撤回本项；
-                // 实际会话锁、磁盘和应答均在 take 返回后执行，不占用队列锁。
-                io.execute(() -> take(connection).run());
-            } catch (RuntimeException rejected) {
-                tasks.removeLast();
-                if (lane.empty()) moving.remove(connection);
-                throw rejected;
+    private void drain(ControlConnection connection, Lane<T> lane) {
+        List<Attempt<T>> batch = new ArrayList<>(BATCH_SIZE);
+        synchronized (lanes) {
+            while (!lane.hinted.isEmpty() && batch.size() < BATCH_SIZE) {
+                Attempt<T> attempt = lane.latest.get(lane.take());
+                attempt.running = true;
+                batch.add(attempt);
             }
         }
-    }
-
-    private Runnable take(ControlConnection connection) {
-        synchronized (moving) {
-            Lane lane = moving.get(connection);
-            Runnable task = lane.take();
-            if (lane.empty()) moving.remove(connection);
-            return task;
-        }
-    }
-
-    Attempt enqueue(ControlConnection connection, ChunkKey key) {
-        Attempt attempt = new Attempt(new Slot(connection, key));
-        queued.put(attempt.slot, attempt);
-        return attempt;
-    }
-
-    /** 使用对象身份做条件摘除。旧请求的 finally 和线程池拒绝路径都不会删掉新请求。 */
-    final class Attempt {
-        private final Slot slot;
-
-        private Attempt(Slot slot) {
-            this.slot = slot;
-        }
-
-        boolean dequeue() {
-            return queued.remove(slot, this);
+        try {
+            process.accept(connection, batch);
+        } finally {
+            boolean more;
+            synchronized (lanes) {
+                for (var attempt : batch) {
+                    attempt.dequeue();
+                    lane.latest.remove(attempt.key, attempt);
+                }
+                more = !lane.hinted.isEmpty();
+                if (!more) lanes.remove(connection);
+            }
+            if (more) schedule(connection, lane);
         }
     }
 }

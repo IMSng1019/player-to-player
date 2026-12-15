@@ -52,8 +52,9 @@ public final class P2PKeyGate {
     public record Pending(UUID sessionId, UUID requester, UUID target, long deadlineMillis) {
     }
 
-    /** clientId → 指纹（小写 hex）。 */
-    private final Map<UUID, String> fingerprints = new ConcurrentHashMap<>();
+    /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
+    private record Key(String fingerprint, boolean relayPreparation) { }
+    private final Map<UUID, Key> fingerprints = new ConcurrentHashMap<>();
 
     /** sessionId → 待定撮合。 */
     private final Map<UUID, Pending> pendings = new ConcurrentHashMap<>();
@@ -70,17 +71,27 @@ public final class P2PKeyGate {
      * @return true = 已登记；false = clientId 为空或指纹非法（调用方应记 warn 并忽略）
      */
     public boolean report(UUID clientId, String fingerprint) {
+        return report(clientId, fingerprint, false);
+    }
+
+    public boolean report(UUID clientId, String fingerprint, boolean relayPreparation) {
         String normalized = KeyFingerprint.normalize(fingerprint);
         if (clientId == null || normalized == null) {
             return false;
         }
-        fingerprints.put(clientId, normalized);
+        fingerprints.put(clientId, new Key(normalized, relayPreparation));
         return true;
     }
 
     /** 查询某客户端已登记的指纹；未就绪返回 null。 */
     public String fingerprintOf(UUID clientId) {
-        return clientId == null ? null : fingerprints.get(clientId);
+        Key key = clientId == null ? null : fingerprints.get(clientId);
+        return key == null ? null : key.fingerprint();
+    }
+
+    public boolean supportsRelayPreparation(UUID clientId) {
+        Key key = fingerprints.get(clientId);
+        return key != null && key.relayPreparation();
     }
 
     /** 清除某客户端的指纹（新 HELLO / 完全离线时调用）。 */

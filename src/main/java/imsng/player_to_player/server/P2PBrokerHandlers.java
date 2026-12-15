@@ -18,7 +18,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * P2P 打洞协助处理器（服务端"信令面"，DESIGN.md 第 7 节打洞流程的服务端部分）。
@@ -34,6 +33,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       ip/port/natType 与公钥指纹；请求方 initiator=true
  *       （双方需要知道谁先发探测包，避免探测风暴且便于日志排查）。</li>
  *   <li>{@code P2P_RESULT}（json: sessionId, success）：打洞结果回报。
+ *       双方公钥上报均声明 relayPreparation 且启用中转时才开启协商。此时可选
+ *       relayPrepared 表示中转已连接但 UDP 仍在探测，中心收齐两份才提前降级。
+ *       直连成功的双方等待中心通过同一请求号返回 direct 决定后才使用 UDP。
  *       <b>Phase 2 中转降级</b>（规范"打洞不成功的情况下由中转服务器负责中转"）：
  *       任一方回报失败且中转可用（{@link HelloHandler#appendRelayInfo} 同一套端点
  *       口径）时，向<b>双方</b>下发 {@link MessageType#P2P_USE_RELAY}，双方各自
@@ -82,11 +84,26 @@ public final class P2PBrokerHandlers {
     private static final P2PKeyGate KEY_GATE = P2PKeyGate.SERVER;
 
     /** 一次打洞撮合的跟踪状态。 */
-    private record PunchSession(UUID requester, UUID target, long createdAtMillis,
-                                Map<UUID, Boolean> results, AtomicBoolean relayInstructed) {
-        PunchSession(UUID requester, UUID target) {
-            this(requester, target, System.currentTimeMillis(),
-                    new ConcurrentHashMap<>(), new AtomicBoolean(false));
+    private static final class PunchSession {
+        final UUID requester, target;
+        final ControlConnection first, second;
+        final long createdAtMillis = System.currentTimeMillis();
+        final JsonObject relayInfo = new JsonObject();
+        final java.util.Set<UUID> offers = new java.util.HashSet<>();
+        final Map<UUID, ControlMessage> successes = new java.util.HashMap<>();
+        volatile boolean relayPreparation;
+
+        PunchSession(ControlConnection first, ControlConnection second, GlobalConfig config) {
+            this.first = first;
+            this.second = second;
+            requester = first.peerId();
+            target = second.peerId();
+            HelloHandler.appendRelayInfo(config, relayInfo);
+        }
+
+        boolean active() {
+            return first == HelloHandler.connectionOf(requester) && second == HelloHandler.connectionOf(target)
+                    && first.isOpen() && second.isOpen();
         }
     }
 
@@ -98,14 +115,14 @@ public final class P2PBrokerHandlers {
 
     /** 把打洞协助处理器挂到控制服务器的分发表上。 */
     public static void register(HandlerRegistry reg, GlobalConfig config) {
-        reg.on(MessageType.P2P_CONNECT_REQUEST, P2PBrokerHandlers::handleConnectRequest);
-        reg.on(MessageType.P2P_RESULT, (conn, msg) -> handleResult(conn, msg, config));
+        reg.on(MessageType.P2P_CONNECT_REQUEST, (conn, msg) -> handleConnectRequest(conn, msg, config));
+        reg.on(MessageType.P2P_RESULT, P2PBrokerHandlers::handleResult);
         // 公钥指纹上报（Phase 2 收口）：登记指纹，并把因此齐备的撮合立即下发
         reg.on(MessageType.P2P_KEY_REPORT, P2PBrokerHandlers::handleKeyReport);
     }
 
     /** P2P_CONNECT_REQUEST：撮合双方，交换公网 endpoint。 */
-    private static void handleConnectRequest(ControlConnection connection, ControlMessage message) {
+    private static void handleConnectRequest(ControlConnection connection, ControlMessage message, GlobalConfig config) {
         purgeStaleSessions();
 
         // 请求方必须已完成 HELLO 握手（peerId 已设置），否则视为非法请求
@@ -135,7 +152,7 @@ public final class P2PBrokerHandlers {
 
         // 会话号标识这一次打洞尝试：双方 P2P_RESULT 回报与中转降级都用它关联
         UUID sessionId = UUID.randomUUID();
-        SESSIONS.put(sessionId, new PunchSession(requesterId, targetId));
+        SESSIONS.put(sessionId, new PunchSession(connection, targetConn, config));
         // v6：先回传本次撮合号，再开始下发端点。调用方据此区分同一 peer 的
         // 游戏预连接与预同步，防止两个 ReliableChannel 同时认领同一 transport。
         JsonObject accepted = new JsonObject();
@@ -185,13 +202,14 @@ public final class P2PBrokerHandlers {
      */
     private static ControlMessage exchangeMessage(UUID sessionId, UUID peerClientId,
                                                   NatInfo peerNat, boolean initiator,
-                                                  String peerKeyFingerprint) {
+                                                  String peerKeyFingerprint, boolean relayPreparation) {
         JsonObject json = new JsonObject();
         json.addProperty("sessionId", sessionId.toString());
         json.addProperty("peerClientId", peerClientId.toString());
         json.addProperty("ip", peerNat.publicIp());
         json.addProperty("port", peerNat.publicPort());
         json.addProperty("natType", peerNat.type().name());
+        if (relayPreparation) json.addProperty("relayPreparation", true);
         json.addProperty("initiator", initiator);
         if (peerKeyFingerprint != null) {
             // 字段存在即为权威：客户端打洞时据此校验对端公钥，不匹配即握手失败
@@ -201,71 +219,70 @@ public final class P2PBrokerHandlers {
     }
 
     /**
-     * P2P_RESULT：打洞结果回报 → 中转降级决策（Phase 2）。
-     * <ul>
-     *   <li>双方均成功 → 会话完结（上层已在直连通道上开工）；</li>
-     *   <li>任一方失败 → 立即（不等对方回报：失败方等不来直连）向双方下发
-     *       P2P_USE_RELAY；AtomicBoolean 保证两份失败回报只触发一次指示；</li>
-     *   <li>中转不可用 → 记日志放弃（规范允许）。Phase 3 合并状态机在此基础上
-     *       消费"最终没有任何传输可用"的失败态。</li>
-     * </ul>
+     * 预备通知只表示“本端无 UDP 进展且共享连接可用”。两方均预备才提前转中转。
+     * 任一端已成功就等对端正式结果，普通打洞失败仍按既有策略立即降级。
+     * 不同玩家在两个 Netty 线程上回报，必须在同一撮合锁内作出唯一决定。
      */
-    private static void handleResult(ControlConnection connection, ControlMessage message,
-                                     GlobalConfig config) {
-        String rawSession = JsonUtil.getString(message.json(), "sessionId", "?");
-        boolean success = JsonUtil.getBoolean(message.json(), "success", false);
-        UUID reporter = connection.peerId();
-
+    private static void handleResult(ControlConnection connection, ControlMessage message) {
         UUID sessionId;
         try {
-            sessionId = UUID.fromString(rawSession);
-        } catch (IllegalArgumentException e) {
-            return; // 非本服生成的会话号：忽略
+            sessionId = UUID.fromString(JsonUtil.getString(message.json(), "sessionId", ""));
+        } catch (IllegalArgumentException invalid) {
+            return;
         }
         PunchSession session = SESSIONS.get(sessionId);
-        if (session == null || reporter == null
-                || !(reporter.equals(session.requester()) || reporter.equals(session.target()))) {
-            return; // 未知会话 / 非当事方回报：忽略（入站不可信）
+        if (session == null || (connection != session.first && connection != session.second)) {
+            confirm(connection, message, false);
+            return;
         }
-        // 只有已验证的参与方才能出现在正式结果中；迟到的回报不能覆盖已下发的中转决定。
-        LOGGER.info("[P2P-DIAG] event=broker_result session={} client={} success={}", sessionId, reporter, success);
-        session.results().put(reporter, success);
-
-        if (success) {
-            Boolean peerResult = session.results().get(
-                    reporter.equals(session.requester()) ? session.target() : session.requester());
-            if (peerResult != null && peerResult) {
-                SESSIONS.remove(sessionId); // 双方均成功：会话完结
+        UUID reporter = connection.peerId();
+        boolean offer = JsonUtil.getBoolean(message.json(), "relayPrepared", false);
+        boolean success = JsonUtil.getBoolean(message.json(), "success", false);
+        synchronized (session) {
+            if (SESSIONS.get(sessionId) != session || !session.active()) {
+                confirm(connection, message, false);
+                return;
             }
-            return;
+            if (offer) {
+                if (!session.relayPreparation || !session.successes.isEmpty()) return;
+                session.offers.add(reporter);
+                if (session.offers.size() < 2) return;
+            } else {
+                LOGGER.info("[P2P-DIAG] event=broker_result session={} client={} success={}",
+                        sessionId, reporter, success);
+                if (success) {
+                    // 只保留关联号，不把入站消息中无关的二进制附件留在待定表中。
+                    session.successes.putIfAbsent(reporter, message.reply(MessageType.P2P_RESULT, null, null));
+                    if (session.successes.size() < 2) return;
+                }
+            }
+            SESSIONS.remove(sessionId, session);
+            boolean direct = !offer && success;
+            confirm(session.first, session.successes.get(session.requester), direct);
+            confirm(session.second, session.successes.get(session.target), direct);
+            if (direct) return;
         }
-
-        // ---- 失败 → 中转降级（只触发一次）----
-        if (!session.relayInstructed().compareAndSet(false, true)) {
-            return;
-        }
-        SESSIONS.remove(sessionId);
-
-        JsonObject relayInfo = new JsonObject();
-        HelloHandler.appendRelayInfo(config, relayInfo); // 与 HELLO_ACK 完全同口径
-        if (JsonUtil.getInt(relayInfo, "relayPort", 0) <= 0) {
+        if (JsonUtil.getInt(session.relayInfo, "relayPort", 0) <= 0) {
             LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_unavailable", sessionId);
             return;
         }
-        sendUseRelay(session.requester(), session.target(), sessionId, relayInfo, true);
-        sendUseRelay(session.target(), session.requester(), sessionId, relayInfo, false);
-        LOGGER.info("[P2P-DIAG] event=broker_relay session={} requester={} target={} failed_client={}",
-                sessionId, session.requester(), session.target(), reporter);
+        sendUseRelay(session.first, session.target, sessionId, session.relayInfo, true);
+        sendUseRelay(session.second, session.requester, sessionId, session.relayInfo, false);
+        LOGGER.info("[P2P-DIAG] event=broker_relay session={} requester={} target={} early={}",
+                sessionId, session.requester, session.target, offer);
     }
 
-    /** 向一方下发 P2P_USE_RELAY（对端字段是"另一方"；initiator 与直连撮合同口径）。 */
-    private static void sendUseRelay(UUID recipient, UUID peer, UUID sessionId,
+    /** 仅新端在协商直连时带请求号。旧版单向回报不需要新的响应处理器。 */
+    private static void confirm(ControlConnection connection, ControlMessage message, boolean direct) {
+        if (message == null || !message.hasRid()) return;
+        JsonObject json = new JsonObject();
+        json.addProperty("direct", direct);
+        connection.send(message.reply(MessageType.P2P_RESULT, json, null));
+    }
+
+    /** 始终用最初的两条控制连接，玩家重连后不能把旧会话的中转通知送给新实例。 */
+    private static void sendUseRelay(ControlConnection conn, UUID peer, UUID sessionId,
                                      JsonObject relayInfo, boolean initiator) {
-        ControlConnection conn = HelloHandler.connectionOf(recipient);
-        if (conn == null || !conn.isOpen()) {
-            LOGGER.warn("[P2P-DIAG] event=broker_relay_missed session={} client={} reason=offline", sessionId, recipient);
-            return;
-        }
         JsonObject json = new JsonObject();
         json.addProperty("sessionId", sessionId.toString());
         json.addProperty("peerClientId", peer.toString());
@@ -298,7 +315,8 @@ public final class P2PBrokerHandlers {
             return;
         }
         String rawFingerprint = JsonUtil.getString(message.json(), "fingerprint", "");
-        if (!KEY_GATE.report(clientId, rawFingerprint)) {
+        if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.report(clientId, rawFingerprint,
+                JsonUtil.getBoolean(message.json(), "relayPreparation", false)))) {
             LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
                     rawFingerprint.length(), clientId);
             return;
@@ -368,7 +386,8 @@ public final class P2PBrokerHandlers {
         ControlConnection targetConn = HelloHandler.connectionOf(pending.target());
         boolean requesterOnline = requesterConn != null && requesterConn.isOpen();
         boolean targetOnline = targetConn != null && targetConn.isOpen();
-        if (!requesterOnline || !targetOnline) {
+        PunchSession session = SESSIONS.get(sessionId);
+        if (session == null || !session.active()) {
             // 等待指纹期间一方掉线：撮合不可能开始，收回结果跟踪条目即可（对端会自行超时）
             LOGGER.warn("撮合 {} 下发取消：一方已离线（请求方在线={} 目标在线={}）",
                     sessionId, requesterOnline, targetOnline);
@@ -377,12 +396,16 @@ public final class P2PBrokerHandlers {
         }
         String requesterFingerprint = KEY_GATE.fingerprintOf(pending.requester());
         String targetFingerprint = KEY_GATE.fingerprintOf(pending.target());
+        int port = JsonUtil.getInt(session.relayInfo, "relayPort", 0);
+        session.relayPreparation = port > 0 && port <= 65535
+                && KEY_GATE.supportsRelayPreparation(pending.requester())
+                && KEY_GATE.supportsRelayPreparation(pending.target());
         // 向请求方发目标方的 endpoint，向目标方发请求方的 endpoint；
         // 请求方 initiator=true（由它先发探测包）
         requesterConn.send(exchangeMessage(sessionId, pending.target(),
-                HelloHandler.natOf(pending.target()), true, targetFingerprint));
+                HelloHandler.natOf(pending.target()), true, targetFingerprint, session.relayPreparation));
         targetConn.send(exchangeMessage(sessionId, pending.requester(),
-                HelloHandler.natOf(pending.requester()), false, requesterFingerprint));
+                HelloHandler.natOf(pending.requester()), false, requesterFingerprint, session.relayPreparation));
         if (requesterFingerprint == null || targetFingerprint == null) {
             LOGGER.warn("撮合 {} 下发时仍有指纹缺失（请求方指纹={} 目标指纹={}），缺失侧握手不做公钥认证",
                     sessionId, requesterFingerprint != null, targetFingerprint != null);
@@ -395,7 +418,7 @@ public final class P2PBrokerHandlers {
     private static void purgeStaleSessions() {
         long now = System.currentTimeMillis();
         SESSIONS.entrySet().removeIf(e ->
-                now - e.getValue().createdAtMillis() > SESSION_MAX_AGE_MILLIS);
+                now - e.getValue().createdAtMillis > SESSION_MAX_AGE_MILLIS);
     }
 
     /** 统一 ERROR 应答（reply 复制 _rid，让请求方的 request() future 异常完成而非超时）。 */

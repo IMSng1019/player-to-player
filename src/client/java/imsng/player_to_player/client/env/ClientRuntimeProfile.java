@@ -51,9 +51,8 @@ public final class ClientRuntimeProfile {
         return new Loaded(captured.mods(), captured.clientOnlyJars());
     }
 
-    public static boolean wasLaunchedFor(String runtimeHash, Path worldFolder) throws IOException {
-        return runtimeHash.equals(System.getProperty(RUNTIME_PROPERTY, ""))
-                && ClientLocalSettings.belongsToWorld(worldFolder, FabricLoader.getInstance().getGameDir());
+    public static boolean belongsToWorld(Path worldFolder) throws IOException {
+        return ClientLocalSettings.belongsToWorld(worldFolder, FabricLoader.getInstance().getGameDir());
     }
 
     /** 仅在新环境已完成游戏登录后再回收旧依赖，磁盘遍历和校验全部在后台执行。 */
@@ -68,13 +67,15 @@ public final class ClientRuntimeProfile {
         });
     }
 
-    /** 先合成包含本机渲染模组的实际安装清单，再选择可安全复用的目录。 */
-    public static Installation install(Path worldFolder, ClientEnvironmentView environment, EnvironmentManifest manifest,
-                                       EnvironmentPreflightInfo info, Loaded loaded, String serverAddress) throws IOException {
+    record RenderFiles(EnvironmentManifest manifest, Map<String, Path> sources) { }
+
+    /** 预检和安装必须使用同一份清单，特别是玩家自己保留的纯客户端模组。 */
+    static RenderFiles renderFiles(ClientEnvironmentView environment, EnvironmentPreflightInfo info,
+                                   Loaded loaded) throws IOException {
         Map<String, Path> sources = new java.util.HashMap<>();
         Map<String, EnvironmentManifest.Entry> installedFiles = new java.util.TreeMap<>();
         java.util.Set<String> serverModIds = new java.util.HashSet<>();
-        for (var entry : manifest.files().entrySet()) {
+        for (var entry : environment.manifest().files().entrySet()) {
             String relative = entry.getKey();
             if (!EnvironmentRuntimeIdentity.isRuntimePath(relative, info.worldPath())) continue;
             // 世界数据包给 worker 的存档，渲染客户端不应凭配置目录自行打开服务端存档。
@@ -96,12 +97,17 @@ public final class ClientRuntimeProfile {
             installedFiles.put(name, new EnvironmentManifest.Entry(
                     Sha256.hexOfFile(local.getValue()), Files.size(local.getValue())));
         }
+        return new RenderFiles(new EnvironmentManifest(installedFiles), Map.copyOf(sources));
+    }
+
+    static Installation install(Path worldFolder, RenderFiles files,
+                                EnvironmentPreflightInfo info, String serverAddress) throws IOException {
         boolean canLaunch = supportsLaunch();
         String limitation = !canLaunch
                 ? "当前启动方式无法安全自动重启。请在启动器中复制当前 Fabric 1.20.4 配置，将游戏目录设为下方已安装目录，然后启动并连接原服务器。"
                 : "客户端将自动正常退出，再用此环境启动并连接原服务器；失败后可在游戏中手动重试。";
         Path directory = ClientRuntimeCache.install(worldFolder, FabricLoader.getInstance().getGameDir(),
-                info.runtimeHash(), canLaunch, new EnvironmentManifest(installedFiles), sources,
+                info.runtimeHash(), canLaunch, files.manifest(), files.sources(),
                 game -> "此目录已安装服务器要求的客户端模组和配置。\n游戏目录：" + game
                         + "\n服务器：" + serverAddress + "\n" + limitation
                         + "\n如在启动器手动启动，请添加 JVM 参数：\n-D" + DATA_ROOT_PROPERTY + "="

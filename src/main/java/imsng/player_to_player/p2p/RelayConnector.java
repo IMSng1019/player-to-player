@@ -6,11 +6,14 @@ import imsng.player_to_player.netproto.ControlClient;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
+import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 /**
  * 中转连接管理器（客户端侧，Phase 2）：维护到中转端（{@code RelayCore}）的
@@ -27,7 +30,7 @@ import java.util.UUID;
  *   <li>发 RELAY_REGISTER 登记本机 clientId（使本机可被对端经中转寻址）。</li>
  * </ol>
  * 线程模型：{@link #getOrConnect} 阻塞建连，只能在 io/后台线程调用；
- * 全部方法以类锁串行化（低频操作，不需要更细粒度）。
+ * 同一端点的预备与正式使用共享一次拨号。网络连接在锁外进行，避免阻塞退服与控制连接。
  */
 public final class RelayConnector {
 
@@ -39,6 +42,7 @@ public final class RelayConnector {
 
     /** 共享中转连接；null = 尚未建立。 */
     private static ControlClient client;
+    private static CompletableFuture<ControlConnection> pending;
 
     private RelayConnector() {
     }
@@ -50,13 +54,15 @@ public final class RelayConnector {
      * @param relayPort 中转端口；&le;0 表示中转不可用
      */
     public static synchronized void configure(String relayHost, int relayPort) {
-        host = relayHost == null ? "" : relayHost.trim();
+        String next = relayHost == null ? "" : relayHost.trim();
+        if (!next.equals(host) || relayPort != port) closeAll();
+        host = next;
         port = relayPort;
     }
 
     /** 中转是否已配置且可用。 */
     public static synchronized boolean available() {
-        return !host.isEmpty() && port > 0;
+        return !host.isEmpty() && port > 0 && port <= 65535;
     }
 
     /**
@@ -64,14 +70,25 @@ public final class RelayConnector {
      *
      * @throws IOException 未配置中转或建连失败
      */
-    public static synchronized ControlConnection getOrConnect() throws IOException {
-        if (host.isEmpty() || port <= 0) {
-            throw new IOException("中转端点未配置或不可用");
+    public static ControlConnection getOrConnect() throws IOException {
+        try {
+            return prepare().get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("中转连接等待被中断", interrupted);
+        } catch (ExecutionException failed) {
+            throw new IOException("中转连接失败", failed.getCause());
         }
+    }
+
+    /** 只建立共享 TCP 并注册身份。尚未收到中心指令时不创建会话，不发送游戏流量。 */
+    static synchronized CompletableFuture<ControlConnection> prepare() {
+        if (!available()) return CompletableFuture.failedFuture(new IOException("中转端点未配置或不可用"));
+        if (pending != null) return pending;
         if (client != null) {
             ControlConnection existing = client.connection();
             if (existing != null) {
-                return existing;
+                return CompletableFuture.completedFuture(existing);
             }
             // 旧连接已死：整体丢弃重建（ControlClient 的事件循环随 close 释放）
             client.close();
@@ -80,19 +97,46 @@ public final class RelayConnector {
         ControlClient cc = new ControlClient(host, port);
         // RELAY_FORWARD 入站分发器：每条连接只注册一次（HandlerRegistry 拒绝重复注册）
         RelayClient.registerDispatcher(cc);
-        ControlConnection conn = cc.connect();
-        // 登记本机 clientId：使对端发往本机的 RELAY_FORWARD 可被中转端寻址
         UUID selfId = NodeContext.get().clientId();
-        JsonObject reg = new JsonObject();
-        reg.addProperty("clientId", selfId.toString());
-        conn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
-        client = cc;
-        LOGGER.info("[P2P-DIAG] event=relay_connected client={}", selfId);
-        return conn;
+        var future = new CompletableFuture<ControlConnection>();
+        pending = future;
+        ThreadPools.startBlocking("relay-connect", () -> {
+            try {
+                ControlConnection conn = cc.connect();
+                synchronized (RelayConnector.class) {
+                    // 换服时旧拨号可能仍在 DNS/TCP 中，归来后只释放自己，不得重新登记旧身份。
+                    if (pending != future) {
+                        cc.close();
+                        return;
+                    }
+                    JsonObject reg = new JsonObject();
+                    reg.addProperty("clientId", selfId.toString());
+                    conn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
+                    client = cc;
+                    pending = null;
+                }
+                LOGGER.info("[P2P-DIAG] event=relay_connected client={}", selfId);
+                future.complete(conn);
+            } catch (Exception failure) {
+                cc.close();
+                synchronized (RelayConnector.class) {
+                    if (pending == future) pending = null;
+                }
+                future.completeExceptionally(failure);
+            }
+        });
+        return future;
     }
 
     /** 关闭共享中转连接（世界会话结束时调用；幂等）。 */
     public static synchronized void closeAll() {
+        host = "";
+        port = 0;
+        if (pending != null) {
+            var obsolete = pending;
+            pending = null;
+            obsolete.completeExceptionally(new IOException("中转会话已失效"));
+        }
         if (client != null) {
             client.close();
             client = null;

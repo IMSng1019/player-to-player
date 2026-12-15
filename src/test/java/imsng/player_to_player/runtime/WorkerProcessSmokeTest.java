@@ -63,6 +63,18 @@ class WorkerProcessSmokeTest {
     }
 
     @Test void startsDedicatedFabricWithServerOnlyModAndStopsThroughIpc() throws Exception {
+        exerciseWorker(false, false);
+    }
+
+    @Test void parkedWorkerCannotOpenTheWorldBeforePromotionAndIsReusedAfterwards() throws Exception {
+        exerciseWorker(true, false);
+    }
+
+    @Test void configurationChangedWhileParkedFallsBackToVerifiedColdLaunch() throws Exception {
+        exerciseWorker(true, true);
+    }
+
+    private void exerciseWorker(boolean warm, boolean invalidate) throws Exception {
         Path environment = temporary.resolve("environment");
         Files.createDirectories(environment.resolve("mods"));
         Files.createDirectories(environment.resolve("config"));
@@ -130,9 +142,29 @@ class WorkerProcessSmokeTest {
         WorkerProcess.setStoppedFlush(path -> CompletableFuture.completedFuture(null));
         var manifest = imsng.player_to_player.env.EnvironmentScanner.scan(environment, java.util.List.of());
         try {
+            var settings = Map.of("view-distance", "2", "simulation-distance", "2", "eula", "true");
+            if (warm) {
+                context.setClientRole(ClientRole.SECONDARY);
+                WorkerProcess.prewarm(folder, environment, "world", folder.resolve("data"), "world",
+                        remote, settings, manifest, manifest.globalHash());
+                Path console = folder.resolve("runtime/worker-console.log");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+                while (!Files.exists(console) || !Files.readString(console, StandardCharsets.ISO_8859_1)
+                        .contains("event=worker_parked")) {
+                    assertTrue(System.nanoTime() < deadline, "预热计算进程没有到达授权等待点");
+                    Thread.sleep(50);
+                }
+                assertFalse(WorkerProcess.isRunning());
+                assertFalse(Files.exists(folder.resolve("data/world")));
+                assertEquals(0, claims.get());
+                assertEquals(0, metadataAcks.get());
+                if (invalidate) Files.writeString(folder.resolve("runtime/primary/config/worker-fixture.txt"),
+                        "changed-before-activation");
+                context.setClientRole(ClientRole.PRIMARY);
+            }
             int port = WorkerProcess.start(folder, environment, "world", folder.resolve("data"),
                     "world", metadata.worldId(), context.groupId(), remote,
-                    Map.of("view-distance", "2", "simulation-distance", "2", "eula", "true"),
+                    settings,
                     manifest, manifest.globalHash());
             assertTrue(port > 0);
             assertTrue(WorkerProcess.isManagedWorld());
@@ -251,6 +283,13 @@ class WorkerProcessSmokeTest {
         String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
                 StandardCharsets.ISO_8859_1);
         assertTrue(console.contains("[P2P-DIAG] event=startup mode=worker"));
+        if (invalidate) {
+            assertFalse(console.contains("event=worker_unparked"));
+            assertEquals(2, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());
+        } else if (warm) {
+            assertTrue(console.contains("event=worker_unparked"));
+            assertEquals(1, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());
+        }
         assertTrue(console.contains("event=worker_init runtime="));
         assertTrue(console.contains("event=metadata_acked group=" + context.groupId()));
         assertTrue(console.contains("event=chunk_summary group=" + context.groupId() + " phase=detach"));

@@ -11,6 +11,23 @@ import static org.junit.jupiter.api.Assertions.*;
 class ClientRuntimeStartupTest {
     @TempDir Path directory;
 
+    @Test void removingStartupFilesCannotBeMistakenForWorkerOnlyChanges() throws Exception {
+        Path file = Files.writeString(directory.resolve("client.cfg"), "old");
+        var entry = new EnvironmentManifest.Entry(Sha256.hexOfFile(file), Files.size(file));
+        var installed = new EnvironmentManifest(Map.of("client.cfg", entry));
+        var startup = ClientRuntimeStartup.capture(directory, installed);
+        assertFalse(startup.matches(new EnvironmentManifest(Map.of()), "world"));
+        // 主端数据包和世界元数据不在渲染进程加载，变化时只需准备新的计算服。
+        assertTrue(startup.matches(new EnvironmentManifest(Map.of("client.cfg", entry,
+                "world/datapacks/a.zip", entry, "world/level.dat", entry)), "world"));
+    }
+
+    @Test void missingAtStartupCannotBeHiddenByRemovingFileFromNewManifest() throws Exception {
+        var installed = new EnvironmentManifest(Map.of("lost.cfg", new EnvironmentManifest.Entry("a".repeat(64), 4)));
+        assertFalse(ClientRuntimeStartup.capture(directory, installed)
+                .matches(new EnvironmentManifest(Map.of()), "world"));
+    }
+
     @Test void firstIsolatedLaunchNeedsStartupEvidenceEvenForAnEmptyEnvironment() {
         assertFalse(ClientRuntimeStartup.matches("a".repeat(64), new EnvironmentManifest(Map.of()), "world"));
     }

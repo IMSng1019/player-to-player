@@ -52,6 +52,14 @@ final class WorkerRuntimeLease implements AutoCloseable {
         Files.writeString(pid, Long.toString(process.pid()), StandardOpenOption.CREATE_NEW);
     }
 
+    /** 预热回退期间保留跨进程目录锁，只摘除已经退出的这一个子进程标记。 */
+    void clearExited(Process process) throws IOException {
+        RuntimeInstallation.requireNoLinks(pid);
+        if (process.isAlive() || !Files.readString(pid).equals(Long.toString(process.pid())))
+            throw new IOException("计算进程未退出或进程标记已变更");
+        Files.delete(pid);
+    }
+
     @Override public void close() throws IOException {
         try { Files.deleteIfExists(pid); }
         finally { channel.close(); }

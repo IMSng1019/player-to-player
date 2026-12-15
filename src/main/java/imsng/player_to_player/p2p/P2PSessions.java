@@ -19,10 +19,13 @@ import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -75,6 +78,13 @@ public final class P2PSessions {
     private static final Map<String, UUID> SESSION_PEERS = new ConcurrentHashMap<>();
     /** 取消的撮合号短期保留，迟到打洞/中转结果不得复活资源。 */
     private static final Map<String, Long> CANCELLED = new ConcurrentHashMap<>();
+    /** 中心已选择中转或会话被取消时，立即唤醒阻塞在 UDP receive 中的打洞任务。 */
+    private static final Map<String, DatagramSocket> PUNCHES = new ConcurrentHashMap<>();
+    /** 已收到中心决定但尚未连通中转时，同一撮合号的排队 UDP 任务不得再启动。 */
+    private static final Set<String> RELAY_CONNECTING = new java.util.HashSet<>();
+    /** 只在当前世界短期记住使用过中转的对端，不按 NAT 类型对所有玩家降级。 */
+    private static final Map<UUID, Long> RECENT_RELAY = new ConcurrentHashMap<>();
+    private static final long RECENT_NANOS = TimeUnit.MINUTES.toNanos(2);
     private static final java.util.concurrent.atomic.AtomicLong GENERATION =
             new java.util.concurrent.atomic.AtomicLong();
 
@@ -143,8 +153,12 @@ public final class P2PSessions {
             removeListener(listener);
             if (!transferred) {
                 if (sessionId != null) {
-                    CANCELLED.put(sessionId, System.nanoTime());
-                    P2PTransport transport = remove(sessionId);
+                    P2PTransport transport;
+                    synchronized (P2PSessions.class) {
+                        CANCELLED.put(sessionId, System.nanoTime());
+                        stopPunch(sessionId);
+                        transport = remove(sessionId);
+                    }
                     if (transport != null) transport.close();
                 }
                 pending.cancel();
@@ -166,9 +180,16 @@ public final class P2PSessions {
      * @param serverConn 与服务端/中转端的控制连接（P2P_RESULT 与指纹上报从这里发出）
      */
     public static void register(HandlerRegistry reg, ControlConnection serverConn) {
-        reg.on(MessageType.P2P_ENDPOINT_EXCHANGE, (conn, msg) -> handleEndpointExchange(serverConn, msg));
-        reg.on(MessageType.P2P_USE_RELAY, (conn, msg) -> handleUseRelay(msg));
-        reg.on(MessageType.P2P_KEY_REQUEST, (conn, msg) -> reportOwnFingerprint(serverConn));
+        long generation = GENERATION.get();
+        reg.on(MessageType.P2P_ENDPOINT_EXCHANGE, (conn, msg) -> {
+            if (generation == GENERATION.get()) handleEndpointExchange(serverConn, msg, generation);
+        });
+        reg.on(MessageType.P2P_USE_RELAY, (conn, msg) -> {
+            if (generation == GENERATION.get()) handleUseRelay(msg, generation);
+        });
+        reg.on(MessageType.P2P_KEY_REQUEST, (conn, msg) -> {
+            if (generation == GENERATION.get()) reportOwnFingerprint(serverConn);
+        });
         reportOwnFingerprint(serverConn);
     }
 
@@ -226,8 +247,11 @@ public final class P2PSessions {
      * 与其他路径（get 顺手清理、put 替换旧值、RelayClient 断连自摘）重复关闭安全；
      * ConcurrentHashMap 迭代期间容忍并发移除（RelayClient.close 会自摘出表）。
      */
-    public static void closeAll() {
+    public static synchronized void closeAll() {
         GENERATION.incrementAndGet();
+        PUNCHES.keySet().forEach(P2PSessions::stopPunch);
+        RELAY_CONNECTING.clear();
+        RECENT_RELAY.clear();
         int count = 0;
         for (Map.Entry<String, P2PTransport> entry : SESSIONS.entrySet()) {
             try {
@@ -278,7 +302,7 @@ public final class P2PSessions {
      * 处理 P2P_ENDPOINT_EXCHANGE（Netty 事件循环线程 —— 只做解析与预判，
      * 打洞阻塞逻辑丢给 IO 线程）。
      */
-    private static void handleEndpointExchange(ControlConnection serverConn, ControlMessage msg) {
+    private static void handleEndpointExchange(ControlConnection serverConn, ControlMessage msg, long generation) {
         JsonObject json = msg.json();
         String sessionId = JsonUtil.getString(json, "sessionId", "");
         String peerIp = JsonUtil.getString(json, "ip", "");
@@ -326,38 +350,89 @@ public final class P2PSessions {
 
         // 打洞是阻塞流程（最长约 5 秒），转入 IO 线程执行
         final NatType peerNatFinal = peerNat;
-        long generation = GENERATION.get();
+        boolean coordinated = peerClientId != null && JsonUtil.getBoolean(json, "relayPreparation", false);
         long started = System.nanoTime();
         ThreadPools.io().execute(() -> {
-            boolean success = false;
             DatagramSocket socket = null;
             try {
                 InetSocketAddress peerEndpoint =
                         new InetSocketAddress(InetAddress.getByName(peerIp), peerPort);
-                socket = obtainSocket(localNat);
+                synchronized (P2PSessions.class) {
+                    if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
+                            || PUNCHES.containsKey(sessionId) || SESSIONS.containsKey(sessionId)
+                            || RELAY_CONNECTING.contains(sessionId)) return;
+                    socket = obtainSocket(localNat);
+                    PUNCHES.put(sessionId, socket);
+                }
+                AtomicBoolean peerSeen = new AtomicBoolean();
+                if (coordinated) prepareRelay(serverConn, sessionId, peerClientId, peerSeen, socket);
                 // 复用本会话密钥对：保证 KEY 包里发出的公钥与已上报给服务端的指纹同源
                 P2PChannel channel = HolePuncher.punch(socket, peerEndpoint, sessionId, initiator,
-                        sessionKeyPair(), peerFingerprint);
-                if (generation != GENERATION.get()) {
-                    channel.close();
-                    return;
+                        sessionKeyPair(), peerFingerprint, () -> peerSeen.set(true));
+                if (coordinated) {
+                    // 两端都曾预备时，打洞最后一包可能与中心的中转决定交叉。
+                    // 等待中心确认再交付 UDP，不让两条通道先后触发同一登录/合并。
+                    serverConn.request(result(sessionId, true)).whenComplete((reply, failure) -> {
+                        boolean direct = failure == null && reply != null && reply.type() == MessageType.P2P_RESULT
+                                && JsonUtil.getBoolean(reply.json(), "direct", false);
+                        finishPunch(sessionId, peerClientId, channel, initiator, generation, direct);
+                    });
+                } else {
+                    finishPunch(sessionId, peerClientId, channel, initiator, generation, true);
+                    reportResult(serverConn, sessionId, true);
                 }
-                put(sessionId, channel); // 通道已接管 socket 所有权
-                success = true;
-                // 会话就绪通知：组宿主/加入器/合并端据此启动隧道或预同步（Phase 2/3）
-                fireSessionReady(sessionId, peerClientId, channel, initiator);
             } catch (Exception e) {
+                if (socket != null) {
+                    socket.close();
+                    if (!PUNCHES.remove(sessionId, socket)) return;
+                }
+                if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)) return;
                 // 打洞超时/密钥协商失败等：失败属打洞常态（对端 NAT 严格），info 级即可
                 LOGGER.info("[P2P-DIAG] event=punch_failed session={} peer={} local_nat={} peer_nat={} elapsed_ms={} error={}",
                         parseUuid(sessionId), peerClientId, localType, peerNatFinal,
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), e.getClass().getSimpleName());
-            } finally {
-                if (!success && socket != null) {
-                    socket.close(); // 失败路径回收 socket；成功后归通道管理
-                }
+                reportResult(serverConn, sessionId, false);
             }
-            reportResult(serverConn, sessionId, success);
         });
+    }
+
+    private static void stopPunch(String id) {
+        DatagramSocket socket = PUNCHES.remove(id);
+        if (socket != null) socket.close();
+    }
+
+    /** 与 closeAll 串行发布，监听器则在锁外通知。 */
+    private static void finishPunch(String id, UUID peer, P2PChannel channel,
+                                    boolean initiator, long generation, boolean direct) {
+        synchronized (P2PSessions.class) {
+            if (generation != GENERATION.get() || PUNCHES.remove(id) == null || !direct || !channel.isOpen()) {
+                channel.close();
+                return;
+            }
+            if (peer != null) RECENT_RELAY.remove(peer);
+            put(id, channel);
+        }
+        fireSessionReady(id, peer, channel, initiator);
+    }
+
+    /** 直连先独享一个重发窗口。预备任务不占用打洞 IO 线程，失败仍走完整 5 秒探测。
+     * 新对端等四次探测（约 0/200/600/1400ms）；近期转过中转的等三次。 */
+    private static void prepareRelay(ControlConnection server, String id, UUID peer,
+                                     AtomicBoolean peerSeen, DatagramSocket socket) {
+        long now = System.nanoTime();
+        RECENT_RELAY.entrySet().removeIf(entry -> now - entry.getValue() > RECENT_NANOS);
+        long delay = RECENT_RELAY.containsKey(peer) ? 750 : 1_600;
+        ThreadPools.scheduler().schedule(() -> {
+            if (PUNCHES.get(id) != socket || peerSeen.get() || !server.isOpen()) return;
+            var prepared = RelayConnector.prepare();
+            ThreadPools.scheduler().schedule(() -> prepared.thenAccept(connection -> {
+                if (!connection.isOpen() || !server.isOpen() || peerSeen.get() || PUNCHES.get(id) != socket) return;
+                ControlMessage offer = result(id, false);
+                offer.json().addProperty("relayPrepared", true);
+                server.send(offer);
+                LOGGER.info("[P2P-DIAG] event=relay_prepared session={} probe_ms={}", parseUuid(id), delay);
+            }), delay - 250, TimeUnit.MILLISECONDS);
+        }, 250, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -391,8 +466,7 @@ public final class P2PSessions {
      * relayAddress 空串 = 服务端兼任中转（RelayConnector 已在 WorldSession
      * 握手后按 HELLO_ACK 配置好端点，这里的字段仅作覆盖）。
      */
-    private static void handleUseRelay(ControlMessage msg) {
-        long generation = GENERATION.get();
+    private static void handleUseRelay(ControlMessage msg, long generation) {
         JsonObject json = msg.json();
         String sessionId = JsonUtil.getString(json, "sessionId", "");
         UUID peerClientId = parseUuid(JsonUtil.getString(json, "peerClientId", ""));
@@ -404,31 +478,39 @@ public final class P2PSessions {
         }
         String relayAddress = JsonUtil.getString(json, "relayAddress", "");
         int relayPort = JsonUtil.getInt(json, "relayPort", 0);
-        if (!relayAddress.isEmpty() && relayPort > 0 && relayPort <= 0xFFFF) {
-            RelayConnector.configure(relayAddress, relayPort); // 服务端指示的端点优先
-        }
         long started = System.nanoTime();
-        ThreadPools.io().execute(() -> {
-            try {
-                ControlConnection relayConn = RelayConnector.getOrConnect();
-                UUID selfId = NodeContext.get().clientId();
-                RelayClient transport = new RelayClient(relayConn, selfId, peerClientId, sessionId);
-                if (generation != GENERATION.get()) {
-                    transport.close();
-                    return;
-                }
-                put(sessionId, transport);
-                fireSessionReady(sessionId, peerClientId, transport, initiator);
-                if (transport.isOpen()) {
-                    LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} elapsed_ms={}",
-                            transport.diagnosticSession(), peerClientId, initiator,
-                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-                }
-            } catch (Exception e) {
-                LOGGER.warn("[P2P-DIAG] event=relay_failed session={} peer={} elapsed_ms={} error={}",
-                        parseUuid(sessionId), peerClientId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
-                        e.getClass().getSimpleName());
+        CompletableFuture<ControlConnection> ready;
+        synchronized (P2PSessions.class) {
+            if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
+                    || SESSIONS.get(sessionId) instanceof RelayClient || !RELAY_CONNECTING.add(sessionId)) return;
+            stopPunch(sessionId);
+            if (!relayAddress.isEmpty() && relayPort > 0 && relayPort <= 0xFFFF) {
+                RelayConnector.configure(relayAddress, relayPort);
             }
+            ready = RelayConnector.prepare();
+        }
+        ready.thenAccept(relayConn -> {
+            RelayClient transport;
+            synchronized (P2PSessions.class) {
+                RELAY_CONNECTING.remove(sessionId);
+                if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId) || !relayConn.isOpen()) return;
+                UUID selfId = NodeContext.get().clientId();
+                transport = new RelayClient(relayConn, selfId, peerClientId, sessionId);
+                RECENT_RELAY.put(peerClientId, System.nanoTime());
+                put(sessionId, transport);
+            }
+            fireSessionReady(sessionId, peerClientId, transport, initiator);
+            if (transport.isOpen()) {
+                LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} elapsed_ms={}",
+                        transport.diagnosticSession(), peerClientId, initiator,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            }
+        }).exceptionally(e -> {
+            synchronized (P2PSessions.class) { RELAY_CONNECTING.remove(sessionId); }
+            LOGGER.warn("[P2P-DIAG] event=relay_failed session={} peer={} elapsed_ms={} error={}",
+                    parseUuid(sessionId), peerClientId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                    e.getClass().getSimpleName());
+            return null;
         });
     }
 
@@ -477,6 +559,7 @@ public final class P2PSessions {
         UUID selfId = NodeContext.get().clientId();
         json.addProperty("clientId", selfId != null ? selfId.toString() : "");
         json.addProperty("fingerprint", fingerprint);
+        json.addProperty("relayPreparation", true);
         try {
             serverConn.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, json));
             LOGGER.debug("已上报 P2P 公钥指纹");
@@ -497,13 +580,17 @@ public final class P2PSessions {
         }
     }
 
-    /** 回报打洞结果（P2P_RESULT），服务端据此决定是否启用中转降级。 */
-    private static void reportResult(ControlConnection serverConn, String sessionId, boolean success) {
+    private static ControlMessage result(String sessionId, boolean success) {
         JsonObject json = new JsonObject();
         json.addProperty("sessionId", sessionId);
         json.addProperty("success", success);
+        return ControlMessage.of(MessageType.P2P_RESULT, json);
+    }
+
+    /** 回报打洞结果（P2P_RESULT），服务端据此决定是否启用中转降级。 */
+    private static void reportResult(ControlConnection serverConn, String sessionId, boolean success) {
         try {
-            serverConn.send(ControlMessage.of(MessageType.P2P_RESULT, json));
+            serverConn.send(result(sessionId, success));
         } catch (Exception e) {
             LOGGER.warn("会话 {} P2P_RESULT 回报失败", sessionId, e);
         }

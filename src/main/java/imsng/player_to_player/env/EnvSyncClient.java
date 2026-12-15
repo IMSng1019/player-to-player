@@ -5,6 +5,7 @@ import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
+import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.util.ThreadPools;
@@ -16,7 +17,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -61,6 +62,11 @@ public final class EnvSyncClient {
 
     /** 等待单次请求应答的兜底超时：略大于协议层请求超时，理论不会先于它触发。 */
     private static final long AWAIT_MILLIS = 20_000;
+
+    /** 每次下载至多 8 个在途请求；按实际块长收缩窗口，小文件首块也计入总数。 */
+    private static final int MAX_IN_FLIGHT = 8;
+    private static final int SMALL_FILE_BYTES = 1024 * 1024;
+    private static final int PREFETCH_BYTES = MAX_IN_FLIGHT * SMALL_FILE_BYTES;
 
     private final ControlConnection conn;
     private final EnvironmentPathPolicy pathPolicy;
@@ -254,22 +260,58 @@ public final class EnvSyncClient {
     /** 空暂存目录只装入清单内容；按哈希复用旧目录及另一角色已完成的暂存文件。 */
     private void prepare(Path staging, ManifestSnapshot snapshot, EnvironmentContentReuse reuse,
                          BooleanSupplier stillCurrent) throws IOException {
-        int reused = 0;
         int downloaded = 0;
-        for (var file : snapshot.manifest().files().entrySet()) {
-            EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
-            if (reuse.copyTo(staging, file.getKey(), file.getValue())) {
-                reused++;
-            } else {
-                downloadWithRetry(staging, snapshot.snapshotId(), file.getKey(), file.getValue(), stillCurrent);
-                downloaded++;
+        int extracted = 0;
+        // 清单按路径排序，.fabric/server/ 必然先于 libraries/ 和 versions/。
+        // 窗口只保存控制层 future；写盘、校验及复用索引均由当前驱动线程独占，
+        // 不在有界 IO 池里再启动阻塞任务等待同池任务结束。
+        var pending = new ArrayDeque<PendingFile>();
+        try (var bundles = new EnvironmentBundledFiles()) {
+            for (var file : snapshot.manifest().files().entrySet()) {
+                EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
+                String path = file.getKey();
+                var entry = file.getValue();
+                boolean bundle = EnvironmentBundledFiles.candidate(path);
+                // 同一摘要只下载一份。大文件独占窗口，避免每个文件各自开一组大分块。
+                boolean exclusive = bundle || entry.size() > SMALL_FILE_BYTES;
+                while (!pending.isEmpty() && (exclusive || pending.size() >= MAX_IN_FLIGHT
+                        || pending.stream().anyMatch(active -> active.entry().equals(entry)))) {
+                    finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+                }
+                if (reuse.copyTo(staging, path, entry)) {
+                    reuse.remember(staging, path, entry);
+                } else if (bundles.copyTo(staging, path, entry, stillCurrent)) {
+                    reuse.remember(staging, path, entry);
+                    extracted++;
+                } else {
+                    var first = requestChunk(snapshot.snapshotId(), path, 0, stillCurrent);
+                    pending.addLast(new PendingFile(path, entry, first));
+                    downloaded++;
+                    if (exclusive) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+                }
+                if (bundle) bundles.register(staging, path);
             }
-            reuse.remember(staging, file.getKey(), file.getValue());
+            while (!pending.isEmpty()) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+        } finally {
+            pending.forEach(file -> file.first().cancel(false));
         }
         EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
         EnvironmentDirectoryTransaction.verify(staging, snapshot.manifest());
-        LOGGER.info("环境暂存校验完成: snapshot={} 文件={} 下载={} 复用={}",
-                snapshot.snapshotId(), snapshot.manifest().files().size(), downloaded, reused);
+        int count = snapshot.manifest().files().size();
+        LOGGER.info("环境暂存校验完成: snapshot={} 文件={} 下载={} 复用={} 包内提取={}",
+                snapshot.snapshotId(), count, downloaded, count - downloaded - extracted, extracted);
+    }
+
+    private record PendingFile(String path, EnvironmentManifest.Entry entry, CompletableFuture<ControlMessage> first) { }
+
+    private CompletableFuture<ControlMessage> requestChunk(String snapshotId, String path, long offset,
+                                                            BooleanSupplier current) {
+        EnvironmentDirectoryTransaction.requireCurrent(current);
+        JsonObject req = new JsonObject();
+        req.addProperty("snapshotId", snapshotId);
+        req.addProperty("path", path);
+        req.addProperty("offset", offset);
+        return conn.request(ControlMessage.of(MessageType.ENV_FILE_REQUEST, req));
     }
 
     /** 清单与其版本号绑定，不能在文件下载过程中改用其他清单的 snapshotId。 */
@@ -317,23 +359,25 @@ public final class EnvSyncClient {
     }
 
 
-    /** 下载单文件（哈希不匹配重试 {@value #HASH_RETRY} 次，仍失败抛异常终止整次同步）。 */
-    private void downloadWithRetry(Path envDir, String snapshotId, String path,
-                                   EnvironmentManifest.Entry entry, BooleanSupplier stillCurrent) throws IOException {
-        IOException lastFailure = null;
-        for (int attempt = 0; attempt <= HASH_RETRY; attempt++) {
+    /** 传输或校验失败时整文件重试一次，第二次逐块请求以兼容中途改变分块大小的服务端。 */
+    private void finishFirst(ArrayDeque<PendingFile> pending, Path staging, String snapshotId,
+                             EnvironmentContentReuse reuse, BooleanSupplier current) throws IOException {
+        PendingFile file = pending.getFirst();
+        for (int attempt = 0; ; attempt++) {
             try {
-                downloadOne(envDir, snapshotId, path, entry, stillCurrent);
+                var first = attempt == 0 ? file.first() : requestChunk(snapshotId, file.path(), 0, current);
+                int capacity = attempt == 0 ? MAX_IN_FLIGHT - pending.size() + 1 : 1;
+                downloadOne(staging, snapshotId, file.path(), file.entry(), current, first, capacity);
+                reuse.remember(staging, file.path(), file.entry());
+                pending.removeFirst();
                 return;
             } catch (SnapshotNotFoundException e) {
                 throw e; // 快照级失败必须重拉清单，不能在旧 ID 上重复文件请求
             } catch (IOException e) {
-                lastFailure = e;
-                LOGGER.warn("环境文件下载失败 (第 {} 次): {} — {}",
-                        attempt + 1, path, e.getMessage());
+                if (attempt >= HASH_RETRY) throw new IOException("环境文件重试后仍下载失败: " + file.path(), e);
+                LOGGER.warn("环境文件下载失败 (第 {} 次): {} — {}", attempt + 1, file.path(), e.getMessage());
             }
         }
-        throw new IOException("环境文件重试后仍下载失败: " + path, lastFailure);
     }
 
     /**
@@ -342,7 +386,8 @@ public final class EnvSyncClient {
      * 拒绝意外残留，不能依赖源扫描器对 .tmp 的忽略策略来隐藏不完整下载。
      */
     private void downloadOne(Path envDir, String snapshotId, String path,
-                             EnvironmentManifest.Entry entry, BooleanSupplier stillCurrent) throws IOException {
+                             EnvironmentManifest.Entry entry, BooleanSupplier current,
+                             CompletableFuture<ControlMessage> first, int capacity) throws IOException {
         // 清单来自网络（服务端数据也按不可信处理）：防目录穿越，落点必须在环境目录内
         Path dest = EnvironmentContentReuse.resolveDestination(envDir, path);
         Files.createDirectories(dest.getParent());
@@ -350,59 +395,8 @@ public final class EnvSyncClient {
         Path tmp = Files.createTempFile(dest.getParent(), ".p2pdl-", ".tmp");
 
         try {
-            try (OutputStream out = Files.newOutputStream(tmp,
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE)) {
-                long offset = 0;
-                boolean last = false;
-                while (!last) {
-                    // 快速退服/重连时尽早释放同世界下载锁，取消后不再发起下一分块请求。
-                    EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
-                    JsonObject req = new JsonObject();
-                    req.addProperty("snapshotId", snapshotId);
-                    req.addProperty("path", path);
-                    req.addProperty("offset", offset);
-                    ControlMessage reply = await(
-                            conn.request(ControlMessage.of(MessageType.ENV_FILE_REQUEST, req)));
-                    if (reply.type() == MessageType.ERROR
-                            && "snapshot_not_found".equals(
-                            JsonUtil.getString(reply.json(), "code", ""))) {
-                        throw new SnapshotNotFoundException(
-                                JsonUtil.getString(reply.json(), "message", "快照已过期"));
-                    }
-                    requireType(reply, MessageType.ENV_FILE_DATA);
-
-                    // 防御性核对应答归属：无状态分块协议下服务端按请求回显 path/offset，
-                    // 不一致说明服务端实现异常或数据被篡改
-                    String replySnapshotId = JsonUtil.getString(
-                            reply.json(), "snapshotId", "");
-                    String replyPath = JsonUtil.getString(reply.json(), "path", "");
-                    long replyOffset = JsonUtil.getLong(reply.json(), "offset", -1L);
-                    long replyTotal = JsonUtil.getLong(reply.json(), "total", -1L);
-                    if (!snapshotId.equals(replySnapshotId)
-                            || !path.equals(replyPath) || replyOffset != offset
-                            || replyTotal != entry.size()) {
-                        throw new IOException("ENV_FILE_DATA 应答与请求不匹配: "
-                                + replySnapshotId + ":" + replyPath + "@" + replyOffset
-                                + " 期望 " + snapshotId + ":" + path + "@" + offset);
-                    }
-                    byte[] chunk = reply.binary();
-                    last = JsonUtil.getBoolean(reply.json(), "last", false);
-                    if (chunk.length == 0 && !last) {
-                        // 零字节且非末块 → 死循环风险，直接判协议错误
-                        throw new IOException("服务端返回空数据块且未标记 last: " + path);
-                    }
-                    out.write(chunk);
-                    offset += chunk.length;
-                    if (offset > entry.size()) {
-                        // 实际字节数超过清单声称大小：数据异常，及早失败省流量
-                        throw new IOException("下载字节数超过清单大小: " + path);
-                    }
-                }
-                if (offset != entry.size()) {
-                    throw new IOException("下载字节数与清单大小不一致: " + path
-                            + " 实际=" + offset + " 期望=" + entry.size());
-                }
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                transfer(snapshotId, path, entry.size(), out, current, first, capacity);
             }
 
             // ---- SHA-256 校验后原子就位 ----
@@ -423,13 +417,86 @@ public final class EnvSyncClient {
         }
     }
 
+    /** 同一连接共享下行带宽，窗口内各块可能排队。按首块耗时预留半个协议超时用于抖动。 */
+    static int prefetchSlots(int stride, long firstMillis) {
+        long slotsByTime = Protocol.REQUEST_TIMEOUT_MILLIS / 2 / Math.max(1, firstMillis);
+        int slotsBySize = Math.min(MAX_IN_FLIGHT, PREFETCH_BYTES / stride);
+        return Math.max(1, (int) Math.min(slotsByTime, slotsBySize));
+    }
+
+    /**
+     * 首个非末块反映服务端的实际块长，不依赖本机设置。按连续 offset 提前发请求，
+     * 即使服务端乱序返回，也始终按发送顺序写入，且逐块核对快照、路径、偏移、总长、末块。
+     * 分块超过预取预算时仅允许单块在途，保留对旧服自定义大分块的支持。
+     */
+    private void transfer(String snapshotId, String path, long total, OutputStream out, BooleanSupplier current,
+                          CompletableFuture<ControlMessage> first, int capacity) throws IOException {
+        var chunks = new ArrayDeque<CompletableFuture<ControlMessage>>();
+        chunks.add(first);
+        long written = 0;
+        long requested = 0;
+        int stride = 0;
+        long start = System.nanoTime();
+        try {
+            while (!chunks.isEmpty()) {
+                ControlMessage reply = await(chunks.getFirst(), current);
+                chunks.removeFirst();
+                requireType(reply, MessageType.ENV_FILE_DATA);
+                var json = reply.json();
+                if (!snapshotId.equals(JsonUtil.getString(json, "snapshotId", ""))
+                        || !path.equals(JsonUtil.getString(json, "path", ""))
+                        || written != JsonUtil.getLong(json, "offset", -1L)
+                        || total != JsonUtil.getLong(json, "total", -1L)) {
+                    throw new IOException("ENV_FILE_DATA 应答与请求不匹配: " + path + "@" + written);
+                }
+                byte[] chunk = reply.binary();
+                long remaining = total - written;
+                boolean last = JsonUtil.getBoolean(json, "last", false);
+                if (chunk.length > remaining || (chunk.length == 0 && !last)
+                        || last != (chunk.length == remaining)
+                        || (capacity > 1 && stride != 0 && chunk.length != Math.min(remaining, stride))) {
+                    throw new IOException("环境文件分块长度或结束标记不匹配: " + path + "@" + written);
+                }
+                out.write(chunk);
+                written += chunk.length;
+                if (last) return;
+                if (stride == 0 || capacity == 1) {
+                    stride = chunk.length;
+                    requested = written;
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    capacity = Math.min(capacity, prefetchSlots(stride, elapsed));
+                }
+                while (requested < total && chunks.size() < capacity) {
+                    chunks.addLast(requestChunk(snapshotId, path, requested, current));
+                    requested += Math.min(total - requested, stride);
+                }
+            }
+        } finally {
+            chunks.forEach(future -> future.cancel(false));
+        }
+    }
+
     // ------------------------------------------------------------ 工具
 
     /** 在 io 线程上阻塞等待请求应答，把各种失败统一包装为 IOException。 */
     private static ControlMessage await(CompletableFuture<ControlMessage> future)
             throws IOException {
+        return await(future, () -> true);
+    }
+
+    /** 轮询取消票据，网络静默时也可及时释放世界下载锁。 */
+    private static ControlMessage await(CompletableFuture<ControlMessage> future, BooleanSupplier current)
+            throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AWAIT_MILLIS);
         try {
-            return future.get(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+            while (true) {
+                EnvironmentDirectoryTransaction.requireCurrent(current);
+                try {
+                    return future.get(100, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException waiting) {
+                    if (System.nanoTime() >= deadline) throw waiting;
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("同步被中断", e);

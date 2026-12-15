@@ -17,16 +17,26 @@ public final class WorkerEnvironmentProof {
     private WorkerEnvironmentProof() { }
     public static void verifyInstalled(Path runtimeRoot, Path saveWorld, String worldPath,
                                        EnvironmentManifest manifest) throws IOException {
+        verify(runtimeRoot, java.util.Objects.requireNonNull(saveWorld), worldPath, manifest);
+    }
+
+    /** 预热阶段只验证将要执行的文件。存档在晋升后按权威代次准备，届时再校验完整副本。 */
+    static void verifyRuntime(Path runtimeRoot, String worldPath, EnvironmentManifest manifest) throws IOException {
+        verify(runtimeRoot, null, worldPath, manifest);
+    }
+
+    private static void verify(Path runtimeRoot, Path saveWorld, String worldPath,
+                               EnvironmentManifest manifest) throws IOException {
         if (manifest == null) throw new IOException("缺少冻结环境清单，拒绝启动计算进程");
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         Path runtime = runtimeRoot.toAbsolutePath().normalize();
-        Path world = saveWorld.toAbsolutePath().normalize();
+        Path world = saveWorld == null ? null : saveWorld.toAbsolutePath().normalize();
         for (var entry : manifest.files().entrySet()) {
             String relative = entry.getKey();
             if (LOCAL_SETTINGS.contains(relative)) continue;
             Path root = runtime;
             if (relative.startsWith(prefix)) {
-                if (!EnvironmentRuntimeIdentity.isRuntimePath(relative, worldPath)) continue;
+                if (world == null || !EnvironmentRuntimeIdentity.isRuntimePath(relative, worldPath)) continue;
                 relative = relative.substring(prefix.length()); root = world;
             }
             Path file = root.resolve(relative).normalize();

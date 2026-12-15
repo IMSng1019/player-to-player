@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -304,42 +305,66 @@ public final class ChunkRegistry {
 
     /** 旧主排队中的申请必须在占用写锁内复核资格，否则合并可插在检查与授权之间。 */
     public ClaimResult tryClaim(ChunkKey key, UUID groupId, BooleanSupplier authorized) {
+        return tryClaimBatch(groupId, Map.of(key, authorized)).get(key);
+    }
+
+    /**
+     * 同一次会话内的一组申请共用一次 WAL 刷盘。每格都按入队时取得的组代次独立检查，
+     * 保留真实冲突、预约、冻结和重试的原有语义。所有待发布格只可能属于同一个组，
+     * 彼此不会触发异组四邻冲突，因此可推迟到整批耐久后再修改可被无锁读到的 claims。
+     */
+    Map<ChunkKey, ClaimResult> tryClaimBatch(UUID groupId, Map<ChunkKey, BooleanSupplier> requests) {
+        Map<ChunkKey, ClaimResult> results = new HashMap<>();
+        Set<ChunkKey> additions = new LinkedHashSet<>();
+        List<ChunkKey> granted = new ArrayList<>();
         synchronized (claimLock) {
-            if (!authorized.getAsBoolean() || exitFrozenGroups.contains(groupId)) {
-                return ClaimResult.rejected(key, groupId);
-            }
-            if (requestIdleStopLocked()) return ClaimResult.retryAfterIdle();
-            if (!deniedClaims.isEmpty()) deniedClaims.remove(new Demand(groupId, key));
-            ClaimResult blocked = checkClaimLocked(key, groupId);
-            if (blocked != null) {
-                if (blocked.mergeable() && key.dimension().length() <= MergeContact.MAX_KEY_LENGTH) {
-                    if (deniedClaims.size() >= MAX_DENIALS) {
-                        deniedClaims.remove(deniedClaims.keySet().iterator().next());
-                    }
-                    deniedClaims.put(new Demand(groupId, key), new Denial(blocked.blockingChunk(),
-                            claims.get(blocked.blockingChunk()), authorized, System.nanoTime()));
-                }
-                return blocked;
-            }
-            // 区块一旦重新分配，上一任的退出快照就不能再覆盖此后的存档。先耐久
-            // 作废旧凭证，避免“重新分配 → 正常释放 → 旧主恢复”绕过当前 owner 校验。
-            Set<UUID> previousOwners = recoveryGroups.get(key);
-            if (previousOwners != null) {
-                for (UUID previous : Set.copyOf(previousOwners)) {
-                    discardDisconnectRecoveryDurably(previous);
+            for (var request : requests.entrySet()) {
+                ChunkKey key = request.getKey();
+                ClaimResult blocked = checkRequestLocked(key, groupId, request.getValue());
+                if (blocked != null) {
+                    results.put(key, blocked);
+                } else {
+                    granted.add(key);
+                    if (!claims.containsKey(key)) additions.add(key);
                 }
             }
-            // 重试只确认现有占用。ClaimInfo 的对象身份同时是合并接触与暂存快照的授权代次，
-            // 刷新时间会让未发生卸载的区块误判为换主。只有真正的新占用才写 WAL 并换代；
-            // 重试仍经过上面的组权限、冻结与四邻检查，并在锁外重新探测数据是否就绪。
-            if (!claims.containsKey(key)) {
-                journal.appendPut(key, groupId);
-                claims.put(key, new ClaimInfo(groupId, System.currentTimeMillis()));
+            if (!additions.isEmpty()) {
+                journal.appendPuts(additions, groupId);
+                long now = System.currentTimeMillis();
+                for (ChunkKey key : additions) claims.put(key, new ClaimInfo(groupId, now));
                 markDirtyLocked();
             }
         }
-        // hasServerData 是磁盘探测，放锁外做（不占 claimLock，避免拖慢并发申请）
-        return ClaimResult.grantedResult(probe != null && probe.hasServerData(key));
+        // 不在注册表锁内访问 MCA。重试沿用原 ClaimInfo 代次，但仍须重新查看地形基线。
+        Set<ChunkKey> existing = probe == null ? Set.of() : probe.withServerData(granted);
+        for (ChunkKey key : granted) results.put(key, ClaimResult.grantedResult(existing.contains(key)));
+        return results;
+    }
+
+    /** 在 claimLock 内执行逐格校验。只有真实冲突保留用于预连接的证据。 */
+    private ClaimResult checkRequestLocked(ChunkKey key, UUID groupId, BooleanSupplier authorized) {
+        if (!authorized.getAsBoolean() || exitFrozenGroups.contains(groupId)) {
+            return ClaimResult.rejected(key, groupId);
+        }
+        if (requestIdleStopLocked()) return ClaimResult.retryAfterIdle();
+        if (!deniedClaims.isEmpty()) deniedClaims.remove(new Demand(groupId, key));
+        ClaimResult blocked = checkClaimLocked(key, groupId);
+        if (blocked != null) {
+            if (blocked.mergeable() && key.dimension().length() <= MergeContact.MAX_KEY_LENGTH) {
+                if (deniedClaims.size() >= MAX_DENIALS) {
+                    deniedClaims.remove(deniedClaims.keySet().iterator().next());
+                }
+                deniedClaims.put(new Demand(groupId, key), new Denial(blocked.blockingChunk(),
+                        claims.get(blocked.blockingChunk()), authorized, System.nanoTime()));
+            }
+            return blocked;
+        }
+        // 重新分配之前必须先耐久作废旧凭证，防止上一任恢复时覆盖后续的区块修改。
+        Set<UUID> previousOwners = recoveryGroups.get(key);
+        if (previousOwners != null) {
+            for (UUID previous : Set.copyOf(previousOwners)) discardDisconnectRecoveryDurably(previous);
+        }
+        return null;
     }
 
     /** 旧 grant ACK 可能丢失，源端需幂等确认仍持有的占用后才能提交取消释放。
