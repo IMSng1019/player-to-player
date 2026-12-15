@@ -44,6 +44,35 @@ class ExitTransactionHandlersTest {
             new ChunkKey("minecraft:overworld", -6, 0);
 
     @Test
+    void exitStatusDistinguishesAbandonedTransactionsOnlyForTheirOwner() throws Exception {
+        ExitTransactionLedger ledger = new ExitTransactionLedger(new InMemoryPersistence());
+        ExitTransactionHandlers handlers = new ExitTransactionHandlers(
+                ledger, (peer, requested) -> requested, ignored -> { }, (player, data) -> true,
+                new NoopChunkSink(), ignored -> { }, Runnable::run);
+        FakeRegistry registry = new FakeRegistry();
+        handlers.register(registry);
+        FakeConnection owner = new FakeConnection(CLIENT_ID);
+        ControlMessage query = ControlMessage.of(MessageType.EXIT_STATUS, manifest().toJson());
+        assertTrue(ledger.begin(CLIENT_ID, manifest()).accepted());
+        registry.handle(owner, query);
+        assertTrue(owner.last().json().has("abandoned"));
+        assertFalse(owner.last().json().get("abandoned").getAsBoolean());
+        assertTrue(ledger.abandon(CLIENT_ID, SHUTDOWN_ID));
+        registry.handle(owner, query);
+        assertTrue(owner.last().json().get("committed").getAsBoolean());
+        assertTrue(owner.last().json().get("abandoned").getAsBoolean());
+        registry.handle(owner, ControlMessage.of(MessageType.EXIT_BEGIN, manifest().toJson()));
+        assertTrue(owner.last().json().get("abandoned").getAsBoolean());
+        registry.handle(owner, ControlMessage.of(MessageType.EXIT_COMMIT, commitJson(Set.of(CHUNK))));
+        assertTrue(owner.last().json().get("abandoned").getAsBoolean());
+
+        FakeConnection stranger = new FakeConnection(UUID.randomUUID());
+        registry.handle(stranger, query);
+        assertFalse(stranger.last().json().get("accepted").getAsBoolean());
+        assertFalse(stranger.last().json().has("abandoned"));
+    }
+
+    @Test
     void malformedExitIdStillGetsNegativeReplyWhenLoggingAndThrottled() throws Exception {
         ExitTransactionHandlers handlers = new ExitTransactionHandlers(
                 new ExitTransactionLedger(new InMemoryPersistence()), (peer, requested) -> requested,
@@ -118,6 +147,7 @@ class ExitTransactionHandlersTest {
                 MessageType.EXIT_COMMIT, commitJson(Set.of(CHUNK))));
 
         assertTrue(connection.last().json().get("committed").getAsBoolean());
+        assertFalse(connection.last().json().get("abandoned").getAsBoolean());
         assertEquals(1, applies.get());
     }
 

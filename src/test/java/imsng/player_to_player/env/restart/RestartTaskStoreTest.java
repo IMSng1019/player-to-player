@@ -14,6 +14,26 @@ import static org.junit.jupiter.api.Assertions.*;
 class RestartTaskStoreTest {
     @TempDir Path root;
 
+    @Test void maintenancePrunesOnlyInactiveTerminalTasksAndProtectsRecovery() throws Exception {
+        var store = new RestartTaskStore(root);
+        var dead = new ProcessIdentity(ProcessHandle.current().pid(), 0L);
+        for (Stage stage : Stage.values()) {
+            var task = store.create(UUID.randomUUID(), "test", "a".repeat(64), root.resolve(stage.name()));
+            store.update(task.id(), old -> new RestartTask(old.id(), old.chainId(), old.address(), old.runtimeHash(),
+                    old.directory(), 1, dead, null, null, stage, Failure.NONE, 1L));
+            boolean terminal = stage == Stage.CANCELLED || stage == Stage.CLIENT_STARTED;
+            assertEquals(!terminal, store.protectedDirectories().contains(task.directory()));
+            store.pruneCompleted();
+            assertEquals(!terminal, Files.exists(store.taskFile(task.id())));
+            assertEquals(!terminal, Files.exists(store.taskFile(task.id()).resolveSibling(task.id() + ".lock")));
+        }
+        var live = store.create(UUID.randomUUID(), "test", "a".repeat(64), root.resolve("live"));
+        store.update(live.id(), old -> new RestartTask(old.id(), old.chainId(), old.address(), old.runtimeHash(),
+                old.directory(), 1, old.source(), null, null, Stage.CLIENT_STARTED, Failure.NONE, 1L));
+        store.pruneCompleted();
+        assertTrue(store.protectedDirectories().contains(live.directory()));
+    }
+
     @Test void persistedTaskContainsOnlyRecoveryMetadataAndPreservesUnicode() throws Exception {
         var store = new RestartTaskStore(root.resolve("共享 数据"));
         var task = store.create(UUID.randomUUID(), "[2001:db8::1]:25579", "a".repeat(64),

@@ -434,6 +434,9 @@ public final class ExitTransactionHandlers {
                     out.addProperty("accepted", result.accepted());
                     out.addProperty("committed", result.committed());
                     if (result.accepted()) {
+                        // 已放弃事务也属于终态。重放 BEGIN 的客户端必须能分辨它与
+                        // 最终数据已持久化的正常提交，以免提前移除本地退出包。
+                        out.addProperty("abandoned", ledger.isAbandoned(currentPeer, effective.shutdownId()));
                         out.add("manifest", effective.toJson());
                     }
                 }
@@ -640,6 +643,7 @@ public final class ExitTransactionHandlers {
         executor.execute(() -> {
             long started = System.nanoTime();
             boolean[] committed = new boolean[1];
+            JsonObject out = new JsonObject();
             Exception[] cause = new Exception[1];
             java.util.concurrent.atomic.AtomicReference<ExitManifest> cleanupAfterReply =
                     new java.util.concurrent.atomic.AtomicReference<>();
@@ -681,13 +685,15 @@ public final class ExitTransactionHandlers {
                             cleanupAfterReply.set(manifest);
                         }
                     }
+                    if (committed[0]) {
+                        out.addProperty("abandoned", ledger.isAbandoned(peerId, shutdownId));
+                    }
                 }
                 } catch (Exception e) {
                     cause[0] = e;
                 }
                 return true;
             });
-            JsonObject out = new JsonObject();
             out.addProperty("committed", committed[0]);
             if (committed[0]) {
                 LOGGER.info("[P2P-DIAG] event=exit_committed tx={} peer={} exit.commit_ms={} 退出事务耐久提交完成",
@@ -718,6 +724,8 @@ public final class ExitTransactionHandlers {
                 out.addProperty("cleanupComplete",
                         manifest != null && ledger.isCleanupComplete(peerId, shutdownId));
                 if (manifest != null) {
+                    // 仅对已由 ledger 按 peerId 核实归属的事务返回明确终态。
+                    out.addProperty("abandoned", ledger.isAbandoned(peerId, shutdownId));
                     out.add("manifest", manifest.toJson());
                     if (durableJournal != null
                             && ledger.isCommitted(peerId, shutdownId)

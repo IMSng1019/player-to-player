@@ -122,9 +122,7 @@ final class EnvironmentContentReuse {
         }
         Path current = destination;
         while (current != null && current.startsWith(normalizedRoot)) {
-            if (Files.isSymbolicLink(current)) {
-                throw new IOException("环境路径不能经过符号链接: " + relativePath);
-            }
+            imsng.player_to_player.util.ManagedPath.check(current);
             current = current.getParent();
         }
         return destination;

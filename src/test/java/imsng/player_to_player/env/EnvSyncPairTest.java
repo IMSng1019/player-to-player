@@ -32,6 +32,137 @@ class EnvSyncPairTest {
     Path tempDir;
 
     @Test
+    void unchangedPairAndProxyKeepVerifiedFilesButRepairEqualSizeDamage() throws Exception {
+        PairConnection connection = new PairConnection(Map.of("a", "first"), Map.of("b", "second"));
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        Path primary = tempDir.resolve("a"), secondary = tempDir.resolve("b"), proxy = tempDir.resolve("proxy");
+        client.syncPair(primary, secondary).get(5, TimeUnit.SECONDS);
+        client.syncTo(proxy, null).get(5, TimeUnit.SECONDS);
+        var files = List.of(primary.resolve("a"), secondary.resolve("b"), proxy.resolve("a"));
+        var mark = java.nio.file.attribute.FileTime.fromMillis(1600000000000L);
+        // Windows 上 Files.copy 也能保留时间戳。用外部见证文件确认校验命中时没有替换 inode。
+        for (Path file : files) {
+            Files.setLastModifiedTime(file, mark);
+            Files.createLink(tempDir.resolve("witness-" + files.indexOf(file)), file);
+        }
+        connection.fileRequests.clear();
+        client.syncPair(primary, secondary).get(5, TimeUnit.SECONDS);
+        client.syncTo(proxy, null).get(5, TimeUnit.SECONDS);
+        assertTrue(connection.fileRequests.isEmpty());
+        for (Path file : files) assertTrue(Files.isSameFile(file, tempDir.resolve("witness-" + files.indexOf(file))));
+        Files.writeString(primary.resolve("a"), "wrong");
+        Files.setLastModifiedTime(primary.resolve("a"), mark);
+        client.syncPair(primary, secondary).get(5, TimeUnit.SECONDS);
+        assertEquals("first", Files.readString(primary.resolve("a")));
+        assertEquals(List.of("PRIMARY_CLIENT:a"), connection.fileRequests);
+    }
+
+    @Test
+    void clientCacheSharesOnlyVerifiedSourcesAndKeepsWorkerDependenciesOutOfGame() throws Exception {
+        var common = Map.of("libraries/com/example/x/1/x-1.jar", "lib",
+                ".fabric/server/1.20.4-server.jar", "worker",
+                "versions/1.20.4/server-1.20.4.jar", "vanilla",
+                "libraries/custom-settings.json", "keep",
+                "mods/shared.jar", "shared", "config/a", "common");
+        var extra = new HashMap<>(common);
+        extra.put("mods/client-only.jar", "client");
+        var connection = new PairConnection(common, extra);
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        var result = client.syncWorld(tempDir, "v1", false, () -> true).get(5, TimeUnit.SECONDS);
+        Path primary = tempDir.resolve("primary/environment");
+        Path secondary = tempDir.resolve("secondary/environment");
+        var view = new ClientEnvironmentView(primary, secondary, result);
+        assertFalse(Files.exists(secondary.resolve("mods/shared.jar")));
+        assertEquals(primary.resolve("mods/shared.jar"), view.source("mods/shared.jar"));
+        assertEquals(secondary.resolve("mods/client-only.jar"), view.source("mods/client-only.jar"));
+        assertEquals("lib", Files.readString(primary.resolve("libraries/com/example/x/1/x-1.jar")));
+        assertTrue(view.manifest().files().containsKey("libraries/com/example/x/1/x-1.jar"));
+        assertTrue(view.manifest().files().containsKey("libraries/custom-settings.json"));
+        assertTrue(Files.isDirectory(tempDir.resolve("primary/data")));
+        assertTrue(Files.isDirectory(tempDir.resolve("secondary/data")));
+        assertThrows(java.io.IOException.class, () -> view.source("../intruder"));
+        assertEquals(connection.manifests.get(SECONDARY_CLIENT).files(), result.secondaryManifest().files());
+    }
+
+    @Test
+    void rendererFiltersOnlyDependenciesProvenByServerLists() throws Exception {
+        Path server = tempDir.resolve(".fabric/server/1.20.4-server.jar");
+        Files.createDirectories(server.getParent());
+        String hash = Sha256.hex("dependency");
+        try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(server))) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("META-INF/libraries.list"));
+            zip.write((hash + "\tlib\torg/test/lib/1/lib-1.jar\n" + hash + "\talt\torg/test/alt/1/alt-1.jar\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            zip.putNextEntry(new java.util.zip.ZipEntry("META-INF/versions.list"));
+            zip.write((hash + "\t1.20.4\t1.20.4/server-1.20.4.jar\n").getBytes(StandardCharsets.UTF_8));
+        }
+        write(tempDir.resolve("libraries/org/test/lib/1/lib-1.jar"), "dependency");
+        write(tempDir.resolve("libraries/org/test/alt/1/alt-1.jar"), "different");
+        write(tempDir.resolve("versions/1.20.4/server-1.20.4.jar"), "dependency");
+        write(tempDir.resolve("mods/client.jar"), "keep");
+        var manifest = EnvironmentScanner.scan(tempDir, List.of());
+        var pair = new EnvSyncClient.PairResult("p", "s", "v1", manifest, manifest);
+        assertEquals(java.util.Set.of("libraries/org/test/alt/1/alt-1.jar", "mods/client.jar"),
+                new ClientEnvironmentView(tempDir, tempDir.resolve("other"), pair).manifest().files().keySet());
+    }
+
+    @Test
+    void cancelledWorldDownloadStopsBeforeNextFileAndAllowsFreshLogin() throws Exception {
+        PairConnection connection = new PairConnection(Map.of("a", "first", "b", "second"), Map.of());
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        connection.beforeFile = key -> current.set(false);
+        assertThrows(Exception.class, () -> client.syncWorld(tempDir, "v1", false, current::get).join());
+        assertEquals(List.of("PRIMARY_CLIENT:a"), connection.fileRequests);
+        assertFalse(Files.exists(tempDir.resolve("primary/environment/a")));
+        client.syncWorld(tempDir, "v1", false, () -> true).join();
+        assertEquals("second", Files.readString(tempDir.resolve("primary/environment/b")));
+    }
+
+    @Test
+    void onlineUpdateStoresOnlyChangesAndLoginConsumesValidatedPending() throws Exception {
+        var first = new PairConnection(Map.of("common", "same", "cfg", "old"), Map.of("common", "same"));
+        new EnvSyncClient(first, new GlobalConfig()).syncWorld(tempDir, "v1", false, () -> true).join();
+        var next = new PairConnection(Map.of("common", "same", "cfg", "new"), Map.of("common", "same", "extra", "x"));
+        var client = new EnvSyncClient(next, new GlobalConfig());
+        client.syncWorld(tempDir, "v1", true, () -> true).join();
+        Path pending = tempDir.resolve("pending-environment");
+        Path cfg = tempDir.resolve("primary/environment/cfg");
+        assertEquals("old", Files.readString(cfg));
+        assertFalse(Files.exists(pending.resolve("primary/common")));
+        assertEquals("new", Files.readString(pending.resolve("primary/cfg")));
+        Files.writeString(pending.resolve("secondary/extra"), "y");
+        next.fileRequests.clear();
+        client.syncWorld(tempDir, "v1", false, () -> true).join();
+        assertEquals(List.of("SECONDARY_CLIENT:extra"), next.fileRequests);
+        assertEquals("new", Files.readString(cfg));
+        assertEquals("x", Files.readString(tempDir.resolve("secondary/environment/extra")));
+        assertFalse(Files.exists(pending.resolve("primary")));
+        assertFalse(Files.exists(pending.resolve("secondary")));
+    }
+
+    @Test
+    void worldCleanupPreservesFreshAndUnmanagedFilesAndDoesNotDiscardPendingOnFailure() throws Exception {
+        Path stale = tempDir.resolve("primary/.p2p-env-stage-123456789123456789");
+        Path fresh = tempDir.resolve("secondary/.p2p-env-stage-823456789123456789");
+        Path other = tempDir.resolve("primary/.p2p-env-stage-personal");
+        for (Path dir : List.of(stale, fresh, other)) write(dir.resolve("file"), "old");
+        for (Path dir : List.of(stale, other))
+            Files.setLastModifiedTime(dir, java.nio.file.attribute.FileTime.fromMillis(1600000000000L));
+        Path pending = tempDir.resolve("pending-environment/primary/value");
+        write(pending, "new");
+        var connection = new PairConnection(Map.of("value", "new"), Map.of("broken", "bad"));
+        connection.beforeFile = key -> { throw new java.io.IOException("传输失败"); };
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        assertThrows(Exception.class, () -> client.syncWorld(tempDir, "v1", false, () -> true).join());
+        assertEquals("new", Files.readString(pending));
+        assertFalse(Files.exists(stale));
+        assertTrue(Files.exists(fresh.resolve("file")));
+        assertTrue(Files.exists(other.resolve("file")));
+    }
+
+    @Test
     void sharedContentDownloadsOnceWhileRoleFilesRemainIndependent() throws Exception {
         PairConnection connection = new PairConnection(
                 Map.of("config/shared.txt", "shared", "mods/primary.jar", "primary"),

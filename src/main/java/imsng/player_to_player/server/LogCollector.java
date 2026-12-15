@@ -6,14 +6,18 @@ import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.LogRotation;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 主客户端日志收集器（服务端）。
@@ -28,8 +32,7 @@ import java.nio.file.StandardOpenOption;
  * </ul>
  * <p>
  * 线程模型：Netty 事件循环上只做字段解析，磁盘写转交 {@link ThreadPools#io()}。
- * 同一玩家的写入按到达顺序提交到 IO 池，日志乱序在 Phase 1 可容忍
- * （客户端按批次串行上传，正常情况下不会并发同名写）。
+ * 同一路径按接收顺序写入，防止旧块的轮转和新会话的截断交错。不同文件允许并行写入。
  */
 public final class LogCollector {
 
@@ -37,6 +40,8 @@ public final class LogCollector {
 
     /** 单次上传的日志块大小上限（4 MB）：入站数据不可信，防止恶意大帧撑爆磁盘。 */
     private static final int MAX_LOG_CHUNK_BYTES = 4 * 1024 * 1024;
+
+    private static final ConcurrentHashMap<Path, CompletableFuture<Void>> WRITES = new ConcurrentHashMap<>();
 
     private LogCollector() {
     }
@@ -70,23 +75,23 @@ public final class LogCollector {
         //（"../x" 之类的恶意名字被 sanitize 的替换规则中和为普通字符）
         Path target = logsDir.resolve(P2PPaths.sanitize(playerName) + "-latest.log");
 
-        // 磁盘写是阻塞操作，铁律：不得占用 Netty 事件循环，转交 IO 线程池
-        ThreadPools.io().execute(() -> {
-            try {
-                Files.createDirectories(logsDir);
-                if (append) {
-                    // 追加：文件不存在则创建（客户端首块也可能标记 append）
-                    Files.write(target, data,
-                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-                } else {
-                    // 覆盖：客户端新一次启动的首块，语义同原版 latest.log 滚动
-                    Files.write(target, data,
-                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE);
+        // 在 Netty 线程只发布后继任务，IO 池内也不阻塞等待前一个任务。
+        CompletableFuture<Void> write = WRITES.compute(target, (path, previous) -> {
+            CompletableFuture<Void> ready = previous == null ? CompletableFuture.completedFuture(null) : previous;
+            return ready.handleAsync((ignored, failure) -> {
+                try {
+                    Files.createDirectories(logsDir);
+                    if (append) LogRotation.rotateIfNeeded(path, data.length);
+                    Files.write(path, data, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                            append ? StandardOpenOption.APPEND : StandardOpenOption.TRUNCATE_EXISTING,
+                            LinkOption.NOFOLLOW_LINKS);
+                } catch (IOException e) {
+                    LOGGER.error("写入玩家日志失败: {}", target, e);
                 }
-            } catch (IOException e) {
-                LOGGER.error("写入玩家日志失败: {}", target, e);
-            }
+                return null;
+            }, ThreadPools.io());
         });
+        // 只移除仍为队尾的任务，不影响已经排在它后面的新日志块。
+        write.whenComplete((ignored, failure) -> WRITES.remove(target, write));
     }
 }

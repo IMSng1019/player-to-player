@@ -17,10 +17,13 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -126,6 +129,10 @@ public final class ExitTransactionStore implements ExitTransactionPersistence {
         if (!Files.isRegularFile(wal)) {
             return;
         }
+        // 启动时与正常回放共用一次帧校验。只记录各事务最后一条完整帧的范围，
+        // 避免再缓存一份巨大的玩家、区块清单，也不在实时写回路径增加任何 force。
+        Map<UUID, Frame> latest = new LinkedHashMap<>();
+        long validBytes;
         try (FileChannel channel = FileChannel.open(wal,
                 StandardOpenOption.READ, StandardOpenOption.WRITE)) {
             long fileSize = channel.size();
@@ -156,7 +163,11 @@ public final class ExitTransactionStore implements ExitTransactionPersistence {
                     if (!text.isBlank()) {
                         try {
                             ExitTransactionRecord record = decodeFrame(text);
-                            records.put(record.manifest().shutdownId(), record);
+                            UUID id = record.manifest().shutdownId();
+                            records.put(id, record);
+                            // 按最后出现次序读取；保留未提交、已放弃、完成清理的所有回执。
+                            latest.remove(id);
+                            latest.put(id, new Frame(lineStart, offset - lineStart));
                         } catch (Exception e) {
                             throw new IllegalStateException(
                                     "退出事务 WAL 完整帧损坏，行 " + lineNumber, e);
@@ -167,12 +178,70 @@ public final class ExitTransactionStore implements ExitTransactionPersistence {
                 }
                 input.clear();
             }
+            if (offset != fileSize || channel.size() != fileSize) throw new IOException("退出事务 WAL 回放期间长度改变");
+            validBytes = lineStart;
             if (line.size() > 0) {
                 channel.truncate(lineStart);
                 channel.force(true);
             }
         } catch (IOException e) {
             throw new IllegalStateException("退出事务 WAL 读取失败: " + wal, e);
+        }
+        compactIfWorthwhile(latest, validBytes);
+    }
+
+    private record Frame(long start, long length) { }
+
+    /**
+     * 仅在中心服启动、退出账本成功读完且尚未对外服务时执行。和 save 共用实例锁。
+     * 旧版单事务 JSON 仍是独立基线，绝不因压缩改写它们。保留 WAL 中各 ID 的最后一条
+     * 完整原始帧（含校验值和未知扩展字段），其余均已被同 ID 的后续完整状态覆盖。
+     */
+    private void compactIfWorthwhile(Map<UUID, Frame> latest, long validBytes) {
+        long retained = latest.values().stream().mapToLong(Frame::length).sum();
+        // 至少能节省四分之一才重写，避免每次重启为少量新事务搬运整份历史账本。
+        if (latest.isEmpty() || validBytes - retained < (validBytes + 3) / 4
+                || !Files.isRegularFile(wal, LinkOption.NOFOLLOW_LINKS)) return;
+        Path temporary = directory.resolve(WAL_FILE + ".compact.tmp");
+        boolean created = false;
+        try {
+            // 中断的压缩副本从未发布，原件已完整校验才可重新创建。拒绝目录和链接。
+            if (Files.isRegularFile(temporary, LinkOption.NOFOLLOW_LINKS)) Files.delete(temporary);
+            try (FileChannel source = FileChannel.open(wal, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+                 FileChannel target = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                created = true;
+                for (Frame frame : latest.values()) {
+                    long copied = 0;
+                    while (copied < frame.length()) {
+                        long count = source.transferTo(frame.start() + copied, frame.length() - copied, target);
+                        if (count <= 0) throw new IOException("退出事务压缩未能复制完整帧");
+                        copied += count;
+                    }
+                }
+                if (target.size() != retained || source.size() != validBytes) {
+                    throw new IOException("退出事务压缩期间文件长度变化");
+                }
+                target.force(true);
+            }
+            // Windows 必须先释放原件读句柄。原子替换不受支持时继续使用旧 WAL，
+            // 不能退化为先删除或截断旧文件，再复制新文件。
+            Files.move(temporary, wal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            created = false;
+            // 支持目录 fsync 的系统还要同步改名，保证后续新事务追加到本次发布的文件。
+            // Windows JDK 不支持目录通道，仍依赖同盘原子替换和帧级 force。
+            try (FileChannel parent = FileChannel.open(directory, StandardOpenOption.READ)) {
+                parent.force(true);
+            } catch (IOException | UnsupportedOperationException unsupported) {
+                LOGGER.debug("当前文件系统无法单独同步退出事务目录 {}", directory, unsupported);
+            }
+            LOGGER.info("退出事务 WAL 已压缩，保留 {} 条回执，释放 {} 字节", latest.size(), validBytes - retained);
+        } catch (IOException | UnsupportedOperationException failure) {
+            LOGGER.warn("退出事务 WAL 压缩跳过，继续使用已校验的原文件 {}: {}", wal, failure.toString());
+        } finally {
+            if (created) {
+                try { Files.deleteIfExists(temporary); }
+                catch (IOException e) { LOGGER.warn("未能清理退出事务临时副本 {}", temporary, e); }
+            }
         }
     }
 

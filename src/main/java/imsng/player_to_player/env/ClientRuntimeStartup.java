@@ -42,11 +42,15 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
     @Override public void onPreLaunch() {
         FabricLoader loader = FabricLoader.getInstance();
         if (loader.getEnvironmentType() != EnvType.CLIENT) return;
-        String expectedHash = System.getProperty("player_to_player.clientRuntime", "");
-        if (expectedHash.isBlank()) return;
         Path gameDir = loader.getGameDir().toAbsolutePath().normalize();
+        if (gameDir.getParent() == null) return;
         Path record = gameDir.getParent().resolve(MANIFEST_FILE);
         try {
+            // 在读取启动记录前先固定手动启动的目录。玩家手动启动时可能没有设置版本参数。
+            if (System.getProperty(imsng.player_to_player.env.restart.RestartTask.TASK_PROPERTY, "").isBlank())
+                ClientRuntimeCache.recordManualLaunch(gameDir);
+            String expectedHash = System.getProperty("player_to_player.clientRuntime", "");
+            if (expectedHash.isBlank()) return;
             if (!Files.isRegularFile(record, LinkOption.NOFOLLOW_LINKS)) return;
             JsonObject json = JsonUtil.parseObject(Files.readString(record));
             if (!expectedHash.equals(JsonUtil.getString(json, "runtimeHash", ""))) return;

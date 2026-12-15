@@ -118,12 +118,10 @@ public final class EnvironmentLiveUpdates {
                 try {
                     EnvironmentPreflightInfo next;
                     while (active == this && (next = desired.getAndSet(null)) != null) {
-                        Path pending = folder.resolve("pending-environment");
-                        new EnvSyncClient(connection, NodeContext.get().config(), next.worldPath()).syncPair(
-                                pending.resolve("primary"), pending.resolve("secondary"), next.snapshotId(),
+                        new EnvSyncClient(connection, NodeContext.get().config(), next.worldPath()).syncWorld(
+                                folder, next.snapshotId(), true,
                                 () -> active == this && connection.isOpen()).join();
                         if (active != this) return;
-                        JsonUtil.writeFileAtomic(pending.resolve("version.json"), next);
                         preparedHash = next.runtimeHash();
                         notifyPlayer("服务器环境更新已下载，重新连接后应用。当前世界继续使用已启动的版本。");
                     }

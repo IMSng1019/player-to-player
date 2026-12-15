@@ -2,30 +2,29 @@ package imsng.player_to_player.client.env;
 
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.env.ClientEnvironmentCompatibility;
+import imsng.player_to_player.env.ClientEnvironmentView;
 import imsng.player_to_player.env.ClientLaunchArguments;
 import imsng.player_to_player.env.ClientLocalSettings;
-import imsng.player_to_player.env.ClientRuntimeStartup;
+import imsng.player_to_player.env.ClientRuntimeCache;
 import imsng.player_to_player.env.EnvironmentManifest;
 import imsng.player_to_player.env.EnvironmentPreflightInfo;
 import imsng.player_to_player.env.EnvironmentRuntimeIdentity;
 import imsng.player_to_player.util.Sha256;
+import imsng.player_to_player.util.ThreadPools;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * 渲染客户端的独立游戏目录及重启。Fabric 在游戏启动后不能追加模组，因此所有
- * 模组/启动配置变化都先生成新目录，由统一协调器使用当前登录身份自动重启。
+ * 模组/启动配置变化都先校验或生成独立目录，由统一协调器使用当前登录身份自动重启。
  * 当前全局 mods/config 从不被覆盖；认证参数仅留在内存，不落日志和说明文件。
  */
 public final class ClientRuntimeProfile {
@@ -57,13 +56,22 @@ public final class ClientRuntimeProfile {
                 && ClientLocalSettings.belongsToWorld(worldFolder, FabricLoader.getInstance().getGameDir());
     }
 
-    /** 每次安装创建新目录，避免覆盖当前运行的某个旧版本实例。 */
-    public static Installation install(Path worldFolder, Path environment, EnvironmentManifest manifest,
+    /** 仅在新环境已完成游戏登录后再回收旧依赖，磁盘遍历和校验全部在后台执行。 */
+    public static void afterLogin(Path worldFolder) {
+        Path game = FabricLoader.getInstance().getGameDir();
+        ThreadPools.io().execute(() -> {
+            try { ClientRuntimeCache.afterLogin(worldFolder, game); }
+            catch (IOException | RuntimeException failed) {
+                org.slf4j.LoggerFactory.getLogger("player_to_player/client-runtime")
+                        .warn("旧客户端实例暂未清理", failed);
+            }
+        });
+    }
+
+    /** 先合成包含本机渲染模组的实际安装清单，再选择可安全复用的目录。 */
+    public static Installation install(Path worldFolder, ClientEnvironmentView environment, EnvironmentManifest manifest,
                                        EnvironmentPreflightInfo info, Loaded loaded, String serverAddress) throws IOException {
-        Path directory = worldFolder.resolve("client-runtime")
-                .resolve(info.runtimeHash().substring(0, 16) + "-" + UUID.randomUUID()).resolve("game")
-                .toAbsolutePath().normalize();
-        Files.createDirectories(directory);
+        Map<String, Path> sources = new java.util.HashMap<>();
         Map<String, EnvironmentManifest.Entry> installedFiles = new java.util.TreeMap<>();
         java.util.Set<String> serverModIds = new java.util.HashSet<>();
         for (var entry : manifest.files().entrySet()) {
@@ -71,47 +79,36 @@ public final class ClientRuntimeProfile {
             if (!EnvironmentRuntimeIdentity.isRuntimePath(relative, info.worldPath())) continue;
             // 世界数据包给 worker 的存档，渲染客户端不应凭配置目录自行打开服务端存档。
             if (relative.startsWith(info.worldPath() + "/")) continue;
-            Path source = environment.toAbsolutePath().normalize().resolve(relative).normalize();
-            Path target = directory.resolve(relative).normalize();
-            if (!source.startsWith(environment.toAbsolutePath().normalize()) || !target.startsWith(directory)
-                    || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))
+            Path source = environment.source(relative);
+            if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("环境安装路径无效: " + relative);
-            Files.createDirectories(target.getParent());
-            Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
-            if (!Sha256.hexOfFile(target).equals(entry.getValue().sha256()))
-                throw new IOException("安装后环境校验失败: " + relative);
+            sources.put(relative, source);
             installedFiles.put(relative, entry.getValue());
             if (relative.startsWith("mods/") && relative.endsWith(".jar"))
-                serverModIds.add(ClientEnvironmentCompatibility.metadata(target).id());
+                serverModIds.add(ClientEnvironmentCompatibility.metadata(source).id());
         }
         // 保留明确声明 environment=client 的渲染辅助模组；通用模组不随意混进服务器环境。
         for (var local : loaded.clientOnlyJars().entrySet()) {
             if (serverModIds.contains(local.getKey())) continue;
-            Path target = directory.resolve("mods/client-local-" + local.getKey() + ".jar");
-            Files.createDirectories(target.getParent());
-            Files.copy(local.getValue(), target);
+            String name = "mods/client-local-" + local.getKey() + ".jar";
+            if (sources.putIfAbsent(name, local.getValue()) != null)
+                throw new IOException("本机模组与环境文件同名: " + name);
+            installedFiles.put(name, new EnvironmentManifest.Entry(
+                    Sha256.hexOfFile(local.getValue()), Files.size(local.getValue())));
         }
-        com.google.gson.JsonObject startupRecord = new com.google.gson.JsonObject();
-        startupRecord.addProperty("runtimeHash", info.runtimeHash());
-        startupRecord.add("manifest", new EnvironmentManifest(installedFiles).toJson());
-        imsng.player_to_player.util.JsonUtil.writeFileAtomic(
-                directory.getParent().resolve(ClientRuntimeStartup.MANIFEST_FILE), startupRecord);
-        // options.txt 含语言、音量、键位和无障碍首次引导状态。独立 gameDir 也必须继承
-        // 玩家选项；这些文件只从本机个人存档读取，绝不由服务器的环境清单覆盖。
-        ClientLocalSettings.prepare(worldFolder, FabricLoader.getInstance().getGameDir(), directory);
         boolean canLaunch = supportsLaunch();
         String limitation = !canLaunch
                 ? "当前启动方式无法安全自动重启。请在启动器中复制当前 Fabric 1.20.4 配置，将游戏目录设为下方已安装目录，然后启动并连接原服务器。"
                 : "客户端将自动正常退出，再用此环境启动并连接原服务器；失败后可在游戏中手动重试。";
-        Files.writeString(directory.resolve("P2P-启动说明.txt"),
-                "此目录已安装服务器要求的客户端模组和配置。\n游戏目录：" + directory
+        Path directory = ClientRuntimeCache.install(worldFolder, FabricLoader.getInstance().getGameDir(),
+                info.runtimeHash(), canLaunch, new EnvironmentManifest(installedFiles), sources,
+                game -> "此目录已安装服务器要求的客户端模组和配置。\n游戏目录：" + game
                         + "\n服务器：" + serverAddress + "\n" + limitation
                         + "\n如在启动器手动启动，请添加 JVM 参数：\n-D" + DATA_ROOT_PROPERTY + "="
                         + NodeContext.get().paths().root().toAbsolutePath()
                         + "\n-D" + RUNTIME_PROPERTY + "=" + info.runtimeHash()
-                        + "\n-Dfabric.modsFolder=" + directory.resolve("mods")
-                        + "\n同时移除原配置中的 fabric.addMods 参数，避免混入旧模组。\n",
-                StandardCharsets.UTF_8);
+                        + "\n-Dfabric.modsFolder=" + game.resolve("mods")
+                        + "\n同时移除原配置中的 fabric.addMods 参数，避免混入旧模组。\n");
         return new Installation(directory, worldFolder, info.runtimeHash(), serverAddress, canLaunch, limitation);
     }
 

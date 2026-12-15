@@ -169,14 +169,21 @@ player-to-player/
   <IP>+<世界名>/
     config.json
     primary/
-      environment/
-      data/
+      environment/           # 主端完整下载缓存，同时提供两种角色的相同文件
+      data/                  # 本地组世界及待恢复的存档
     secondary/
-      environment/
+      environment/           # 副端差异文件，共用文件不重复存放
       data/
+    pending-environment/     # 在线更新的临时差量，正式同步成功后回收
+    client-runtime/          # 渲染客户端的独立运行实例
+    client-settings/         # 个人设置和服务器列表
+    runtime/                 # 独立计算进程、控制台及待确认的退出包
 ```
 
 目录名中的 Windows 非法字符会被自动清理。客户端每次加入世界都会重新选择对应的世界目录。
+
+升级后首次连接会校验并转换已有下载缓存，后续命中完整清单时跳过重写。两种角色各自安装独立运行副本。
+请保留本地存档、尚未确认的退出包和带有本地修改的目录。参见[磁盘占用与自动回收](docs/ENVIRONMENT_RUNTIME.md#磁盘占用与自动回收)。
 
 ## Mod 前缀分发
 

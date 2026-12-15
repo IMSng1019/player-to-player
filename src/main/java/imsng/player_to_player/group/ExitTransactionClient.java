@@ -45,7 +45,7 @@ public final class ExitTransactionClient {
         void await(int attempt);
     }
 
-    public record BeginOutcome(ExitManifest manifest, boolean committed) {
+    public record BeginOutcome(ExitManifest manifest, boolean committed, boolean canDiscard) {
     }
 
     private final ConnectionFactory connections;
@@ -81,6 +81,14 @@ public final class ExitTransactionClient {
      * received 集合后也能恢复；begin 已返回 committed 时立即成功。
      */
     public void commitUntilAccepted(ExitBundle bundle) {
+        commitAndCheckDiscard(bundle);
+    }
+
+    /**
+     * 返回值仅表示可否丢弃本地耐久包。旧中心与放弃的退出事务同样能回复 committed，
+     * 此时仍可按原流程离开世界，但不能据此删除最后一份本地数据。
+     */
+    public boolean commitAndCheckDiscard(ExitBundle bundle) {
         int attempt = 0;
         DiagnosticThrottle failures = new DiagnosticThrottle(30);
         while (true) {
@@ -91,12 +99,10 @@ public final class ExitTransactionClient {
                 connection = connections.connect();
                 phase = "begin_replay";
                 BeginOutcome begin = beginOnce(connection, bundle.manifest());
-                if (begin.committed()) {
-                    return;
-                }
                 if (!begin.manifest().equals(bundle.manifest())) {
                     throw new IOException("服务端退出清单与本地最终数据包不一致");
                 }
+                if (begin.committed()) return begin.canDiscard();
                 phase = "players";
                 for (UUID playerId : bundle.playerIds().stream().sorted().toList()) {
                     JsonObject json = idJson(bundle.manifest().shutdownId());
@@ -124,7 +130,7 @@ public final class ExitTransactionClient {
                 ControlMessage commit = request(connection, ControlMessage.of(
                         MessageType.EXIT_COMMIT, commitJson));
                 requireBoolean(commit, MessageType.EXIT_COMMIT, "committed");
-                return;
+                return confirmsPayload(commit.json());
             } catch (Exception e) {
                 logRetry(failures, bundle.manifest().shutdownId(), attempt, phase, e);
                 if (connection != null) {
@@ -157,8 +163,14 @@ public final class ExitTransactionClient {
         }
         ExitManifest canonical = ExitManifest.fromJson(
                 response.json().getAsJsonObject("manifest"));
-        return new BeginOutcome(canonical,
-                JsonUtil.getBoolean(response.json(), "committed", false));
+        return new BeginOutcome(canonical, JsonUtil.getBoolean(response.json(), "committed", false),
+                confirmsPayload(response.json()));
+    }
+
+    /** 可选字段缺失、字符串伪造的布尔值等一律保留本地退出包。 */
+    public static boolean confirmsPayload(JsonObject reply) {
+        return new com.google.gson.JsonPrimitive(true).equals(reply.get("committed"))
+                && new com.google.gson.JsonPrimitive(false).equals(reply.get("abandoned"));
     }
 
     private void sendChunk(ControlConnection connection, ExitBundle bundle,

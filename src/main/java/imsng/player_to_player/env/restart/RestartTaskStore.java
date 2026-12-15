@@ -7,13 +7,16 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
@@ -125,6 +128,59 @@ public final class RestartTaskStore {
         }
         result.sort(Comparator.comparingLong(RestartTask::updatedAt).reversed());
         return List.copyOf(result);
+    }
+
+    /**
+     * 游戏进程与安装器之间有一个窗口：旧游戏已经退出，而新游戏尚未启动。
+     * 此时 COMMITTED/LAUNCHING 任务仍必须保护安装目录。无法读出所有任务时，
+     * 调用方只允许创建新实例，禁止推测某个历史目录不再使用。
+     */
+    public Set<Path> protectedDirectories() throws IOException {
+        return scanTasks(false);
+    }
+
+    /** 终态保留七天排查近期重启问题。失败、超时任务一直交由恢复界面处理。 */
+    public void pruneCompleted() throws IOException {
+        scanTasks(true);
+    }
+
+    private Set<Path> scanTasks(boolean prune) throws IOException {
+        Set<Path> reserved = new HashSet<>();
+        if (Files.notExists(root, LinkOption.NOFOLLOW_LINKS)) return reserved;
+        for (Path part = root; part != null; part = part.getParent()) {
+            if (Files.isSymbolicLink(part) || !Files.isDirectory(part, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("重启任务目录不是普通目录");
+        }
+        long cutoff = System.currentTimeMillis() - java.time.Duration.ofDays(7).toMillis();
+        try (var files = Files.newDirectoryStream(root, "*.properties")) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                UUID id;
+                try { id = UUID.fromString(name.substring(0, name.length() - ".properties".length())); }
+                catch (IllegalArgumentException ignored) { continue; }
+                if (!file.equals(taskFile(id))) continue;
+                Path lock = root.resolve(id + ".lock");
+                synchronized (LOCKS.computeIfAbsent(lock, ignored -> new Object())) {
+                    if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                        throw new IOException("重启记录不是普通文件");
+                    try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE,
+                            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS); var held = channel.lock()) {
+                        RestartTask task = readUnlocked(id);
+                        if ((task.stage() != Stage.CLIENT_STARTED && task.stage() != Stage.CANCELLED)
+                                || task.hasLiveProcess()) {
+                            reserved.add(task.directory());
+                            continue;
+                        }
+                        if (!prune || task.updatedAt() >= cutoff) continue;
+                        Files.delete(file);
+                    }
+                    // 每个 UUID 只发布一次。任务已终止，持锁文件关闭后才能在 Windows 删除。
+                    Files.deleteIfExists(lock);
+                }
+            }
+        }
+        return reserved;
     }
 
     private void writeAtomic(RestartTask task) throws IOException {

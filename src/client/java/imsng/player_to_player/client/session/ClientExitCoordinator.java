@@ -218,13 +218,15 @@ public final class ClientExitCoordinator {
                     TimeUnit.NANOSECONDS.toMillis(stopped - phaseStarted),
                     TimeUnit.NANOSECONDS.toMillis(saved - stopped));
             phaseStarted = System.nanoTime();
-            transaction.commitUntilAccepted(bundle);
+            boolean canDiscard = transaction.commitAndCheckDiscard(bundle);
             long commitMillis = elapsedMillis(phaseStarted);
             long durableTotalMillis = elapsedMillis(workflowStartedNanos);
             LOGGER.info("[P2P-DIAG] event=client_exit_committed shutdownId={} exit.commit_ms={} "
                             + "exit.total_to_durable_ms={}",
                     shutdownId, commitMillis, durableTotalMillis);
             phaseStarted = System.nanoTime();
+            // 当前位于独立退出线程，且仍持有本代计算实例。回收失败交给后续登录校验重试。
+            if (canDiscard) WorkerProcess.discardCommittedExit(bundle.manifest());
             WorldSession.teardownSession();
             LOGGER.info("[P2P-DIAG] event=client_exit_closed shutdownId={} exit.teardown_ms={}",
                     shutdownId, elapsedMillis(phaseStarted));

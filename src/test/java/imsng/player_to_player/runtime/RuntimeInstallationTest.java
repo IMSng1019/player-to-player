@@ -155,6 +155,75 @@ class RuntimeInstallationTest {
         assertFalse(Files.exists(runtime.resolve(".fabric/processedMods")));
     }
 
+    @Test
+    void readyRejoinReusesVerifiedFilesButInvalidatesReadinessUntilNextAck() throws Exception {
+        Path env = temp.resolve("environment"), runtime = temp.resolve("primary");
+        write(env.resolve("libraries/dependency.jar"), "unchanged");
+        RuntimeInstallation.install(env, runtime, "world", Map.of(), "version");
+        RuntimeInstallation.markReady(runtime, "version");
+        write(runtime.resolve(".fabric/processedMods/cache.jar"), "cache");
+        write(runtime.resolve("ops.json"), "[]");
+        write(runtime.resolve("logs/latest.log"), "log");
+        Path jar = runtime.resolve("libraries/dependency.jar");
+        Object key = Files.readAttributes(jar, java.nio.file.attribute.BasicFileAttributes.class).fileKey();
+
+        RuntimeInstallation.install(env, runtime, "world", Map.of("difficulty", "hard"), "version");
+        try (var siblings = Files.list(temp)) {
+            assertFalse(siblings.anyMatch(path -> path.getFileName().toString().startsWith("primary.previous-")));
+        }
+        assertEquals(key, Files.readAttributes(jar, java.nio.file.attribute.BasicFileAttributes.class).fileKey());
+        assertFalse(Files.exists(runtime.resolve("player-to-player/loader-cache.identity")));
+        assertFalse(Files.exists(runtime.resolve("ops.json")));
+        assertTrue(Files.readString(runtime.resolve("server.properties")).contains("difficulty=hard"));
+    }
+
+    @Test
+    void changedOrUnknownLocalFilesSurviveCleanupButManagedBackupIsReclaimedAfterReady() throws Exception {
+        Path env = temp.resolve("environment"), runtime = temp.resolve("primary");
+        write(env.resolve("mods/game.jar"), "old");
+        write(env.resolve("config/local.json"), "base");
+        RuntimeInstallation.install(env, runtime, "world", Map.of(), "version");
+        RuntimeInstallation.markReady(runtime, "version");
+        write(runtime.resolve("config/local.json"), "edit");
+        write(runtime.resolve("local/save.dat"), "personal");
+        write(runtime.resolve(".fabric/remappedJars/game.jar"), "cache");
+        write(env.resolve("mods/game.jar"), "new");
+        RuntimeInstallation.install(env, runtime, "world", Map.of(), "next");
+
+        Path backup;
+        try (var siblings = Files.list(temp)) {
+            backup = siblings.filter(path -> path.getFileName().toString().startsWith("primary.previous-"))
+                    .findFirst().orElseThrow();
+        }
+        assertTrue(Files.isRegularFile(backup.resolve("mods/game.jar")));
+        RuntimeInstallation.markReady(runtime, "next");
+        assertFalse(Files.exists(backup.resolve("mods/game.jar")));
+        assertFalse(Files.exists(backup.resolve(".fabric/remappedJars/game.jar")));
+        assertEquals("new", Files.readString(runtime.resolve("mods/game.jar")));
+        assertEquals("base", Files.readString(runtime.resolve("config/local.json")));
+        for (int i = 0; i < 3; i++) {
+            RuntimeInstallation.install(env, runtime, "world", Map.of(), "version" + i);
+            RuntimeInstallation.markReady(runtime, "version" + i);
+        }
+        try (var items = Files.walk(temp)) {
+            var retained = items.filter(p -> p.endsWith("local/save.dat")).toList();
+            assertEquals(1, retained.size());
+            assertEquals("personal", Files.readString(retained.get(0)));
+            assertEquals("edit", Files.readString(retained.get(0).getParent().getParent().resolve("config/local.json")));
+        }
+    }
+
+    @Test
+    void sameLengthTamperRequiresFreshInstallation() throws Exception {
+        Path env = temp.resolve("environment"), runtime = temp.resolve("primary");
+        write(env.resolve("mods/test.jar"), "good");
+        RuntimeInstallation.install(env, runtime, "world", Map.of(), "version");
+        RuntimeInstallation.markReady(runtime, "version");
+        write(runtime.resolve("mods/test.jar"), "evil");
+        RuntimeInstallation.install(env, runtime, "world", Map.of(), "version");
+        assertEquals("good", Files.readString(runtime.resolve("mods/test.jar")));
+    }
+
     private static void write(Path path, String value) throws Exception {
         Files.createDirectories(path.getParent());
         Files.writeString(path, value);

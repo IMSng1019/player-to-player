@@ -226,11 +226,34 @@ class ExitTransactionClientTest {
             return CompletableFuture.completedFuture(beginAck(manifest, true));
         }));
 
-        new ExitTransactionClient(factory, attempt -> {
-        }).commitUntilAccepted(bundle);
+        assertFalse(new ExitTransactionClient(factory, attempt -> {
+        }).commitAndCheckDiscard(bundle), "旧中心没有明确确认是否放弃，允许退出但保留本地包");
 
         assertEquals(List.of(MessageType.EXIT_BEGIN), sent);
         assertTrue(factory.connections.isEmpty());
+    }
+
+    @Test
+    void cleanupRequiresExplicitPayloadConfirmationOnBothCommitAndReplay() {
+        ExitManifest manifest = manifest(Set.of());
+        ExitBundle bundle = new ExitBundle(manifest, Map.of(ID, new byte[]{1}), Map.of());
+        for (boolean replay : List.of(false, true)) {
+            for (boolean abandoned : List.of(false, true)) {
+                FakeFactory factory = new FakeFactory();
+                factory.connections.add(new ScriptedConnection(message -> {
+                    ControlMessage reply = switch (message.type()) {
+                        case EXIT_BEGIN -> beginAck(manifest, replay);
+                        case EXIT_PLAYER_DATA -> booleanAck(MessageType.EXIT_PLAYER_DATA, "written", true);
+                        case EXIT_COMMIT -> booleanAck(MessageType.EXIT_COMMIT, "committed", true);
+                        default -> throw new AssertionError(message.type());
+                    };
+                    reply.json().addProperty("abandoned", abandoned);
+                    return CompletableFuture.completedFuture(reply);
+                }));
+                assertEquals(!abandoned, new ExitTransactionClient(factory, ignored -> {})
+                        .commitAndCheckDiscard(bundle));
+            }
+        }
     }
 
     @Test

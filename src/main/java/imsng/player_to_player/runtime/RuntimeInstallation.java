@@ -1,5 +1,7 @@
 package imsng.player_to_player.runtime;
 
+import imsng.player_to_player.env.EnvironmentManifest;
+
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -16,8 +18,8 @@ import java.util.UUID;
 /** 已校验环境到独立计算实例的安装边界。 */
 public final class RuntimeInstallation {
     /** 只保留本机 Loader 已完成的派生缓存；临时文件、启动依赖和配置不能由旧实例继承。 */
-    private static final Set<String> LOADER_CACHES = Set.of(".fabric/remappedJars", ".fabric/processedMods");
-    private static final String CACHE_IDENTITY = "player-to-player/loader-cache.identity";
+    static final Set<String> LOADER_CACHES = Set.of(".fabric/remappedJars", ".fabric/processedMods");
+    static final String CACHE_IDENTITY = "player-to-player/loader-cache.identity";
     /** 这些值影响组世界演算；网络监听、认证、RCON 等必须由本机宿主控制。 */
     public static final Set<String> WORLD_SETTINGS = Set.of("difficulty", "gamemode", "hardcore",
             "pvp", "view-distance", "simulation-distance", "allow-nether", "spawn-animals",
@@ -40,11 +42,16 @@ public final class RuntimeInstallation {
 
     /**
      * 同一运行版本重新进入时，保留上一次本机生成的 Fabric 派生缓存，避免每次都重映射
-     * 游戏与预处理模组。完整环境指纹或 Java 运行时变化时自动冷启动；源环境仍重新安装、
-     * 由调用方按冻结清单复验，绝不把旧配置、旧模组或世界状态当作新环境。
+     * 游戏与预处理模组。逐路径校验通过才复用安装实例，完整环境指纹或 Java 运行时变化
+     * 时自动冷启动；最终由调用方按冻结清单复验。
      */
     public static Path install(Path environment, Path runtime, String worldPath,
                                Map<String, String> properties, String runtimeHash) throws IOException {
+        return install(environment, runtime, worldPath, properties, runtimeHash, null);
+    }
+
+    static Path install(Path environment, Path runtime, String worldPath,
+                        Map<String, String> properties, String runtimeHash, EnvironmentManifest frozen) throws IOException {
         Path source = environment.toAbsolutePath().normalize();
         Path target = runtime.toAbsolutePath().normalize();
         requireNoLinks(source);
@@ -54,31 +61,30 @@ public final class RuntimeInstallation {
         }
         String world = normalizedWorldPath(worldPath);
         Files.createDirectories(target.getParent());
+        EnvironmentManifest inventory = WorkerInstallationFiles.inventory(source, world, frozen);
+        boolean versioned = runtimeHash != null && !runtimeHash.isBlank();
+        if (versioned && WorkerInstallationFiles.reuse(target, inventory, cacheIdentity(runtimeHash))) {
+            writeSettings(target, properties);
+            return target;
+        }
         Path staging = Files.createTempDirectory(target.getParent(), ".runtime-install-");
         Path backup = target.resolveSibling(target.getFileName() + ".previous-" + UUID.randomUUID());
         boolean movedOld = false;
         try {
-            Files.walkFileTree(source, new SimpleFileVisitor<>() {
-                @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
-                        throws IOException {
-                    String relative = source.relativize(dir).toString().replace('\\', '/');
-                    if (!relative.isEmpty() && excluded(relative, world)) return FileVisitResult.SKIP_SUBTREE;
-                    requireNoLinks(dir);
-                    Files.createDirectories(staging.resolve(source.relativize(dir)));
-                    return FileVisitResult.CONTINUE;
+            WorkerInstallationFiles.record(staging, inventory);
+            // 仅安装刚确认的集合，避免第二次遍历把校验后新增的模组带入运行目录。
+            for (String relative : inventory.files().keySet()) {
+                Path file = source.resolve(relative).normalize();
+                Path copy = staging.resolve(relative).normalize();
+                if (!file.startsWith(source) || !copy.startsWith(staging)
+                        || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("运行环境包含非常规文件: " + relative);
                 }
-                @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
-                        throws IOException {
-                    String relative = source.relativize(file).toString().replace('\\', '/');
-                    if (excluded(relative, world)) return FileVisitResult.CONTINUE;
-                    if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
-                        throw new IOException("运行环境包含非常规文件: " + relative);
-                    }
-                    // Linux 上普通复制会把修改时间重置为安装时间，导致 Loader 将未变化的模组判为已更新。
-                    Files.copy(file, staging.resolve(source.relativize(file)), StandardCopyOption.COPY_ATTRIBUTES);
-                    return FileVisitResult.CONTINUE;
-                }
-            });
+                requireNoLinks(file);
+                Files.createDirectories(copy.getParent());
+                // Linux 上普通复制会重置修改时间，导致 Loader 把未变化的模组判为已更新。
+                Files.copy(file, copy, StandardCopyOption.COPY_ATTRIBUTES, LinkOption.NOFOLLOW_LINKS);
+            }
             reuseLoaderCaches(target, staging, runtimeHash);
             writeSettings(staging, properties);
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
@@ -93,22 +99,8 @@ public final class RuntimeInstallation {
                 }
                 throw failed;
             }
-            // 只保留上一次完整实例，避免每次加入都永久复制一套大型整合包。清理对象限定为
-            // 本安装器生成的同级“目标名.previous-UUID”普通目录；不跟随任何符号链接。
-            try (var siblings = Files.list(target.getParent())) {
-                String prefix = target.getFileName() + ".previous-";
-                for (Path old : siblings.toList()) {
-                    String name = old.getFileName().toString();
-                    if (old.equals(backup) || !name.startsWith(prefix)
-                            || !name.substring(prefix.length()).matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-                            || !Files.isDirectory(old, LinkOption.NOFOLLOW_LINKS)) continue;
-                    try { removeStaging(old); }
-                    catch (IOException cleanup) {
-                        org.slf4j.LoggerFactory.getLogger("player_to_player/runtime")
-                                .warn("旧运行目录暂未清理: {}", old);
-                    }
-                }
-            }
+            // 无版本的离线安装没有 READY 回调，保留上一版。计算进程则统一延后至 markReady。
+            if (!versioned) WorkerInstallationFiles.reclaim(target, backup);
             return target;
         } finally {
             if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) removeStaging(staging);
@@ -166,6 +158,7 @@ public final class RuntimeInstallation {
         requireNoLinks(marker);
         Files.createDirectories(marker.getParent());
         Files.writeString(marker, cacheIdentity(runtimeHash));
+        WorkerInstallationFiles.reclaim(runtime.toAbsolutePath().normalize(), null);
     }
 
     private static String cacheIdentity(String runtimeHash) {
@@ -182,7 +175,7 @@ public final class RuntimeInstallation {
         return relative.toString().replace('\\', '/');
     }
 
-    private static boolean excluded(String relative, String world) {
+    static boolean excluded(String relative, String world) {
         String lower = relative.toLowerCase(java.util.Locale.ROOT);
         String lowerWorld = world.toLowerCase(java.util.Locale.ROOT);
         if (lower.equals(lowerWorld) || lower.startsWith(lowerWorld + "/")) return true;
@@ -221,9 +214,9 @@ public final class RuntimeInstallation {
                 "eula=" + Boolean.parseBoolean(exported.getOrDefault("eula", "false")) + "\n");
     }
 
-    private static void requireNoLinks(Path path) throws IOException {
+    static void requireNoLinks(Path path) throws IOException {
         for (Path current = path; current != null; current = current.getParent()) {
-            if (Files.isSymbolicLink(current)) throw new IOException("运行环境路径不能经过符号链接: " + path);
+            imsng.player_to_player.util.ManagedPath.check(current);
         }
     }
 
@@ -232,8 +225,12 @@ public final class RuntimeInstallation {
     }
 
     /** 仅清理本次创建且已验证的暂存树，不跟随链接，不递归清理用户存档或旧运行目录。 */
-    private static void removeStaging(Path staging) throws IOException {
+    static void removeStaging(Path staging) throws IOException {
         Files.walkFileTree(staging, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                imsng.player_to_player.util.ManagedPath.check(dir, attrs);
+                return FileVisitResult.CONTINUE;
+            }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Files.delete(file);
                 return FileVisitResult.CONTINUE;

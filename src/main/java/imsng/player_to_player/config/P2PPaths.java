@@ -18,7 +18,7 @@ import java.nio.file.Path;
  *     config.json              # 世界配置
  *     primary/environment/     # 主客户端角色环境文件
  *     primary/data/            # 主客户端角色数据文件
- *     secondary/environment/   # 副客户端角色环境文件
+ *     secondary/environment/   # 副端独有的环境文件，公共项从主端下载缓存读取
  *     secondary/data/          # 副客户端角色数据文件
  * </pre>
  *

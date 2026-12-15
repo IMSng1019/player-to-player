@@ -40,6 +40,20 @@ public final class ClientEnvironmentCompatibility {
     /** 主计算进程使用 server；渲染进程使用 client。两者都按真正加载的 JAR 字节检查。 */
     public static List<String> check(Path environmentRoot, EnvironmentManifest manifest,
                                      Map<String, LoadedMod> loaded, String targetEnvironment) throws IOException {
+        return check(environmentRoot::resolve, manifest, loaded, targetEnvironment);
+    }
+
+    public static List<String> check(ClientEnvironmentView view, Map<String, LoadedMod> loaded) throws IOException {
+        return check(view::source, view.manifest(), loaded, "client");
+    }
+
+    @FunctionalInterface
+    private interface Source {
+        Path resolve(String path) throws IOException;
+    }
+
+    private static List<String> check(Source environmentRoot, EnvironmentManifest manifest,
+                                      Map<String, LoadedMod> loaded, String targetEnvironment) throws IOException {
         if (!targetEnvironment.equals("server") && !targetEnvironment.equals("client"))
             throw new IllegalArgumentException("未知 Fabric 运行端");
         List<String> problems = new ArrayList<>();

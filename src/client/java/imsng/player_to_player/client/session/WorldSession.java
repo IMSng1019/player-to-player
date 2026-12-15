@@ -525,7 +525,6 @@ public final class WorldSession {
 
             // ---- 3. 世界文件夹（<IP>+<世界名>）与世界配置 ----
             Path worldFolder = preflight.worldFolder();
-            paths.ensureWorldDirs(worldFolder);
             WorldConfig worldConfig = WorldConfig.loadOrCreate(
                     paths.worldConfig(worldFolder), preflight.address(), worldName);
             worldConfig.lastJoinedEpochMillis = System.currentTimeMillis();
@@ -587,6 +586,7 @@ public final class WorldSession {
             if (myGeneration != generation) return;
             worldConfig.lastEnvironmentHash = preflight.environments().snapshotId();
             worldConfig.save(paths.worldConfig(worldFolder));
+            imsng.player_to_player.client.env.ClientRuntimeProfile.afterLogin(worldFolder);
             EnvironmentLiveUpdates.start(cc, conn, worldFolder, preflight.info(), preflight.environments());
 
             // ---- 6. 角色申请与世界切换（Phase 2）----

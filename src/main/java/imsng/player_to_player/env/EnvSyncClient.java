@@ -17,10 +17,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 /**
  * 环境同步 —— 客户端侧驱动器。
@@ -99,10 +101,13 @@ public final class EnvSyncClient {
                     ManifestSnapshot snapshot = requestManifest(target, expectedSnapshotId);
                     EnvironmentContentReuse reuse = new EnvironmentContentReuse();
                     validateDestination(destination, snapshot.manifest());
+                    if (EnvironmentDirectoryTransaction.matches(Map.of(destination, snapshot.manifest()), () -> true)) {
+                        return snapshot.filteredHash();
+                    }
                     reuse.indexMatching(destination, snapshot.manifest());
                     try (EnvironmentDirectoryTransaction transaction = new EnvironmentDirectoryTransaction()) {
                         Path staging = transaction.stage(destination, snapshot.manifest());
-                        prepare(staging, snapshot, reuse);
+                        prepare(staging, snapshot, reuse, () -> true);
                         transaction.commit();
                     }
                     return snapshot.filteredHash();
@@ -125,6 +130,41 @@ public final class EnvSyncClient {
 
     public CompletableFuture<PairResult> syncPair(Path primaryDir, Path secondaryDir) {
         return syncPair(primaryDir, secondaryDir, null);
+    }
+
+    /**
+     * 客户端只读缓存入口。pending 为 true 时只预取更新，正式登录才允许切换缓存。
+     * 返回的两份清单始终为服务端原件，磁盘去重不影响分组时的版本和权限判定。
+     */
+    public CompletableFuture<PairResult> syncWorld(Path folder, String snapshotId, boolean pending,
+                                                   java.util.function.BooleanSupplier stillCurrent) {
+        WorldEnvironmentCache cache = new WorldEnvironmentCache(folder);
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                if (!stillCurrent.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                var first = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, snapshotId);
+                var second = requestManifest(ModPrefixResolver.Target.SECONDARY_CLIENT, first.snapshotId());
+                PairResult result = new PairResult(first.filteredHash(), second.filteredHash(), first.snapshotId(),
+                        first.manifest(), second.manifest());
+                cache.update(stillCurrent, () -> {
+                    if (!stillCurrent.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                    validateDestination(cache.primary, first.manifest());
+                    validateDestination(cache.secondary, second.manifest());
+                    var secondary = ClientEnvironmentView.secondaryFiles(result);
+                    if (pending) {
+                        publishPair(cache.pendingPrimary, cache.pendingSecondary, result,
+                                WorldEnvironmentCache.changes(cache.primary, first.manifest()),
+                                WorldEnvironmentCache.changes(cache.secondary, secondary), null, stillCurrent);
+                    } else {
+                        publishPair(cache.primary, cache.secondary, result, first.manifest(), secondary, cache, stillCurrent);
+                        cache.discardPending();
+                    }
+                });
+                return result;
+            } catch (IOException failure) {
+                throw new IllegalStateException("世界环境同步失败: " + failure.getMessage(), failure);
+            }
+        }, ThreadPools.io());
     }
 
     /**
@@ -163,20 +203,11 @@ public final class EnvSyncClient {
                             ModPrefixResolver.Target.PRIMARY_CLIENT, expectedSnapshotId);
                     ManifestSnapshot secondarySnapshot = requestManifest(
                             ModPrefixResolver.Target.SECONDARY_CLIENT, primarySnapshot.snapshotId());
-                    validateDestination(primary, primarySnapshot.manifest());
-                    validateDestination(secondary, secondarySnapshot.manifest());
-                    EnvironmentContentReuse reuse = new EnvironmentContentReuse();
-                    reuse.indexMatching(primary, primarySnapshot.manifest());
-                    reuse.indexMatching(secondary, secondarySnapshot.manifest());
-                    try (EnvironmentDirectoryTransaction transaction = new EnvironmentDirectoryTransaction()) {
-                        Path primaryStage = transaction.stage(primary, primarySnapshot.manifest());
-                        Path secondaryStage = transaction.stage(secondary, secondarySnapshot.manifest());
-                        prepare(primaryStage, primarySnapshot, reuse);
-                        prepare(secondaryStage, secondarySnapshot, reuse);
-                        transaction.commit(stillCurrent);
-                    }
-                    return new PairResult(primarySnapshot.filteredHash(), secondarySnapshot.filteredHash(),
+                    PairResult result = new PairResult(primarySnapshot.filteredHash(), secondarySnapshot.filteredHash(),
                             primarySnapshot.snapshotId(), primarySnapshot.manifest(), secondarySnapshot.manifest());
+                    publishPair(primary, secondary, result, result.primaryManifest(), result.secondaryManifest(),
+                            null, stillCurrent);
+                    return result;
                 } catch (SnapshotNotFoundException expired) {
                     if (expectedSnapshotId != null || attempt >= SNAPSHOT_RESTARTS) {
                         throw new IllegalStateException("双角色环境同步失败: 指定快照不存在或连续过期", expired);
@@ -189,6 +220,30 @@ public final class EnvSyncClient {
         }, ThreadPools.io());
     }
 
+    /** 所有路径都通过同一事务发布。待安装文件只是复用候选，命中也必须验证新清单的 SHA-256。 */
+    private void publishPair(Path primary, Path secondary, PairResult result, EnvironmentManifest first,
+                             EnvironmentManifest second, WorldEnvironmentCache pending,
+                             java.util.function.BooleanSupplier stillCurrent)
+            throws IOException {
+        validateDestination(primary, first);
+        validateDestination(secondary, second);
+        if (EnvironmentDirectoryTransaction.matches(Map.of(primary, first, secondary, second), stillCurrent)) return;
+        EnvironmentContentReuse reuse = new EnvironmentContentReuse();
+        if (pending != null) {
+            reuse.indexMatching(pending.pendingPrimary, first);
+            reuse.indexMatching(pending.pendingSecondary, second);
+        }
+        reuse.indexMatching(primary, first);
+        reuse.indexMatching(secondary, second);
+        try (var transaction = new EnvironmentDirectoryTransaction()) {
+            Path primaryStage = transaction.stage(primary, first);
+            Path secondaryStage = transaction.stage(secondary, second);
+            prepare(primaryStage, new ManifestSnapshot(result.snapshotId(), first.globalHash(), first), reuse, stillCurrent);
+            prepare(secondaryStage, new ManifestSnapshot(result.snapshotId(), second.globalHash(), second), reuse, stillCurrent);
+            transaction.commit(stillCurrent);
+        }
+    }
+
     /** 先验证旧目录中的对应路径，不能通过暂存下载绕过原有的符号链接拒绝规则。 */
     private static void validateDestination(Path destination, EnvironmentManifest manifest) throws IOException {
         for (String path : manifest.files().keySet()) {
@@ -197,18 +252,21 @@ public final class EnvSyncClient {
     }
 
     /** 空暂存目录只装入清单内容；按哈希复用旧目录及另一角色已完成的暂存文件。 */
-    private void prepare(Path staging, ManifestSnapshot snapshot, EnvironmentContentReuse reuse) throws IOException {
+    private void prepare(Path staging, ManifestSnapshot snapshot, EnvironmentContentReuse reuse,
+                         BooleanSupplier stillCurrent) throws IOException {
         int reused = 0;
         int downloaded = 0;
         for (var file : snapshot.manifest().files().entrySet()) {
+            EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
             if (reuse.copyTo(staging, file.getKey(), file.getValue())) {
                 reused++;
             } else {
-                downloadWithRetry(staging, snapshot.snapshotId(), file.getKey(), file.getValue());
+                downloadWithRetry(staging, snapshot.snapshotId(), file.getKey(), file.getValue(), stillCurrent);
                 downloaded++;
             }
             reuse.remember(staging, file.getKey(), file.getValue());
         }
+        EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
         EnvironmentDirectoryTransaction.verify(staging, snapshot.manifest());
         LOGGER.info("环境暂存校验完成: snapshot={} 文件={} 下载={} 复用={}",
                 snapshot.snapshotId(), snapshot.manifest().files().size(), downloaded, reused);
@@ -261,11 +319,11 @@ public final class EnvSyncClient {
 
     /** 下载单文件（哈希不匹配重试 {@value #HASH_RETRY} 次，仍失败抛异常终止整次同步）。 */
     private void downloadWithRetry(Path envDir, String snapshotId, String path,
-                                   EnvironmentManifest.Entry entry) throws IOException {
+                                   EnvironmentManifest.Entry entry, BooleanSupplier stillCurrent) throws IOException {
         IOException lastFailure = null;
         for (int attempt = 0; attempt <= HASH_RETRY; attempt++) {
             try {
-                downloadOne(envDir, snapshotId, path, entry);
+                downloadOne(envDir, snapshotId, path, entry, stillCurrent);
                 return;
             } catch (SnapshotNotFoundException e) {
                 throw e; // 快照级失败必须重拉清单，不能在旧 ID 上重复文件请求
@@ -284,7 +342,7 @@ public final class EnvSyncClient {
      * 拒绝意外残留，不能依赖源扫描器对 .tmp 的忽略策略来隐藏不完整下载。
      */
     private void downloadOne(Path envDir, String snapshotId, String path,
-                             EnvironmentManifest.Entry entry) throws IOException {
+                             EnvironmentManifest.Entry entry, BooleanSupplier stillCurrent) throws IOException {
         // 清单来自网络（服务端数据也按不可信处理）：防目录穿越，落点必须在环境目录内
         Path dest = EnvironmentContentReuse.resolveDestination(envDir, path);
         Files.createDirectories(dest.getParent());
@@ -298,6 +356,8 @@ public final class EnvSyncClient {
                 long offset = 0;
                 boolean last = false;
                 while (!last) {
+                    // 快速退服/重连时尽早释放同世界下载锁，取消后不再发起下一分块请求。
+                    EnvironmentDirectoryTransaction.requireCurrent(stillCurrent);
                     JsonObject req = new JsonObject();
                     req.addProperty("snapshotId", snapshotId);
                     req.addProperty("path", path);

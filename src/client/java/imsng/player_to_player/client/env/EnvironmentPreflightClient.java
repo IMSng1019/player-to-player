@@ -235,18 +235,18 @@ public final class EnvironmentPreflightClient {
             info = info.withControlPort(actualPort);
             var context = NodeContext.get();
             Path worldFolder = context.paths().worldFolder(active.key, info.worldName()).toAbsolutePath().normalize();
-            context.paths().ensureWorldDirs(worldFolder);
             Path primary = context.paths().environmentDir(worldFolder, ClientRole.PRIMARY);
             Path secondary = context.paths().environmentDir(worldFolder, ClientRole.SECONDARY);
             EnvSyncClient.PairResult pair = new EnvSyncClient(connection, context.config(), info.worldPath())
-                    .syncPair(primary, secondary, info.snapshotId(),
+                    .syncWorld(worldFolder, info.snapshotId(), false,
                             () -> STATE.current(active.epoch) && request == active).join();
             if (!STATE.current(active.epoch)) return;
             phase = "verify";
             ClientRuntimeProfile.Loaded current = loaded.get(60, TimeUnit.SECONDS);
-            List<String> mismatches = ClientEnvironmentCompatibility.check(secondary, pair.secondaryManifest(), current.mods());
+            var view = new imsng.player_to_player.env.ClientEnvironmentView(primary, secondary, pair);
+            List<String> mismatches = ClientEnvironmentCompatibility.check(view, current.mods());
             boolean launchedForRuntime = ClientRuntimeProfile.wasLaunchedFor(info.runtimeHash(), worldFolder);
-            boolean startupMatches = ClientRuntimeStartup.matches(info.runtimeHash(), pair.secondaryManifest(), info.worldPath());
+            boolean startupMatches = ClientRuntimeStartup.matches(info.runtimeHash(), view.manifest(), info.worldPath());
             if (!launchedForRuntime || !startupMatches || !mismatches.isEmpty()) {
                 // 只记录校验结论与模组ID，不打印启动参数/身份令牌。区分首次隔离启动和真正
                 // 的文件/模组差异，避免日志中只剩“下载成功→退出”却无法确定为何再次重启。
@@ -255,7 +255,7 @@ public final class EnvironmentPreflightClient {
                 client.execute(() -> { if (STATE.current(active.epoch)) screen.status("正在安装独立的客户端游戏环境…"); });
                 phase = "install";
                 ClientRuntimeProfile.Installation installation = ClientRuntimeProfile.install(
-                        worldFolder, secondary, pair.secondaryManifest(), info, current, active.key);
+                        worldFolder, view, view.manifest(), info, current, active.key);
                 LOGGER.info("[P2P-DIAG] event=preflight_installed epoch={} can_restart={} elapsed_ms={}",
                         active.epoch, installation.canLaunch(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                 String reason = mismatches.isEmpty() ? "环境已同步。启动配置需要在独立游戏实例中加载。"

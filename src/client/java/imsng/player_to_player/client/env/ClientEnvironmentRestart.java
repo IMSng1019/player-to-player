@@ -71,6 +71,8 @@ final class ClientEnvironmentRestart {
                 }
                 List<RestartTask> unfinished = store.recoverable();
                 if (!unfinished.isEmpty()) recovery = unfinished.get(0);
+                try { store.pruneCompleted(); }
+                catch (IOException failure) { LOGGER.warn("历史重启任务暂未清理", failure); }
             } catch (IOException failure) {
                 LOGGER.warn("无法读取或确认本机重启状态；不会据此再次自动启动游戏");
             }

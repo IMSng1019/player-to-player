@@ -72,6 +72,7 @@ public final class WorkerProcess {
         volatile Path saveDirectory;
         final Path worldFolder;
         volatile Process process;
+        volatile WorkerRuntimeLease lease;
         volatile boolean retired, exiting, closing, cancelled;
         volatile int gamePort;
         volatile String expectedRuntimeHash;
@@ -204,6 +205,7 @@ public final class WorkerProcess {
         }
         var startup = new imsng.player_to_player.util.WorkflowTrace("worker_start", session.id.toString());
         try {
+            session.lease = WorkerRuntimeLease.acquire(runtimeRoot);
             session.rpc.register(session.listener);
             session.listener.on(MessageType.HELLO, (connection, message) -> {
                 boolean valid = connection.remoteAddress() instanceof InetSocketAddress inet
@@ -250,7 +252,7 @@ public final class WorkerProcess {
             localProperties.put("p2p.local-port", "0");
             startupPhase(startup, progress, "worker_install_begin");
             Path working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
-                    localProperties, runtimeHash);
+                    localProperties, runtimeHash, primaryManifest);
             requireStarting(session);
             session.workingDirectory = working;
             startupPhase(startup, progress, "worker_verify_begin");
@@ -273,13 +275,18 @@ public final class WorkerProcess {
             String executable = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java";
             Path java = Path.of(System.getProperty("java.home"), "bin", executable);
             List<String> command = RuntimeLaunchCommand.build(java, working, savesRoot, saveName, session.sessionFile);
+            Path console = runtimeRoot.resolve("worker-console.log");
+            RuntimeInstallation.requireNoLinks(console);
+            try { imsng.player_to_player.util.LogRotation.rotateIfNeeded(console, 0); }
+            catch (IOException failure) { LOGGER.warn("计算进程控制台轮转失败，本次继续追加", failure); }
             // ProcessBuilder 不经过 shell；环境中任何脚本/JVM 参数均不能借此执行。
             synchronized (session) {
                 // 与dispose标记互斥：安装IO结束期间玩家可能已退出，不能在监听器被清理后
                 // 又创建一个失去管理的JVM，也不能把取消前的READY当成新会话的启动完成。
                 requireStarting(session);
                 session.process = new ProcessBuilder(command).directory(working.toFile())
-                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(runtimeRoot.resolve("worker-console.log").toFile())).start();
+                        .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(console.toFile())).start();
+                session.lease.register(session.process);
             }
             // 工作者的控制台追加写入独立文件。这里把父进程的启动计时和子 JVM 的 PID 连起来，
             // 即使 Fabric 初始化前就失败，也能定位到本次启动及其退出码。
@@ -309,6 +316,10 @@ public final class WorkerProcess {
                 LOGGER.warn("本机 Loader 缓存未获复用标记，下次启动将重新生成", cacheFailure);
             }
             startupPhase(startup, progress, "worker_ready");
+            UUID player = NodeContext.get().clientId();
+            ThreadPools.startBlocking("worker-reclaim", () -> WorkerExitBundleStore.retryCommitted(
+                    runtimeRoot, player, session.bundleFile, remote,
+                    () -> current == session && !session.closing && !session.exiting));
             startup.finish("ready");
             LOGGER.info("[P2P-DIAG] event=worker_ready runtime={} group={} term={} version={} elapsed_ms={}",
                     session.id, group, session.metadataTerm, session.metadataVersion, startup.elapsedMillis());
@@ -484,6 +495,13 @@ public final class WorkerProcess {
         return session.rpc.request(request.has("shutdownId") ? "exit_stop" : "stop", request)
                 .thenCompose(reply -> session.stopped)
                 .thenCompose(ignored -> flushStopped(session));
+    }
+
+    /** 仅在中心耐久接收本次完整提交后调用，拒绝跨会话回收其他退出包。 */
+    public static void discardCommittedExit(ExitManifest committed) {
+        Session session = current;
+        if (session == null || !session.exiting || !committed.equals(session.exitManifest)) return;
+        WorkerExitBundleStore.discardCommitted(session.bundleFile, committed);
     }
     public static void freeze(boolean frozen) {
         Session session = current;
@@ -696,8 +714,11 @@ public final class WorkerProcess {
             }
             // 只有操作系统确认旧JVM退出后才能允许下次安装/启动，Windows JAR锁和世界锁
             // 都属于进程生命周期，SERVER_STOPPED 或 RPC 断开本身不足以证明资源已释放。
-            synchronized (WorkerProcess.class) { if (current == session) current = null; }
             try { Files.deleteIfExists(session.sessionFile); } catch (IOException error) { LOGGER.warn("移除子进程会话文件失败", error); }
+            if (session.lease != null) {
+                try { session.lease.close(); } catch (IOException failure) { LOGGER.warn("释放计算进程目录锁失败", failure); }
+            }
+            synchronized (WorkerProcess.class) { if (current == session) current = null; }
             session.closed.complete(null);
         } catch (Throwable failure) {
             session.closed.completeExceptionally(failure);

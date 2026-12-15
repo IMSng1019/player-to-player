@@ -1,6 +1,7 @@
 package imsng.player_to_player.env;
 
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.ManagedPath;
 import imsng.player_to_player.util.Sha256;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,7 +87,7 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
         Path normalized = root.toAbsolutePath().normalize();
         if (normalized.getParent() == null) throw new IOException("不能把文件系统根目录作为环境目录");
         for (Path current = normalized; current != null; current = current.getParent()) {
-            if (Files.isSymbolicLink(current)) throw new IOException("环境目录不能经过符号链接: " + current);
+            ManagedPath.check(current);
         }
         if (Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
@@ -117,7 +118,7 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs)
                     throws IOException {
-                if (attrs.isSymbolicLink()) throw new IOException("环境包含目录链接: " + directory);
+                ManagedPath.check(directory, attrs);
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
@@ -180,8 +181,32 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
         }
     }
 
-    private static void requireCurrent(java.util.function.BooleanSupplier stillCurrent) {
+    static void requireCurrent(java.util.function.BooleanSupplier stillCurrent) {
         if (!stillCurrent.getAsBoolean()) throw new java.util.concurrent.CancellationException("环境同步会话已取消，拒绝发布旧目录");
+    }
+
+    /**
+     * 命中缓存也要通过提交屏障：不能在另一轮发布移动两个目录的间隙读到混合版本。
+     * 快照编号、大小、修改时间都不能代替实际内容和完整文件集校验。缺失或损坏时走
+     * 原有的空目录重建流程。由于不再重建，耗时哈希结束后还要再次核对登录代次。
+     */
+    static boolean matches(Map<Path, EnvironmentManifest> expected,
+                           java.util.function.BooleanSupplier stillCurrent) throws IOException {
+        synchronized (COMMIT_LOCK) {
+            requireCurrent(stillCurrent);
+            for (var entry : expected.entrySet()) {
+                Path root = entry.getKey();
+                validateRoot(root);
+                if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return false;
+                try {
+                    verify(root, entry.getValue());
+                } catch (IOException miss) {
+                    return false;
+                }
+            }
+            requireCurrent(stillCurrent);
+            return true;
+        }
     }
 
     /**
@@ -284,9 +309,14 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
     }
 
     /** 不跟随链接删除，仅在已保存的事务暂存/备份路径上调用。 */
-    private static void deleteTree(Path root) throws IOException {
+    static void deleteTree(Path root) throws IOException {
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return;
+        validateRoot(root);
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                ManagedPath.check(dir, attrs);
+                return FileVisitResult.CONTINUE;
+            }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Files.delete(file);
                 return FileVisitResult.CONTINUE;
