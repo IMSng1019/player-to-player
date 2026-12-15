@@ -104,6 +104,7 @@
   "controlPort": 25580,
   "relayPort": 25581,
   "p2pUdpPort": 0,
+  "p2pIpv6": true,
   "chunkClaimRetrySeconds": 10,
   "minFreeMemoryBytes": 536870912,
   "workerPrewarmMinFreeBytes": 4294967296,
@@ -127,8 +128,8 @@
 关键配置说明：
 
 - `mode`：节点运行模式。服务器环境首次默认 `server`，客户端环境首次默认 `client`。
-- `relayServerAddress`：独立中转端地址，格式为 `IP:端口` 或 `IP`。
-- `parentServerAddress`：仅中转端使用的上级服务端地址。
+- `relayServerAddress` 指定独立中转，`parentServerAddress` 指定中转端的上级中心。域名和 IPv4 可以直接加端口。IPv6 使用 `[IPv6地址]:端口`，裸 IPv6 使用对应的默认端口。
+- `p2pIpv6` 默认开启。中心和两个客户端都开启且支持双栈时，客户端会尝试通过公共 STUN 服务获取 IPv6 地址并与对端交换。希望仅使用 IPv4 打洞时，在中心或本机设为 `false` 并重启。此选项不改变控制和中转的 TCP 地址。
 - `serverActsAsRelay`：服务端是否兼任中转端。
 - `controlPort` / `relayPort`：控制面和中转面端口，均独立于 Minecraft 原版端口。客户端侧的这两个值只在收不到服务端端口同步时作为回退。
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
@@ -205,6 +206,7 @@ player-to-player/
 
 - Minecraft 原版端口、控制端口和中转端口相互独立，请分别配置防火墙和端口转发。
 - P2P 打洞使用 UDP，`p2pUdpPort: 0` 表示由系统分配本地端口。中心和双方客户端都支持时，每条连接独立探测映射，游戏隧道与预同步可以同时直连。严格 NAT 或 UDP 受限时仍建议保留中转。见[打洞对照测试与直连率统计](docs/verification/2026-12-16-udp-punch.md)。
+- 中心通过 IPv4 也能协调 IPv6 直连。两种地址都可用时，发起方采用先完成双向探测的路径。按同一会话号核对中心的 `broker_direct` 和客户端的 `punch_ready`，后者带有 `family=IPv4` 或 `family=IPv6`。见[双栈打洞验证](docs/verification/2026-12-16-ipv6-punch.md)。
 - 控制协议默认最大帧为 16 MiB，并带心跳、请求 ID、长度校验和超时处理。
 - P2P 数据通道使用 X25519 ECDH 派生 AES-256-GCM 会话密钥，并带递增 nonce 防重放。
 - 不要把 MySQL 密码、真实 IP、relay 地址或运行期世界数据提交到 Git；生产部署前应限制控制端口来源并配置备份策略。

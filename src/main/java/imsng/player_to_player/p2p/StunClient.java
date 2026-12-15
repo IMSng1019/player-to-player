@@ -6,7 +6,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
-import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
@@ -31,8 +31,7 @@ import java.util.concurrent.TimeUnit;
  *   <li>不做 MESSAGE-INTEGRITY / FINGERPRINT 校验（Binding 探测无凭据，
  *       同时校验响应来源和对应请求的事务 ID）。</li>
  * </ul>
- * <b>仅支持 IPv4</b>：本模组打洞面向家庭宽带场景，规范亦只要求 ipv4 中转地址；
- * 响应中地址族为 IPv6(0x02) 的属性直接跳过。
+ * IPv4 和 IPv6 独立收集。绑定查询必须返回与发送目的地相同地址族的映射。
  * <p>
  * <b>线程模型</b>：同一个 socket 同时向多台服务器发请求，只有一个阻塞接收者，
  * 必须在 {@code ThreadPools.io()} 上调用，严禁 MC 主线程/Netty 事件循环调用。
@@ -53,6 +52,9 @@ public final class StunClient {
     private static final int ATTR_XOR_MAPPED_ADDRESS = 0x0020;
     /** 地址族：IPv4。 */
     private static final int FAMILY_IPV4 = 0x01;
+    private static final int FAMILY_IPV6 = 0x02;
+    /** 首条映射可用后只给另一地址族一个短窗口，避免一条无响应的线路拖满 700ms。 */
+    private static final long OTHER_FAMILY_NANOS = TimeUnit.MILLISECONDS.toNanos(120);
 
     /** 接收缓冲：STUN 探测响应很小，512 字节绰绰有余。 */
     private static final int RECV_BUF_BYTES = 512;
@@ -76,7 +78,7 @@ public final class StunClient {
     }
 
     /**
-     * 启动时需要比较不同目的地的映射，撮合时只要首个有效结果。
+     * 启动时需要比较不同目的地的映射，撮合时每种地址族只要首个有效结果。
      * 各服务器有独立事务号，同一事务的重发复用该号。只向尚未回复的服务器重发。
      * 同一 socket 不能交给多个接收线程，否则会互相取走响应。
      */
@@ -100,20 +102,24 @@ public final class StunClient {
         int attempts = firstOnly ? 2 : 3;
         long window = TimeUnit.MILLISECONDS.toNanos(firstOnly ? 350 : 500);
         long start = System.nanoTime();
+        long budget = attempts * window;
         DatagramPacket recv = new DatagramPacket(new byte[RECV_BUF_BYTES], RECV_BUF_BYTES);
         try {
             for (int round = 1; round <= attempts && !pending.isEmpty(); round++) {
-                for (var entry : pending.entrySet()) {
+                for (var it = pending.entrySet().iterator(); it.hasNext();) {
+                    var entry = it.next();
                     byte[] request = buildBindingRequest(entry.getValue());
                     try {
                         socket.send(new DatagramPacket(request, request.length, entry.getKey()));
-                    } catch (IOException e) {
+                    } catch (IOException | IllegalArgumentException e) {
                         if (socket.isClosed()) return replies;
+                        // 本机可能只有 IPv4 协议栈。不可发送的地址不占用其他线路的时间。
+                        it.remove();
                         LOGGER.debug("STUN 发送失败: {}", e.getClass().getSimpleName());
                     }
                 }
                 while (!pending.isEmpty()) {
-                    long remaining = round * window - (System.nanoTime() - start);
+                    long remaining = Math.min(round * window, budget) - (System.nanoTime() - start);
                     if (remaining <= 0) break;
                     socket.setSoTimeout((int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
                     recv.setLength(RECV_BUF_BYTES);
@@ -126,11 +132,16 @@ public final class StunClient {
                     byte[] id = pending.get(source);
                     if (id == null) continue;
                     var mapped = parseResponse(Arrays.copyOf(recv.getData(), recv.getLength()), id);
-                    if (mapped.isEmpty()) continue;
+                    if (mapped.isEmpty() || !sameFamily(source, mapped.get())) continue;
                     replies.put(source, mapped.get());
-                    pending.remove(source);
-                    if (firstOnly) return replies;
+                    if (firstOnly) {
+                        pending.keySet().removeIf(server -> sameFamily(server, source));
+                        budget = Math.min(budget, System.nanoTime() - start + OTHER_FAMILY_NANOS);
+                    } else {
+                        pending.remove(source);
+                    }
                 }
+                if (System.nanoTime() - start >= budget || round * window >= budget) break;
             }
         } catch (IOException e) {
             LOGGER.debug("STUN 接收结束: {}", e.getClass().getSimpleName());
@@ -142,6 +153,10 @@ public final class StunClient {
             }
         }
         return replies;
+    }
+
+    private static boolean sameFamily(InetSocketAddress a, InetSocketAddress b) {
+        return (a.getAddress() instanceof Inet6Address) == (b.getAddress() instanceof Inet6Address);
     }
 
     /** 构造 Binding Request 帧：20 字节头，无属性。 */
@@ -206,35 +221,29 @@ public final class StunClient {
      * byte  0      保留
      * byte  1      地址族（0x01=IPv4，0x02=IPv6）
      * uint16 2-3   端口（XOR 版与 cookie 高 16 位异或）
-     * byte[] 4-    地址（XOR 版与 cookie 异或）
+     * byte[] 4-    地址（IPv4 与 cookie 异或，IPv6 与 cookie + 事务号异或）
      * </pre>
-     * 仅接受 IPv4；IPv6 返回 null（本模组打洞只做 IPv4，见类 Javadoc）。
      */
     private static InetSocketAddress parseAddressAttr(byte[] data, int start, int len, boolean xor) {
-        if (len != 8) {
-            return null; // IPv4 属性值固定 8 字节
-        }
+        if (len != 8 && len != 20) return null;
         int family = data[start + 1] & 0xFF;
-        if (family != FAMILY_IPV4) {
-            return null;
-        }
+        if (family != (len == 20 ? FAMILY_IPV6 : FAMILY_IPV4)) return null;
         int port = ((data[start + 2] & 0xFF) << 8) | (data[start + 3] & 0xFF);
-        byte[] addr = Arrays.copyOfRange(data, start + 4, start + 8);
+        byte[] addr = Arrays.copyOfRange(data, start + 4, start + len);
         if (xor) {
             port ^= MAGIC_COOKIE >>> 16;
-            addr[0] ^= (byte) (MAGIC_COOKIE >>> 24);
-            addr[1] ^= (byte) (MAGIC_COOKIE >>> 16);
-            addr[2] ^= (byte) (MAGIC_COOKIE >>> 8);
-            addr[3] ^= (byte) MAGIC_COOKIE;
+            // RFC 8489 §14.2。已校验过的报文头第 4 至 19 字节正好是完整的 128 位掩码。
+            for (int i = 0; i < addr.length; i++) addr[i] ^= data[4 + i];
         }
         try {
             InetAddress ip = InetAddress.getByAddress(addr);
-            if (!(ip instanceof Inet4Address) || port == 0 || ip.isAnyLocalAddress() || ip.isMulticastAddress()) {
+            if ((ip instanceof Inet6Address) != (family == FAMILY_IPV6)
+                    || port == 0 || ip.isAnyLocalAddress() || ip.isMulticastAddress()) {
                 return null;
             }
             return new InetSocketAddress(ip, port);
         } catch (IOException e) {
-            return null; // getByAddress 对 4 字节输入不会失败，防御性兜底
+            return null;
         }
     }
 }

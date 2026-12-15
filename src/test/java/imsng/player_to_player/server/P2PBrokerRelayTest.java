@@ -40,6 +40,79 @@ class P2PBrokerRelayTest {
     }
 
     @Test
+    void centerCanDisableIpv6EvenWhenBothClientsAdvertiseIt(@TempDir Path temp) throws Exception {
+        var config = new GlobalConfig();
+        config.p2pIpv6 = false;
+        start(config, temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            first.enableSessionEndpoint(true);
+            second.enableSessionEndpoint(true);
+            var id = first.connect(second);
+            var a = first.prepare(id);
+            var b = second.prepare(id);
+            assertFalse(a.json().has("ipv6"));
+            assertFalse(b.json().has("ipv6"));
+            first.answer(a, 31001, "2001:db8::1");
+            second.answer(b, 32001, "2001:db8::2");
+            first.checkEndpoint(id, 32001);
+            second.checkEndpoint(id, 31001);
+            first.success(id);
+            second.success(id);
+        } finally {
+            center.stop();
+        }
+    }
+
+    @Test
+    void onlyNegotiatedPublicIpv6ReachesThePeerAndWorksWithoutIpv4(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            first.enableSessionEndpoint(true);
+            second.enableSessionEndpoint(true);
+            String id = first.connect(second);
+            var a = first.prepare(id);
+            var b = second.prepare(id);
+            assertTrue(a.json().has("ipv6") && b.json().has("ipv6"));
+            first.answer(a, 0, "2001:db8::a");
+            second.answer(b, 32001, "2001:db8::b");
+            var toFirst = first.received.poll(3, TimeUnit.SECONDS);
+            var toSecond = second.received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(toFirst);
+            assertNotNull(toSecond);
+            assertEquals(32001, toFirst.json().get("port").getAsInt());
+            assertEquals(0, toSecond.json().get("port").getAsInt());
+            assertFalse(toSecond.json().has("passive"), "可向对方 IPv6 主动发包");
+            assertEquals(InetAddress.getByName("2001:db8::a"), InetAddress.getByName(toSecond.json().get("ip6").getAsString()));
+            assertEquals(32124, toFirst.json().get("port6").getAsInt());
+            first.success(id);
+            second.success(id);
+
+            for (String invalid : List.of("fe80::1%7", "::1", "fd00::1", "ff02::1", "::ffff:127.0.0.1", "example.invalid")) {
+                id = first.connect(second);
+                first.answer(first.prepare(id), 31002, invalid);
+                second.answer(second.prepare(id), 32002);
+                first.checkEndpoint(id, 32002);
+                second.checkEndpoint(id, 31002);
+                first.success(id);
+                second.success(id);
+            }
+            // 一方重报能力为旧版，会话端点仍可用，但绝不能下发未协商的 IPv6 信息。
+            second.enableSessionEndpoint();
+            id = first.connect(second);
+            a = first.prepare(id);
+            assertFalse(a.json().has("ipv6"));
+            first.answer(a, 31003, "2001:db8::a");
+            second.answer(second.prepare(id), 32003);
+            first.checkEndpoint(id, 32003);
+            second.checkEndpoint(id, 31003);
+            first.success(id);
+            second.success(id);
+        } finally {
+            center.stop();
+        }
+    }
+
+    @Test
     void missingReplyExpiresOnceAndDisabledRelayRejectsTheWaitingDialer(@TempDir Path temp) throws Exception {
         var config = new GlobalConfig();
         config.serverActsAsRelay = false;
@@ -228,7 +301,12 @@ class P2PBrokerRelayTest {
         }
 
         void enableSessionEndpoint() throws Exception {
+            enableSessionEndpoint(false);
+        }
+
+        void enableSessionEndpoint(boolean ipv6) throws Exception {
             var key = new JsonObject();
+            if (ipv6) key.addProperty("ipv6", true);
             key.addProperty("fingerprint", "a".repeat(64));
             key.addProperty("sessionEndpoint", true);
             key.addProperty("relayBarrier", true);
@@ -248,7 +326,15 @@ class P2PBrokerRelayTest {
         }
 
         void answer(ControlMessage request, int port) {
+            answer(request, port, null);
+        }
+
+        void answer(ControlMessage request, int port, String ip6) {
             var json = new JsonObject();
+            if (ip6 != null) {
+                json.addProperty("ip6", ip6);
+                json.addProperty("port6", 32124);
+            }
             json.add("sessionId", request.json().get("sessionId"));
             json.add("nat", new NatInfo(NatType.SYMMETRIC, port == 0 ? "" : host, port, 32123).toJson());
             connection.send(request.reply(MessageType.P2P_ENDPOINT_EXCHANGE, json, null));
@@ -260,6 +346,8 @@ class P2PBrokerRelayTest {
             assertEquals(MessageType.P2P_ENDPOINT_EXCHANGE, m.type());
             assertEquals(session, m.json().get("sessionId").getAsString());
             assertEquals(port, m.json().get("port").getAsInt());
+            assertFalse(m.json().has("ip6"));
+            assertFalse(m.json().has("port6"));
             assertTrue(m.json().get("sessionEndpoint").getAsBoolean());
             assertEquals(port == 0, m.json().has("passive"));
         }

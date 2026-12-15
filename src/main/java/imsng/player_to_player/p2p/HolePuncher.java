@@ -6,13 +6,15 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet6Address;
 import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -24,7 +26,7 @@ import java.util.concurrent.TimeUnit;
  * <pre>
  * 探测阶段（指数退避 200ms→400→800→1600ms 封顶，总超时 5 秒）：
  *   A ──"P2P1|PUNCH|sid"──→ B      收到 PUNCH 回 "P2P1|ACK|sid"
- *   任一方收到对方任意有效包（PUNCH/ACK/KEY）即确认打洞已通
+ *   发起方以首个往返成功的 ACK 选路。单向 PUNCH 只表明有入站包，不能确定回程可达
  * 密钥交换阶段（由 initiator=true 的一方发起）：
  *   I ──"P2P1|KEY|sid|"+X.509公钥──→ R    R 校验指纹通过后立即回自己的 KEY 包
  *   双方拿到对方公钥（且指纹校验通过）后各自 SessionCrypto.establish，进入加密通道
@@ -108,11 +110,22 @@ public final class HolePuncher {
     static P2PChannel punch(DatagramSocket socket, InetSocketAddress peerEndpoint,
                             String sessionId, boolean initiator, KeyPair keyPair,
                             String expectedPeerFingerprint, Runnable onPeerSeen) throws IOException {
+        return punchCandidates(socket, peerEndpoint == null ? List.of() : List.of(peerEndpoint),
+                NatDetector.ipv6Enabled(), sessionId, initiator, keyPair, expectedPeerFingerprint, onPeerSeen);
+    }
+
+    /**
+     * 多条路径共用一个 socket、一个接收循环和一份总时限。发起方只向一条确认过回程的路径
+     * 发送 KEY。接待方在实际收到并验证 KEY 的路径上应答，避免两端各自选择不同地址族。
+     */
+    static P2PChannel punchCandidates(DatagramSocket socket, List<InetSocketAddress> candidates,
+                                       boolean ipv6, String sessionId, boolean initiator, KeyPair keyPair,
+                                       String expectedPeerFingerprint, Runnable onPeerSeen) throws IOException {
         // 期望指纹先归一化：null = 未提供或非法 → 降级为"不认证"（向后兼容旧服务端）
         final String expectedFingerprint = KeyFingerprint.normalize(expectedPeerFingerprint);
         // 只有控制通道已经给出对方指纹时才允许被动接收，不能凭第一个陌生来源建立无认证通道。
-        if (peerEndpoint == null && expectedFingerprint == null) {
-            throw new IOException("被动打洞缺少对端公钥指纹");
+        if (candidates.size() != 1 && expectedFingerprint == null) {
+            throw new IOException("被动或多地址打洞缺少对端公钥指纹");
         }
         long started = System.nanoTime();
         // 密钥对优先用调用方传入的（与上报给服务端的指纹同源），缺省时才自建
@@ -131,11 +144,13 @@ public final class HolePuncher {
 
         // 使用单调时钟，避免系统校时延长打洞或让刚建立的会话立刻超时。
         // 只有本端有可用映射时，对方先发 PUNCH，本端收到后再按实际来源回包。
-        long nextSendAt = peerEndpoint == null ? TOTAL_TIMEOUT_MILLIS : 0;
+        var targets = new LinkedHashSet<>(candidates);
+        if (!ipv6) targets.removeIf(target -> target.getAddress() instanceof Inet6Address);
+        long nextSendAt = targets.isEmpty() ? TOTAL_TIMEOUT_MILLIS : 0;
         long interval = INITIAL_BACKOFF_MILLIS;
-        boolean peerSeen = false;     // 是否已收到对方任意有效包（打洞已通）
+        boolean peerSeen = false;     // 有入站包时暂缓中转，仍需检查回程
         byte[] peerKeyDer = null;     // 对方公钥（拿到即握手完成）
-        InetSocketAddress actualPeer = peerEndpoint; // 实际观测的对端地址（可能与下发值不同）
+        InetSocketAddress actualPeer = null;
 
         int originalTimeout = socket.getSoTimeout();
         try {
@@ -145,11 +160,11 @@ public final class HolePuncher {
                 if (now >= TOTAL_TIMEOUT_MILLIS) {
                     break; // 总超时
                 }
-                // 按退避周期发送：未通前发 PUNCH；打通后 initiator 发 KEY，responder 静默等 KEY
+                // 一路只能单向到达时仍要重试其他线路。接待方等发起方选定 KEY 的路径。
                 if (now >= nextSendAt) {
-                    if (!peerSeen) {
-                        sendTo(socket, punchPacket, actualPeer);
-                    } else if (initiator) {
+                    if (actualPeer == null) {
+                        for (var target : targets) sendTo(socket, punchPacket, target);
+                    } else {
                         sendTo(socket, ownKeyPacket, actualPeer);
                     }
                     nextSendAt = now + interval;
@@ -166,6 +181,8 @@ public final class HolePuncher {
                 } catch (SocketTimeoutException e) {
                     continue; // 窗口耗尽，回到发送判断
                 }
+                // 双栈 socket 即便只发 IPv4 也能接收 IPv6；未协商时不能被来包引导到另一地址族。
+                if (!ipv6 && recv.getAddress() instanceof Inet6Address) continue;
                 Packet packet = parse(recv.getData(), recv.getLength());
                 if (packet == null || !sessionId.equals(packet.sessionId())) {
                     continue; // 畸形包/其他会话的包：按不可信数据静默丢弃
@@ -176,28 +193,34 @@ public final class HolePuncher {
                 } else if (!"PUNCH".equals(packet.cmd()) && !"ACK".equals(packet.cmd())) {
                     continue;
                 }
-                // 对端地址修正：以有效包实际来源为准（NAT 改写源端口的情况）
-                SocketAddress source = recv.getSocketAddress();
-                if (source instanceof InetSocketAddress inet && !inet.equals(actualPeer)) {
-                    LOGGER.debug("会话 {} 对端地址修正", P2PSessions.parseUuid(sessionId));
-                    actualPeer = inet;
-                }
+                var source = (InetSocketAddress) recv.getSocketAddress();
+                if ("ACK".equals(packet.cmd()) && !targets.contains(source)) continue;
                 if (!peerSeen) {
-                    // 首次收到对方包：打洞已通；重置退避让 initiator 立即发 KEY
                     peerSeen = true;
                     onPeerSeen.run();
-                    nextSendAt = 0;
-                    interval = INITIAL_BACKOFF_MILLIS;
-                    LOGGER.debug("会话 {} 打洞探测已通", P2PSessions.parseUuid(sessionId));
                 }
                 switch (packet.cmd()) {
-                    case "PUNCH" ->
-                        // 回 ACK 让对方也确认打通
-                        sendTo(socket, ackPacket, actualPeer);
+                    case "PUNCH" -> {
+                        sendTo(socket, ackPacket, source);
+                        // 对方 NAT 可能改写源端口，也可能本端只有被动地址。补探实际来源，
+                        // 至多保留两条下发路径和两条观测路径，迟到的包不能覆盖已选线路。
+                        if (initiator && actualPeer == null && targets.size() < 4 && targets.add(source)) {
+                            sendTo(socket, punchPacket, source);
+                            nextSendAt = Math.min(nextSendAt, now + INITIAL_BACKOFF_MILLIS);
+                        }
+                    }
                     case "ACK" -> {
-                        // 仅用于确认打通，peerSeen 已置位，无需其他动作
+                        if (initiator && actualPeer == null) {
+                            actualPeer = source;
+                            nextSendAt = 0;
+                            interval = INITIAL_BACKOFF_MILLIS;
+                        }
                     }
                     case "KEY" -> {
+                        // 已选路后仅接受该路径的 KEY。兼容单地址旧端直接以 KEY 应答 PUNCH。
+                        if (initiator && actualPeer != null && !actualPeer.equals(source)) continue;
+                        if (initiator && actualPeer == null
+                                && (candidates.size() != 1 || !targets.contains(source))) continue;
                         byte[] der = packet.payload();
                         // ---- 控制信道指纹绑定校验 ----
                         // 只在"首次拿到对端公钥"时校验一次：对端密钥在本次会话内是固定的一把，
@@ -210,13 +233,14 @@ public final class HolePuncher {
                                 LOGGER.warn("[P2P-DIAG] event=punch_rejected session={} reason=fingerprint_mismatch",
                                         P2PSessions.parseUuid(sessionId));
                                 throw new IOException("对端公钥指纹不匹配（疑似 UDP 中间人）: 会话 "
-                                        + sessionId + ", 对端 " + actualPeer);
+                                        + sessionId);
                             }
                         } else {
                             // 旧服务端/降级：保持旧行为（明文公钥、无认证），但明确留下告警痕迹
                             LOGGER.warn("[P2P-DIAG] event=punch_unverified session={} reason=no_fingerprint",
                                     P2PSessions.parseUuid(sessionId));
                         }
+                        actualPeer = source;
                         peerKeyDer = der;
                         if (!initiator) {
                             // responder 收到 initiator 公钥后立即回自己的公钥
@@ -240,8 +264,7 @@ public final class HolePuncher {
             // 探测不通和已收到探测但未收到密钥需要分开排查，不能仅凭超时判断 NAT。
             LOGGER.info("[P2P-DIAG] event=punch_timeout session={} phase={} timeout_ms={}",
                     P2PSessions.parseUuid(sessionId), peerSeen ? "key_exchange" : "probe", TOTAL_TIMEOUT_MILLIS);
-            throw new IOException("打洞超时（" + TOTAL_TIMEOUT_MILLIS + "ms）: 会话 " + sessionId
-                    + ", 对端 " + peerEndpoint);
+            throw new IOException("打洞超时（" + TOTAL_TIMEOUT_MILLIS + "ms）: 会话 " + sessionId);
         }
 
         // 双方公钥齐备：协商会话密钥并启动加密通道
@@ -257,8 +280,9 @@ public final class HolePuncher {
         P2PChannel channel = new P2PChannel(socket, actualPeer, crypto, sessionId,
                 initiator ? null : ownKeyPacket);
         channel.start();
-        LOGGER.info("[P2P-DIAG] event=punch_ready session={} initiator={} verified={} endpoint_changed={} elapsed_ms={}",
-                channel.diagnosticSession(), initiator, expectedFingerprint != null, !actualPeer.equals(peerEndpoint),
+        LOGGER.info("[P2P-DIAG] event=punch_ready session={} initiator={} verified={} endpoint_changed={} family={} elapsed_ms={}",
+                channel.diagnosticSession(), initiator, expectedFingerprint != null, !candidates.contains(actualPeer),
+                actualPeer.getAddress() instanceof Inet6Address ? "IPv6" : "IPv4",
                 (System.nanoTime() - started) / 1_000_000);
         return channel;
     }
@@ -330,7 +354,7 @@ public final class HolePuncher {
     private static void sendTo(DatagramSocket socket, byte[] data, InetSocketAddress target) {
         try {
             socket.send(new DatagramPacket(data, data.length, target));
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             // Windows 上对不可达地址发包可能立刻抛 ICMP 相关异常，打洞中属正常现象
             LOGGER.debug("打洞探测包发送失败 -> {}: {}", target, e.toString());
         }

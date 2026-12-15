@@ -58,6 +58,9 @@ public final class GlobalConfig {
     /** P2P UDP 本地端口，0 = 随机分配。 */
     public int p2pUdpPort = 0;
 
+    /** 允许按会话探测并交换公网 IPv6。中心或任一客户端关闭时，该撮合只尝试 IPv4。 */
+    public boolean p2pIpv6 = true;
+
     // ------------------------------------------------------------ 区块与分组
 
     /**

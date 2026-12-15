@@ -1,11 +1,13 @@
 package imsng.player_to_player.p2p;
 
+import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
@@ -55,10 +57,15 @@ public final class NatDetector {
     /** 探测后寄存的 socket（供打洞复用）；探测失败/UDP 阻断时为 null。 */
     private static final AtomicReference<DatagramSocket> PROBE_SOCKET = new AtomicReference<>();
 
-    /** 撮合不等 DNS。启动时每解析出一个 IPv4 地址即可独立用于本轮探测。 */
+    /** 撮合不等 DNS。每个域名最多取一个 IPv4 和一个 IPv6 地址，限制探测流量。 */
     private static final Set<InetSocketAddress> RESOLVED = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private NatDetector() {
+    }
+
+    static boolean ipv6Enabled() {
+        var config = NodeContext.get().config();
+        return (config == null || config.p2pIpv6) && !Boolean.getBoolean("java.net.preferIPv4Stack");
     }
 
     /**
@@ -73,11 +80,13 @@ public final class NatDetector {
         for (String[] entry : STUN_SERVERS) {
             resolving.add(CompletableFuture.runAsync(() -> {
                 try {
+                    boolean need4 = true, need6 = ipv6Enabled();
                     for (var ip : InetAddress.getAllByName(entry[0])) {
-                        if (ip instanceof Inet4Address) {
-                            RESOLVED.add(new InetSocketAddress(ip, Integer.parseInt(entry[1])));
-                            break;
-                        }
+                        if (ip instanceof Inet4Address && need4) need4 = false;
+                        else if (ip instanceof Inet6Address && need6) need6 = false;
+                        else continue;
+                        RESOLVED.add(new InetSocketAddress(ip, Integer.parseInt(entry[1])));
+                        if (!need4 && !need6) break;
                     }
                 } catch (UnknownHostException e) {
                     LOGGER.debug("STUN 服务器 DNS 解析失败，跳过: {}", entry[0]);
@@ -92,17 +101,25 @@ public final class NatDetector {
      * 必须在稍后执行握手的同一个 socket 上查询。多路连接并存时，首个连接通常
      * 已经独占启动端口，新端口绝不能沿用它的映射。仅同端口查询超时保留旧候选。
      */
-    static NatInfo sessionEndpoint(DatagramSocket socket, NatInfo previous) {
+    static PunchEndpoints sessionEndpoints(DatagramSocket socket, NatInfo previous, boolean ipv6) {
         int port = socket.getLocalPort();
-        var mapped = StunClient.probe(socket, List.copyOf(RESOLVED), true).values().stream().findFirst();
-        if (mapped.isPresent()) {
-            var address = mapped.get();
-            var type = previous != null && previous.type() == NatType.SYMMETRIC
-                    ? NatType.SYMMETRIC : classify(List.of(address), port);
-            return new NatInfo(type, address.getAddress().getHostAddress(), address.getPort(), port);
+        NatInfo v4 = previous != null && previous.localPort() == port && previous.hasEndpoint()
+                ? previous : new NatInfo(NatType.UNKNOWN, "", 0, port);
+        InetSocketAddress v6 = null;
+        for (var address : StunClient.probe(socket, servers(ipv6), true).values()) {
+            if (address.getAddress() instanceof Inet6Address) {
+                v6 = address;
+            } else {
+                var type = previous != null && previous.type() == NatType.SYMMETRIC
+                        ? NatType.SYMMETRIC : classify(List.of(address), port);
+                v4 = new NatInfo(type, address.getAddress().getHostAddress(), address.getPort(), port);
+            }
         }
-        if (previous != null && previous.localPort() == port && previous.hasEndpoint()) return previous;
-        return new NatInfo(NatType.UNKNOWN, "", 0, port);
+        return new PunchEndpoints(v4, v6);
+    }
+
+    private static List<InetSocketAddress> servers(boolean ipv6) {
+        return RESOLVED.stream().filter(server -> ipv6 || server.getAddress() instanceof Inet4Address).toList();
     }
 
     /**
@@ -128,7 +145,8 @@ public final class NatDetector {
         }
         int localPort = socket.getLocalPort();
 
-        var observations = List.copyOf(StunClient.probe(socket, List.copyOf(RESOLVED), false).values());
+        // HELLO 里的 NAT 分类只描述 IPv4。IPv6 仅在本次撮合获准后探测和交换。
+        var observations = List.copyOf(StunClient.probe(socket, servers(false), false).values());
 
         if (observations.isEmpty()) {
             socket.close();

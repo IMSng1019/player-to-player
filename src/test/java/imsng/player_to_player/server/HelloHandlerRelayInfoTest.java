@@ -50,6 +50,23 @@ class HelloHandlerRelayInfoTest {
     }
 
     @Test
+    void ipv6RelayHandlesBracketedPortAndBareHost() {
+        var config = new GlobalConfig();
+        config.relayPort = 25581;
+        var ack = new JsonObject();
+        config.relayServerAddress = "[2001:db8::20]:31001";
+        HelloHandler.appendRelayInfo(config, ack);
+        assertEquals("2001:db8::20", ack.get("relayAddress").getAsString());
+        assertEquals(31001, ack.get("relayPort").getAsInt());
+        for (String address : java.util.List.of("2001:db8::20", "[2001:db8::20]")) {
+            config.relayServerAddress = address;
+            HelloHandler.appendRelayInfo(config, ack);
+            assertEquals("2001:db8::20", ack.get("relayAddress").getAsString());
+            assertEquals(25581, ack.get("relayPort").getAsInt());
+        }
+    }
+
+    @Test
     void notActingAsRelayStaysUnavailable() {
         PortSyncServer.publish(25580, 51234);
         GlobalConfig config = new GlobalConfig();

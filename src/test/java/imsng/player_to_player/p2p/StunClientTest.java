@@ -13,9 +13,64 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** 仅在本机回答 Binding 请求，测试不需要外部 STUN 服务。 */
 class StunClientTest {
+    @Test
+    void oneSocketCollectsBothFamiliesEvenWhenIpv4RepliesFirst() throws Exception {
+        var v4 = InetAddress.getByName("127.0.0.1");
+        var v6 = InetAddress.getByName("::1");
+        assumeTrue(!Boolean.getBoolean("java.net.preferIPv4Stack")
+                && java.net.NetworkInterface.getByInetAddress(v6) != null);
+        try (var client = new DatagramSocket(0); var a = new DatagramSocket(0, v4);
+             var b = new DatagramSocket(0, v6)) {
+            var first = (InetSocketAddress) a.getLocalSocketAddress();
+            var second = (InetSocketAddress) b.getLocalSocketAddress();
+            var query = CompletableFuture.supplyAsync(() -> StunClient.probe(client, List.of(first, second), true));
+            var request4 = receive(a);
+            var request6 = receive(b);
+            assertEquals(client.getLocalPort(), request6.getPort());
+            reply(a, request4, 31001, 12);
+            var address = InetAddress.getByName("2001:db8:1234:5678:11:2233:4455:6677");
+            reply6(b, request6, address, 32853, true);
+            var replies = query.get(2, TimeUnit.SECONDS);
+            assertEquals(31001, replies.get(first).getPort());
+            assertEquals(new InetSocketAddress(address, 32853), replies.get(second),
+                    "首个 IPv4 响应不得提前结束 IPv6 查询");
+        }
+    }
+
+    @Test
+    void supportsPlainIpv6AndRejectsResponsesOfTheWrongFamily() throws Exception {
+        var v6 = InetAddress.getByName("::1");
+        assumeTrue(!Boolean.getBoolean("java.net.preferIPv4Stack")
+                && java.net.NetworkInterface.getByInetAddress(v6) != null);
+        try (var client = new DatagramSocket(0); var server = new DatagramSocket(0, v6)) {
+            var query = CompletableFuture.supplyAsync(() ->
+                    StunClient.query(client, (InetSocketAddress) server.getLocalSocketAddress()));
+            var request = receive(server);
+            reply(server, request, 2345, 12);
+            var address = InetAddress.getByName("2001:db8::7");
+            reply6(server, request, address, 31002, false);
+            assertEquals(new InetSocketAddress(address, 31002), query.get(2, TimeUnit.SECONDS).orElseThrow());
+        }
+    }
+
+    /** 用 16 字节测试地址编码一份完整的 STUN 响应，掩码由 cookie 和该请求的事务号构成。 */
+    private static void reply6(DatagramSocket server, DatagramPacket request, InetAddress address,
+                               int port, boolean xor) throws IOException {
+        var response = ByteBuffer.allocate(44);
+        response.putShort((short) 0x0101).putShort((short) 24).put(request.getData(), 4, 16);
+        response.putShort((short) (xor ? 0x20 : 1)).putShort((short) 20).putShort((short) 2);
+        response.putShort((short) (xor ? port ^ 0x2112 : port));
+        byte[] bytes = address.getAddress();
+        for (int i = 0; i < 16; i++) {
+            response.put((byte) (xor ? bytes[i] ^ request.getData()[4 + i] : bytes[i]));
+        }
+        server.send(new DatagramPacket(response.array(), 44, request.getSocketAddress()));
+    }
+
     @Test
     void repliesAreMatchedPerServerEvenWhenTheFirstServerIsSilent() throws Exception {
         var loopback = InetAddress.getLoopbackAddress();

@@ -23,13 +23,17 @@ class P2PSessionEndpointTest {
         var loopback = InetAddress.getLoopbackAddress();
         var broker = new ControlServer(loopback.getHostAddress(), 0);
         var clients = new LinkedBlockingQueue<ControlConnection>();
+        var keys = new LinkedBlockingQueue<JsonObject>();
         var results = new LinkedBlockingQueue<ControlMessage>();
         var ready = new LinkedBlockingQueue<P2PTransport>();
         broker.on(MessageType.HELLO, (c, m) -> {
             c.setPeerId(UUID.randomUUID());
             c.send(m.reply(MessageType.HELLO_ACK, null, null));
         });
-        broker.on(MessageType.P2P_KEY_REPORT, (c, m) -> clients.add(c));
+        broker.on(MessageType.P2P_KEY_REPORT, (c, m) -> {
+            clients.add(c);
+            keys.add(m.json());
+        });
         broker.on(MessageType.P2P_RESULT, (c, m) -> results.add(m));
         broker.start();
         var ctx = NodeContext.get();
@@ -45,6 +49,8 @@ class P2PSessionEndpointTest {
             P2PSessions.addListener((id, remote, transport, initiator) -> ready.add(transport));
             var server = clients.poll(3, TimeUnit.SECONDS);
             assertNotNull(server);
+            assertEquals(!Boolean.getBoolean("java.net.preferIPv4Stack"),
+                    keys.poll(3, TimeUnit.SECONDS).has("ipv6"), "客户端应在本次控制连接上声明 IPv6 能力");
             String first = UUID.randomUUID().toString();
             String second = UUID.randomUUID().toString();
             int portA = prepare(server, first);

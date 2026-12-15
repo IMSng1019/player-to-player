@@ -3,6 +3,7 @@ package imsng.player_to_player.proxy;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.config.P2PPaths;
+import imsng.player_to_player.config.ServiceAddress;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.env.EnvSyncClient;
 import imsng.player_to_player.env.EnvSyncServerHandlers;
@@ -142,19 +143,8 @@ public final class ProxyEnvService {
         if (!running) {
             return false;
         }
-        String host = parent;
-        int port = config.controlPort;
-        // 支持 "host:端口" 与纯 "host"；仅恰有一个冒号时拆分（防误截 IPv6）
-        int colon = parent.lastIndexOf(':');
-        if (colon > 0 && parent.indexOf(':') == colon && colon < parent.length() - 1) {
-            try {
-                port = Integer.parseInt(parent.substring(colon + 1));
-                host = parent.substring(0, colon);
-            } catch (NumberFormatException ignored) {
-                // 冒号后不是数字：整串当主机名
-            }
-        }
-        ControlClient cc = new ControlClient(host, port);
+        var endpoint = ServiceAddress.parse(parent, config.controlPort);
+        ControlClient cc = new ControlClient(endpoint.host(), endpoint.port());
         boolean sourceUpdateBegun = false;
         boolean publishUpdate = false;
         EnvironmentSnapshotManager manager = null;

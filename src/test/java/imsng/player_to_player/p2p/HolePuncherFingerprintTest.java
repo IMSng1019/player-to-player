@@ -9,6 +9,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -188,6 +189,119 @@ class HolePuncherFingerprintTest {
                         "握手补偿路径必须保持可用（指纹校验不得关掉 handshakeReply）");
             } finally {
                 channel.close();
+            }
+        }
+    }
+
+    @Test
+    void disabledIpv6IgnoresIncomingProbesOnTheDualStackSocket() throws Exception {
+        var v6 = InetAddress.getByName("::1");
+        org.junit.jupiter.api.Assumptions.assumeTrue(!Boolean.getBoolean("java.net.preferIPv4Stack")
+                && java.net.NetworkInterface.getByInetAddress(v6) != null);
+        var ctx = imsng.player_to_player.core.NodeContext.get();
+        var previous = ctx.config();
+        var config = new imsng.player_to_player.config.GlobalConfig();
+        config.p2pIpv6 = false;
+        ctx.setConfig(config);
+        try (var local = new DatagramSocket(0); var unrelated = new DatagramSocket(0, v6);
+             var peer = new FakeKeyPeer(SessionCrypto.generateKeyPair())) {
+            var punch = HolePuncher.textPacket("PUNCH", SESSION);
+            unrelated.send(new DatagramPacket(punch, punch.length, v6, local.getLocalPort()));
+            var channel = HolePuncher.punch(local, peer.localAddress(), SESSION, true, null, KeyFingerprint.of(peer.replyKey));
+            try {
+                assertEquals(peer.localAddress(), channel.peer());
+                unrelated.setSoTimeout(150);
+                assertThrows(java.net.SocketTimeoutException.class, () -> receiveCommand(unrelated));
+            } finally {
+                channel.close();
+            }
+        } finally {
+            ctx.setConfig(previous);
+        }
+    }
+
+    @Test
+    void oneWayPunchCannotDivertTheKeyFromTheAcknowledgedRoute() throws Exception {
+        InetAddress v6 = InetAddress.getByName("::1");
+        org.junit.jupiter.api.Assumptions.assumeTrue(!Boolean.getBoolean("java.net.preferIPv4Stack")
+                && java.net.NetworkInterface.getByInetAddress(v6) != null);
+        try (var local = new DatagramSocket(0); var v4 = loopbackSocket(); var oneWay = new DatagramSocket(0, v6)) {
+            // IPv6 只有来程能通，预先注入 PUNCH；IPv4 正常完成双向探测。
+            var a = new InetSocketAddress(v6, local.getLocalPort());
+            var b = new InetSocketAddress(v4.getLocalAddress(), local.getLocalPort());
+            byte[] incoming = HolePuncher.textPacket("PUNCH", SESSION);
+            oneWay.send(new DatagramPacket(incoming, incoming.length, a));
+            var key = SessionCrypto.generateKeyPair();
+            var own = SessionCrypto.generateKeyPair();
+            var future = CompletableFuture.supplyAsync(() -> punchOrFail(local,
+                    (InetSocketAddress) v4.getLocalSocketAddress(), own, KeyFingerprint.of(key), true));
+            v4.setSoTimeout(2000);
+            oneWay.setSoTimeout(2000);
+            assertEquals("PUNCH", receiveCommand(v4));
+            assertEquals("ACK", receiveCommand(oneWay));
+            assertEquals("PUNCH", receiveCommand(oneWay), "新观测到的地址先验证回程");
+            byte[] ack = HolePuncher.textPacket("ACK", SESSION);
+            v4.send(new DatagramPacket(ack, ack.length, b));
+            // 另一族的迟到探测也不能改变已选线路。
+            oneWay.send(new DatagramPacket(incoming, incoming.length, a));
+            assertEquals("KEY", receiveCommand(v4));
+            byte[] reply = HolePuncher.keyPacket(SESSION, SessionCrypto.encodePublicKey(key));
+            v4.send(new DatagramPacket(reply, reply.length, b));
+            var channel = future.get(2, TimeUnit.SECONDS);
+            try {
+                assertEquals(v4.getLocalSocketAddress(), channel.peer());
+                assertEquals("ACK", receiveCommand(oneWay));
+            } finally {
+                channel.close();
+            }
+        }
+    }
+
+    private static String receiveCommand(DatagramSocket socket) throws IOException {
+        var packet = new DatagramPacket(new byte[256], 256);
+        socket.receive(packet);
+        return HolePuncher.parse(packet.getData(), packet.getLength()).cmd();
+    }
+
+    @Test
+    void dualStackUsesTheWorkingFamilyAndDeliversEncryptedTrafficBothWays() throws Exception {
+        var v6 = InetAddress.getByName("::1");
+        var v4 = InetAddress.getByName("127.0.0.1");
+        org.junit.jupiter.api.Assumptions.assumeTrue(!Boolean.getBoolean("java.net.preferIPv4Stack")
+                && java.net.NetworkInterface.getByInetAddress(v6) != null);
+        // 分别阻断 IPv4、阻断 IPv6，以及两条都可用时，两端必须选中同一条路径。
+        for (int blocked : List.of(4, 6, 0)) {
+            try (var a = new DatagramSocket(0); var b = new DatagramSocket(0);
+                 var sink = new DatagramSocket(0)) {
+                var keyA = SessionCrypto.generateKeyPair();
+                var keyB = SessionCrypto.generateKeyPair();
+                var toB = List.of(new InetSocketAddress(v6, (blocked == 6 ? sink : b).getLocalPort()),
+                        new InetSocketAddress(v4, (blocked == 4 ? sink : b).getLocalPort()));
+                var toA = List.of(new InetSocketAddress(v6, (blocked == 6 ? sink : a).getLocalPort()),
+                        new InetSocketAddress(v4, (blocked == 4 ? sink : a).getLocalPort()));
+                var future = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return HolePuncher.punchCandidates(b, toA, true, SESSION, false, keyB, KeyFingerprint.of(keyA), () -> {});
+                    } catch (IOException e) {
+                        throw new IllegalStateException(e);
+                    }
+                });
+                var first = HolePuncher.punchCandidates(a, toB, true, SESSION, true, keyA, KeyFingerprint.of(keyB), () -> {});
+                var second = future.get(3, TimeUnit.SECONDS);
+                try {
+                    assertEquals(first.peer().getAddress(), second.peer().getAddress());
+                    if (blocked != 0) assertEquals(blocked == 4 ? v6 : v4, first.peer().getAddress());
+                    var received = new java.util.concurrent.LinkedBlockingQueue<byte[]>();
+                    first.setReceiver(received::add);
+                    second.setReceiver(firstPacket -> second.send(firstPacket));
+                    var payload = new byte[ReliableChannel.CHUNK_BYTES + 5];
+                    payload[0] = (byte) blocked;
+                    first.send(payload);
+                    assertArrayEquals(payload, received.poll(2, TimeUnit.SECONDS));
+                } finally {
+                    first.close();
+                    second.close();
+                }
             }
         }
     }

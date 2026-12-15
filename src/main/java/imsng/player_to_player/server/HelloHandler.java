@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.compute.ComputeScore;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
+import imsng.player_to_player.config.ServiceAddress;
 import imsng.player_to_player.env.EnvironmentSnapshot;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
 import imsng.player_to_player.netproto.ControlConnection;
@@ -212,19 +213,9 @@ public final class HelloHandler implements MessageHandler {
         int relayPort = config.relayPort;
         String cfgAddr = config.relayServerAddress == null ? "" : config.relayServerAddress.trim();
         if (!cfgAddr.isEmpty()) {
-            // 配置支持 "ip:端口" 与纯 "ip" 两种写法；仅当恰有一个冒号时拆分端口，
-            // 避免把 IPv6 地址（多冒号）错误截断
-            int colon = cfgAddr.lastIndexOf(':');
-            if (colon > 0 && cfgAddr.indexOf(':') == colon && colon < cfgAddr.length() - 1) {
-                try {
-                    relayPort = Integer.parseInt(cfgAddr.substring(colon + 1));
-                    relayAddress = cfgAddr.substring(0, colon);
-                } catch (NumberFormatException e) {
-                    relayAddress = cfgAddr; // 冒号后不是数字：整串当作主机名，端口用默认
-                }
-            } else {
-                relayAddress = cfgAddr;
-            }
+            var relay = ServiceAddress.parse(cfgAddr, relayPort);
+            relayAddress = relay.host();
+            relayPort = relay.port();
         } else if (!config.serverActsAsRelay) {
             relayPort = 0; // 既无独立中转又不兼任：显式告知客户端没有中转可用
         }

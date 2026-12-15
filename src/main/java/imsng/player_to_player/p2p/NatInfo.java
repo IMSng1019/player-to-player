@@ -18,8 +18,12 @@ public record NatInfo(NatType type, String publicIp, int publicPort, int localPo
     /** 未探测状态的占位值。 */
     public static final NatInfo UNKNOWN = new NatInfo(NatType.UNKNOWN, "", 0, 0);
 
-    /** 本轮 STUN 只可能返回 IPv4 字面量，不让上报的主机名在其他玩家机器上触发 DNS。 */
+    /** 兼容字段只接收 IPv4 字面量。IPv6 候选由 PunchEndpoints 独立处理。 */
     public boolean hasEndpoint() {
+        return validIpv4(publicIp, publicPort);
+    }
+
+    static boolean validIpv4(String publicIp, int publicPort) {
         if (publicPort <= 0 || publicPort > 65535 || publicIp == null
                 || !NetUtil.isValidIpV4Address(publicIp)) return false;
         int first = Integer.parseInt(publicIp.substring(0, publicIp.indexOf('.')));

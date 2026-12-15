@@ -8,6 +8,7 @@ import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.p2p.NatInfo;
 import imsng.player_to_player.p2p.P2PKeyGate;
+import imsng.player_to_player.p2p.PunchEndpoints;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
@@ -93,6 +94,7 @@ public final class P2PBrokerHandlers {
         final ControlConnection first, second;
         final long createdAtMillis = System.currentTimeMillis();
         final JsonObject relayInfo = new JsonObject();
+        final boolean allowIpv6;
         final java.util.Set<UUID> offers = new java.util.HashSet<>();
         final Map<UUID, ControlMessage> successes = new java.util.HashMap<>();
         volatile boolean relayPreparation;
@@ -102,6 +104,7 @@ public final class P2PBrokerHandlers {
             this.second = second;
             requester = first.peerId();
             target = second.peerId();
+            allowIpv6 = config.p2pIpv6;
             HelloHandler.appendRelayInfo(config, relayInfo);
         }
 
@@ -355,7 +358,8 @@ public final class P2PBrokerHandlers {
         if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.report(clientId, rawFingerprint,
                 JsonUtil.getBoolean(message.json(), "relayPreparation", false),
                 JsonUtil.getBoolean(message.json(), "relayBarrier", false),
-                JsonUtil.getBoolean(message.json(), "sessionEndpoint", false)))) {
+                JsonUtil.getBoolean(message.json(), "sessionEndpoint", false),
+                JsonUtil.getBoolean(message.json(), "ipv6", false)))) {
             LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
                     rawFingerprint.length(), clientId);
             return;
@@ -447,8 +451,11 @@ public final class P2PBrokerHandlers {
         if (requesterFingerprint != null && targetFingerprint != null
                 && KEY_GATE.supportsSessionEndpoint(session.requester)
                 && KEY_GATE.supportsSessionEndpoint(session.target)) {
-            var first = prepareEndpoint(session.first, sessionId);
-            var second = prepareEndpoint(session.second, sessionId);
+            // 中心的控制连接本身可以走 IPv4，双栈探测只在三方都允许的撮合中启用。
+            boolean ipv6 = session.allowIpv6 && KEY_GATE.supportsIpv6(session.requester)
+                    && KEY_GATE.supportsIpv6(session.target);
+            var first = prepareEndpoint(session.first, sessionId, ipv6);
+            var second = prepareEndpoint(session.second, sessionId, ipv6);
             first.thenAcceptBoth(second, (a, b) -> {
                 if (SESSIONS.get(sessionId) != session || !session.active()) {
                     SESSIONS.remove(sessionId, session);
@@ -458,7 +465,8 @@ public final class P2PBrokerHandlers {
                 sendExchange(sessionId, session, a, b, requesterFingerprint, targetFingerprint, true);
             });
         } else {
-            sendExchange(sessionId, session, HelloHandler.natOf(session.requester), HelloHandler.natOf(session.target),
+            sendExchange(sessionId, session, new PunchEndpoints(HelloHandler.natOf(session.requester), null),
+                    new PunchEndpoints(HelloHandler.natOf(session.target), null),
                     requesterFingerprint, targetFingerprint, false);
         }
         if (requesterFingerprint == null || targetFingerprint == null) {
@@ -473,36 +481,45 @@ public final class P2PBrokerHandlers {
      * 复用控制通道的请求号，把响应绑定到指定连接和请求。只保留解码后的短字段，
      * 错误、超时或会话号不匹配都视为没有可用映射，不将旧端口冒充新 socket 的地址。
      */
-    private static CompletableFuture<NatInfo> prepareEndpoint(ControlConnection connection, UUID id) {
+    private static CompletableFuture<PunchEndpoints> prepareEndpoint(ControlConnection connection, UUID id, boolean ipv6) {
         var json = new JsonObject();
         json.addProperty("sessionId", id.toString());
         json.addProperty("prepareEndpoint", true);
+        if (ipv6) json.addProperty("ipv6", true);
         return connection.request(ControlMessage.of(MessageType.P2P_ENDPOINT_EXCHANGE, json))
                 .thenApply(reply -> {
                     var body = reply.json();
                     if (reply.type() != MessageType.P2P_ENDPOINT_EXCHANGE
-                            || !id.toString().equals(JsonUtil.getString(body, "sessionId", ""))
-                            || !body.has("nat") || !body.get("nat").isJsonObject()) return NatInfo.UNKNOWN;
-                    var nat = NatInfo.fromJson(body.getAsJsonObject("nat"));
-                    return nat.hasEndpoint() ? nat : NatInfo.UNKNOWN;
+                            || !id.toString().equals(JsonUtil.getString(body, "sessionId", ""))) return PunchEndpoints.EMPTY;
+                    var nat = body.has("nat") && body.get("nat").isJsonObject()
+                            ? NatInfo.fromJson(body.getAsJsonObject("nat")) : NatInfo.UNKNOWN;
+                    return new PunchEndpoints(nat.hasEndpoint() ? nat : NatInfo.UNKNOWN,
+                            ipv6 ? PunchEndpoints.readIpv6(body) : null);
                 })
-                .exceptionally(failure -> NatInfo.UNKNOWN)
-                .completeOnTimeout(NatInfo.UNKNOWN, ENDPOINT_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+                .exceptionally(failure -> PunchEndpoints.EMPTY)
+                .completeOnTimeout(PunchEndpoints.EMPTY, ENDPOINT_WAIT_MILLIS, TimeUnit.MILLISECONDS);
     }
 
-    private static void sendExchange(UUID id, PunchSession session, NatInfo a, NatInfo b,
+    private static void sendExchange(UUID id, PunchSession session, PunchEndpoints a, PunchEndpoints b,
                                      String firstKey, String secondKey, boolean prepared) {
-        var first = exchangeMessage(id, session.target, b, true, secondKey, session.relayPreparation);
-        var second = exchangeMessage(id, session.requester, a, false, firstKey, session.relayPreparation);
+        var first = exchangeMessage(id, session.target, b.ipv4(), true, secondKey, session.relayPreparation);
+        var second = exchangeMessage(id, session.requester, a.ipv4(), false, firstKey, session.relayPreparation);
         if (prepared) {
             first.json().addProperty("sessionEndpoint", true);
             second.json().addProperty("sessionEndpoint", true);
+            if (a.ipv6() != null || b.ipv6() != null) {
+                first.json().addProperty("ipv6", true);
+                second.json().addProperty("ipv6", true);
+                b.appendIpv6(first.json());
+                a.appendIpv6(second.json());
+            }
             // 一方缺少公网地址时，另一方可能有公网 IP 或允许外部先发包。
             // 双方都无映射则各自快失败，无需在两个被动 socket 上空等。
-            if (a.hasEndpoint() && !b.hasEndpoint()) first.json().addProperty("passive", true);
-            if (b.hasEndpoint() && !a.hasEndpoint()) second.json().addProperty("passive", true);
-            LOGGER.info("[P2P-DIAG] event=broker_endpoints session={} mapped={}", id,
-                    (a.hasEndpoint() ? 1 : 0) + (b.hasEndpoint() ? 1 : 0));
+            if (a.available() && !b.available()) first.json().addProperty("passive", true);
+            if (b.available() && !a.available()) second.json().addProperty("passive", true);
+            LOGGER.info("[P2P-DIAG] event=broker_endpoints session={} mapped={} ipv6={}", id,
+                    (a.available() ? 1 : 0) + (b.available() ? 1 : 0),
+                    (a.ipv6() != null ? 1 : 0) + (b.ipv6() != null ? 1 : 0));
         }
         session.first.send(first);
         session.second.send(second);

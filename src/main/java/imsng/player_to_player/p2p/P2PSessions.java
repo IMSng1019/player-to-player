@@ -17,6 +17,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -345,14 +346,17 @@ public final class P2PSessions {
                     if (RESERVED.remove(id, reservation)) reservation.socket.close();
                 }
             }, 5, TimeUnit.SECONDS);
-            var endpoint = NatDetector.sessionEndpoint(reservation.socket, previous);
+            boolean ipv6 = NatDetector.ipv6Enabled() && JsonUtil.getBoolean(request.json(), "ipv6", false);
+            var endpoints = NatDetector.sessionEndpoints(reservation.socket, previous, ipv6);
             synchronized (P2PSessions.class) {
                 if (RESERVED.get(id) != reservation) return;
                 reservation.ready = true;
-                reply.add("nat", endpoint.toJson());
+                reply.add("nat", endpoints.ipv4().toJson());
+                endpoints.appendIpv6(reply);
             }
-            LOGGER.info("[P2P-DIAG] event=endpoint_prepared session={} mapped={} port_changed={}",
-                    parseUuid(id), endpoint.hasEndpoint(), previous != null && previous.localPort() != endpoint.localPort());
+            LOGGER.info("[P2P-DIAG] event=endpoint_prepared session={} mapped={} port_changed={} ipv6={}",
+                    parseUuid(id), endpoints.available(), previous != null && previous.localPort() != endpoints.ipv4().localPort(),
+                    endpoints.ipv6() != null);
         } catch (SocketException e) {
             LOGGER.debug("会话 {} 无法预留 UDP 端口", parseUuid(id));
         } finally {
@@ -393,7 +397,10 @@ public final class P2PSessions {
         }
         boolean prepared = JsonUtil.getBoolean(json, "sessionEndpoint", false);
         boolean passive = prepared && JsonUtil.getBoolean(json, "passive", false);
-        if (!passive && (peerIp.isEmpty() || peerPort <= 0 || peerPort > 0xFFFF)) {
+        boolean ipv6 = prepared && NatDetector.ipv6Enabled() && JsonUtil.getBoolean(json, "ipv6", false);
+        InetSocketAddress peer6 = ipv6 ? PunchEndpoints.readIpv6(json) : null;
+        boolean hasIpv4 = NatInfo.validIpv4(peerIp, peerPort);
+        if (!passive && !hasIpv4 && peer6 == null) {
             releaseReservation(sessionId);
             LOGGER.warn("[P2P-DIAG] event=punch_skipped session={} peer={} reason=invalid_endpoint",
                     parseUuid(sessionId), peerClientId);
@@ -440,8 +447,10 @@ public final class P2PSessions {
         ThreadPools.io().execute(() -> {
             DatagramSocket socket = null;
             try {
-                InetSocketAddress peerEndpoint = passive ? null
-                        : new InetSocketAddress(InetAddress.getByName(peerIp), peerPort);
+                // 两个候选复用之前查询所用的 socket，一路失败不会串行等待另一路超时。
+                List<InetSocketAddress> candidates = new ArrayList<>(2);
+                if (!passive && peer6 != null) candidates.add(peer6);
+                if (!passive && hasIpv4) candidates.add(new InetSocketAddress(InetAddress.getByName(peerIp), peerPort));
                 synchronized (P2PSessions.class) {
                     if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
                             || PUNCHES.containsKey(sessionId) || SESSIONS.containsKey(sessionId)
@@ -462,7 +471,7 @@ public final class P2PSessions {
                 AtomicBoolean peerSeen = new AtomicBoolean();
                 if (coordinated) prepareRelay(serverConn, sessionId, peerClientId, peerSeen, socket);
                 // 复用本会话密钥对：保证 KEY 包里发出的公钥与已上报给服务端的指纹同源
-                P2PChannel channel = HolePuncher.punch(socket, peerEndpoint, sessionId, initiator,
+                P2PChannel channel = HolePuncher.punchCandidates(socket, candidates, ipv6, sessionId, initiator,
                         sessionKeyPair(), peerFingerprint, () -> peerSeen.set(true));
                 if (prepared || coordinated) {
                     // 单侧拿到公钥时，对侧可能尚未收到最后一个 KEY。新版即使禁用中转
@@ -680,6 +689,7 @@ public final class P2PSessions {
         json.addProperty("relayPreparation", true);
         json.addProperty("relayBarrier", true);
         json.addProperty("sessionEndpoint", true);
+        if (NatDetector.ipv6Enabled()) json.addProperty("ipv6", true);
         NatInfo nat = NodeContext.get().natInfo();
         if (nat != null && nat.publicPort() > 0) json.add("nat", nat.toJson());
         try {

@@ -54,7 +54,7 @@ public final class P2PKeyGate {
 
     /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
     private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier,
-                       boolean sessionEndpoint) { }
+                       boolean sessionEndpoint, boolean ipv6) { }
     private final Map<UUID, Key> fingerprints = new ConcurrentHashMap<>();
 
     /** sessionId → 待定撮合。 */
@@ -85,11 +85,16 @@ public final class P2PKeyGate {
 
     public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier,
                           boolean sessionEndpoint) {
+        return report(clientId, fingerprint, relayPreparation, relayBarrier, sessionEndpoint, false);
+    }
+
+    public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier,
+                          boolean sessionEndpoint, boolean ipv6) {
         String normalized = KeyFingerprint.normalize(fingerprint);
         if (clientId == null || normalized == null) {
             return false;
         }
-        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier, sessionEndpoint));
+        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier, sessionEndpoint, ipv6));
         return true;
     }
 
@@ -114,6 +119,12 @@ public final class P2PKeyGate {
     public boolean supportsSessionEndpoint(UUID clientId) {
         Key key = fingerprints.get(clientId);
         return key != null && key.sessionEndpoint();
+    }
+
+    /** 双栈使用会话级端点，不能把 IPv6 下发给只认识旧字段的客户端。 */
+    public boolean supportsIpv6(UUID clientId) {
+        Key key = fingerprints.get(clientId);
+        return key != null && key.sessionEndpoint() && key.ipv6();
     }
 
     /** 清除某客户端的指纹（新 HELLO / 完全离线时调用）。 */
