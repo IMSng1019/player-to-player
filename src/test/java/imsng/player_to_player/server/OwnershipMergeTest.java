@@ -225,6 +225,26 @@ class OwnershipMergeTest {
     }
 
     @Test
+    void repeatedRoleRequestMustNotDissolvePrimaryAndItsFollowers() {
+        var directory = new PlayerTable();
+        directory.declare(source.id, "Source");
+        directory.updateGroupRole(source.id, source.id, "primary");
+        var follower = UUID.randomUUID();
+        assertTrue(groups.addSecondary(source.id, follower));
+        var grant = groups.primaryAuthority(source.id);
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, directory, new PermissionRelay(null, groups));
+        // 首帧应答可能在到达前超时。重复角色申请不能重建同名组，也不能让滞后的存档把旧主分去其他组。
+        for (ChunkKey entry : List.of(key, blocker)) {
+            roles.assignRole(source, ControlMessage.of(MessageType.ROLE_REQUEST), source.id, entry);
+            assertEquals("primary", source.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+            assertEquals(source.id, groups.groupOf(follower));
+            assertTrue(grant.getAsBoolean());
+            assertEquals(source.id, registry.ownerOf(key));
+        }
+    }
+
+    @Test
     void independentPrimaryAndMemoryLimitedSecondaryDoNotPreclaim() {
         assertTrue(registry.release(key, source.id));
         election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 1L << 27, 4L << 30));

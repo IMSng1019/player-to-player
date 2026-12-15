@@ -115,6 +115,7 @@ public final class CommandChatHandlers {
     private final PlayerTable players;
     private final ChunkRegistry registry;
     private final PermissionRelay permissions;
+    private final TeleportDispatch teleports = new TeleportDispatch();
 
     private CommandChatHandlers(MinecraftServer server, GroupTable groups, PlayerTable players,
                                 ChunkRegistry registry, PermissionRelay permissions) {
@@ -453,12 +454,13 @@ public final class CommandChatHandlers {
         // 目标玩家重登后必须取消旧指令，避免把上次登录的传送意图带到下一次会话。
         ControlConnection session = HelloHandler.connectionOf(plan.playerId());
         LOGGER.info("TP 指令下放: /{} -> 组 {}", plan.command(), plan.groupId());
-        return TeleportDispatch.send(() -> {
+        return teleports.send(plan.playerId(), () -> {
             UUID group = groups.groupOf(plan.playerId());
             UUID primary = group == null ? null : groups.primaryOf(group);
             ControlConnection target = primary == null ? null : HelloHandler.connectionOf(primary);
             if (session == null || !session.isOpen() || session != HelloHandler.connectionOf(plan.playerId())
-                    || (origin != null && !origin.isOpen()) || target == null || !target.isOpen()
+                    || (origin != null && (!origin.isOpen() || HelloHandler.connectionOf(origin.peerId()) != origin))
+                    || target == null || !target.isOpen()
                     || !ConnectionIdentity.supportsCommandRouting(primary)) {
                 JsonObject failure = new JsonObject();
                 failure.addProperty("message", "传送会话已失效或组当前不可执行指令，未执行");

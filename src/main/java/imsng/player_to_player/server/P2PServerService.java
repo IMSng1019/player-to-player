@@ -32,7 +32,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -69,6 +68,7 @@ public final class P2PServerService {
     private static volatile imsng.player_to_player.metadata.MetadataService worldMetadata;
 
     private static volatile ControlServer controlServer;
+    private static volatile DisconnectCleanupQueue disconnectQueue;
     private static volatile ChunkRegistry chunkRegistry;
     /** 按世界实例保存的珍珠交接记录，关服时排空写入队列。 */
     private static volatile PearlHandlers pearlHandlers;
@@ -370,9 +370,6 @@ public final class P2PServerService {
                 new RoleAssignHandler(server, config, registry, groups, computes,
                         clientId -> {
                             disconnectCleanups.await(clientId);
-                            // ROLE_REQUEST 表示客户端选择正常重进而非继续旧退出；先耐久
-                            // 消费断连 ownership 凭证，防服务重启后被旧退出包再次利用。
-                            registry.discardDisconnectRecoveryDurably(clientId);
                             exits.awaitPendingBegins(clientId);
                         },
                         exits::abandonPendingForRejoinNow, players, permissions,
@@ -402,87 +399,36 @@ public final class P2PServerService {
         PearlHandlers pearls = PearlHandlers.register(control, groups, registry,
                 paths.registryDir(), java.util.UUID.fromString(worldMarker.instanceId));
 
-        // e. 断连清理：按 peerId 清玩家表/算力表/组表/在线映射，并释放其组的全部区块占用。
-        //    Phase 1/2 约定 groupId == 主客户端 clientId（NodeContext.groupId 注释同款约定），
-        //    因此主客户端掉线时 releaseAll(peerId) 恰好释放其组占用的所有区块；
-        //    副客户端的 peerId 不是任何 groupId，releaseAll 自然为空操作，无副作用。
+        // e. 断连等待不得占住 Netty 事件循环。完成旧 BEGIN 后才判断是否需要普通释放。
+        var cleanupQueue = new DisconnectCleanupQueue(registry, groups, disconnectCleanups, chunkData::flushAll);
         control.onDisconnect(conn -> {
             UUID peerId = conn.peerId();
-            if (peerId == null) {
-                return; // 未完成 HELLO 的连接没有任何登记，无需清理
-            }
-            if (!running) {
-                // 服务端整体停机时保留注册表快照，不能为每个被动断开的连接启动
-                // 无限释放重试；下次启动由注册表日志与退出事务统一恢复。
-                HelloHandler.unregister(peerId, conn);
-                return;
-            }
-            // 先在会话锁外等待已经排队的 EXIT_BEGIN。BEGIN 任务需要同一会话锁，
-            // 若在锁内等待会形成死锁；等待结束后再进锁重读 ledger，后来才排入的
-            // BEGIN 要么先完成耐久保护，要么在旧会话摘除后因身份失效而被拒绝。
-            exits.awaitPendingBegins(peerId);
-            CompletableFuture<Void> cleanup = new CompletableFuture<>();
-            java.util.concurrent.atomic.AtomicBoolean protectedExit =
-                    new java.util.concurrent.atomic.AtomicBoolean();
-            java.util.concurrent.atomic.AtomicReference<Set<UUID>> disconnectedMembers =
-                    new java.util.concurrent.atomic.AtomicReference<>(Set.of(peerId));
-            // 旧会话摘除、易被新 HELLO 覆盖的内存状态清理、以及断连清理 future
-            // 发布必须处于同一临界区。这样替换连接的 ROLE_REQUEST 必然能观察并等待
-            // 旧组完成 flush + 耐久释放，不会在发布空窗中创建随后被旧清理删除的新组。
-            if (!HelloHandler.unregisterIfCurrent(peerId, conn, () -> {
-                boolean protectedNow = exits.isProtectedNow(peerId);
-                protectedExit.set(protectedNow);
-                if (!protectedNow) {
-                    // 区块冻结必须先于替换 HELLO 可见，否则新连接可在 cleanup
-                    // future 已发布但冻结尚未执行的空窗中抢到随后会被旧清理释放的 claim。
-                    registry.freezeForExit(peerId);
-                    disconnectCleanups.publish(peerId, cleanup);
+            if (peerId == null) return;
+            exits.afterPendingBegins(peerId, () -> {
+                // 异步完成时可能已经换过服务器实例。停机由最终检查点与下次启动恢复接管。
+                if (!running || controlServer != control) {
+                    HelloHandler.unregister(peerId, conn);
+                    return;
                 }
-                Set<UUID> members = groups.membersOf(peerId);
-                if (!members.isEmpty() && members.contains(peerId)) {
-                    disconnectedMembers.set(Set.copyOf(members));
+                var cleanup = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+                // 会话摘除、冻结与清理屏障的发布必须在同一把锁内完成。
+                if (!HelloHandler.unregisterIfCurrent(peerId, conn, () -> {
+                    if (!exits.isProtectedNow(peerId)) {
+                        cleanup.set(cleanupQueue.prepare(peerId));
+                    }
+                    players.remove(peerId);
+                    computes.remove(peerId);
+                })) {
+                    LOGGER.info("客户端 {} 的旧连接断开，新连接已接管，跳过全局状态清理", peerId);
+                    return;
                 }
-                players.remove(peerId);
-                computes.remove(peerId);
-            })) {
-                LOGGER.info("客户端 {} 的旧连接断开，新连接已接管，跳过全局状态清理", peerId);
-                return;
-            }
-            // 以控制会话结束为准立即更新在线目录，磁盘刷写或耐久退出恢复不能延迟退服提示。
-            permissions.pushAll();
-            if (protectedExit.get()) {
-                // EXIT_BEGIN 已耐久确认：断线只是退出传输中断，不得释放唯一写入所有权。
-                merges.abortInvolving(peerId);
-                LOGGER.info("主客户端 {} 处于耐久退出事务中，断线后保留组与区块占用",
-                        peerId);
-                return;
-            }
-            // 合并会话清理（Phase 3）：当事方掉线 → 中止其卷入的合并（A 继续运行）
-            merges.abortInvolving(peerId);
-            // 断连清理是"失败即 1 秒后重试"的无限循环，可能长期占用一条线程：
-            // 走专用阻塞线程，避免有界 io 池被它占住（见 ThreadPools#startBlocking）
-            imsng.player_to_player.util.ThreadPools.startBlocking("disconnect-cleanup", () -> {
-                int attempt = 0;
-                while (true) {
-                    if (!running) {
-                        cleanup.complete(null);
-                        return;
-                    }
-                    attempt++;
-                    try {
-                        chunkData.flushAll();
-                        int released = registry.releaseAllDurably(
-                                peerId, disconnectedMembers.get());
-                        groups.removeClient(peerId);
-                        LOGGER.info("客户端断开清理完成: {}，耐久释放 {} 个区块",
-                                peerId, released);
-                        cleanup.complete(null);
-                        return;
-                    } catch (Exception e) {
-                        LOGGER.warn("客户端 {} 断连清理第 {} 次失败，保持冻结并重试: {}",
-                                peerId, attempt, e.toString());
-                        sleepUninterruptibly(1, TimeUnit.SECONDS);
-                    }
+                try {
+                    permissions.pushAll();
+                    merges.abortInvolving(peerId);
+                } finally {
+                    // 通知失败也不能遗留一个永远没人完成的清理屏障。
+                    if (cleanup.get() != null) cleanup.get().run();
+                    else LOGGER.info("主客户端 {} 处于耐久退出事务中，断线后保留组与区块占用", peerId);
                 }
             });
         });
@@ -524,6 +470,7 @@ public final class P2PServerService {
         mergeCoordinator = merges;
         permissionRelay = permissions;
         environmentSnapshots = snapshots;
+        disconnectQueue = cleanupQueue;
         controlServer = control;
         relayCore = relay;
         running = true;
@@ -616,6 +563,9 @@ public final class P2PServerService {
         if (control != null) {
             control.stop();
         }
+        DisconnectCleanupQueue queue = disconnectQueue;
+        disconnectQueue = null;
+        if (queue != null) queue.close();
         IdleSimulation.stop();
         PearlHandlers pearls = pearlHandlers;
         pearlHandlers = null;

@@ -18,8 +18,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 权限下发（服务端，规范"服务端可以执行原主客户端不能执行的 tp 指令"的权限基础）。
@@ -93,6 +95,8 @@ public final class PermissionRelay {
 
     private final MinecraftServer server;
     private final GroupTable groups;
+    private final Executor mainThread;
+    private final AtomicBoolean sweepQueued = new AtomicBoolean();
 
     /** groupId → 上次下发的签名（"uuid:name:level,…"），用于跳过未变化的重复帧。 */
     private final Map<UUID, String> lastPushed = new ConcurrentHashMap<>();
@@ -110,8 +114,13 @@ public final class PermissionRelay {
     private volatile ScheduledFuture<?> sweepTask;
 
     public PermissionRelay(MinecraftServer server, GroupTable groups) {
+        this(server, groups, task -> server.execute(task));
+    }
+
+    PermissionRelay(MinecraftServer server, GroupTable groups, Executor mainThread) {
         this.server = server;
         this.groups = groups;
+        this.mainThread = mainThread;
     }
 
     /** 启动周期兜底（幂等；服务停止时 {@link #shutdown()}）。 */
@@ -120,7 +129,7 @@ public final class PermissionRelay {
             return;
         }
         sweepTask = ThreadPools.scheduler().scheduleWithFixedDelay(
-                this::sweep, SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                this::pushAll, SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     /** 停止周期兜底并清空去重签名（服务停止时调用）。 */
@@ -175,19 +184,17 @@ public final class PermissionRelay {
 
     /** 调度全部在线组的一次下发（角色指派/合并提交后调用，覆盖成员变化）。 */
     public void pushAll() {
+        // 每次都会生成全服目录并检查所有组的权限。进退事件集中到达时，共用尚未开始的
+        // 一次扫描。必须在取快照前放开调度位，扫描期间发生的变更才能排入下一轮。
+        if (!sweepQueued.compareAndSet(false, true)) return;
         try {
-            server.execute(this::sweepNow);
+            mainThread.execute(() -> {
+                sweepQueued.set(false);
+                sweepNow();
+            });
         } catch (RuntimeException e) {
+            sweepQueued.set(false);
             LOGGER.debug("权限全量下发调度失败（服务端正在停止？）: {}", e.toString());
-        }
-    }
-
-    /** 周期兜底：在服务器主线程逐组重算，仅变化时下发。 */
-    private void sweep() {
-        try {
-            server.execute(this::sweepNow);
-        } catch (RuntimeException e) {
-            // 服务端停止中：下一次（若还活着）再试即可
         }
     }
 

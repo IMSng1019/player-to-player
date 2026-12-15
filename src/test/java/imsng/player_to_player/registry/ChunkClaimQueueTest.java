@@ -21,6 +21,50 @@ class ChunkClaimQueueTest {
     private static final ChunkKey HERE = new ChunkKey("minecraft:overworld", 7, -5);
 
     @Test
+    void repeatedFlightClaimsKeepOnlyOneQueuedTaskPerConnectionAndChunk() {
+        var queue = new ChunkClaimQueue();
+        var first = new Connection();
+        var second = new Connection();
+        List<Runnable> io = new ArrayList<>();
+        List<Integer> granted = new ArrayList<>();
+        List<Integer> stale = new ArrayList<>();
+        // 暂停 IO 消费，模拟传送后穿过多个区块、申请超时重发。两个连接即使 UUID 相同也要隔离。
+        for (int i = 0; i < 4096; i++) {
+            int rid = i;
+            var connection = i % 2 == 0 ? first : second;
+            var key = new ChunkKey(HERE.dimension(), (i % 64) / 2, 0);
+            queue.submit(connection, key, (i & 64) != 0, io::add, attempt -> {
+                if (attempt.dequeue()) granted.add(rid);
+                else stale.add(rid);
+            }, () -> stale.add(rid));
+        }
+        assertEquals(64, io.size(), "重试次数不能放大尚未出队的 IO 任务数量");
+        io.forEach(Runnable::run);
+        assertEquals(4032, stale.size());
+        assertEquals(64, granted.size());
+        assertTrue(granted.stream().allMatch(rid -> rid >= 4032));
+    }
+
+    @Test
+    void rejectedSubmissionAndRunningTaskCannotStrandTheNextRequest() {
+        var queue = new ChunkClaimQueue();
+        var connection = new Connection();
+        List<Runnable> io = new ArrayList<>();
+        Runnable unexpected = () -> { throw new AssertionError("没有待替换的排队项"); };
+        assertThrows(RejectedExecutionException.class, () ->
+                queue.submit(connection, HERE, true, task -> { throw new RejectedExecutionException(); },
+                        attempt -> unexpected.run(), unexpected));
+        queue.submit(connection, HERE, null, io::add, started -> {
+            // 模拟旧任务已经拿到线程，仍在等待会话锁，期间又收到了同一坐标的新申请。
+            queue.submit(connection, HERE, false, io::add, latest -> assertTrue(latest.dequeue()), unexpected);
+            assertFalse(started.dequeue());
+        }, unexpected);
+        io.get(0).run();
+        io.get(1).run();
+        assertEquals(2, io.size());
+    }
+
+    @Test
     void forwardRequestsSkipBacklogWhileNormalRequestsAlwaysMakeProgress() {
         var queue = new ChunkClaimQueue();
         var connection = new Connection();

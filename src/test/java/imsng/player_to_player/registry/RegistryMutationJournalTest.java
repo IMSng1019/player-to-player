@@ -41,6 +41,26 @@ class RegistryMutationJournalTest {
     Path temporary;
 
     @Test
+    void retransmissionDoesNotReplaceGrantOrAppendDuplicateWalFrames() throws Exception {
+        Path file = temporary.resolve("retries.jsonl");
+        var stored = new java.util.concurrent.atomic.AtomicBoolean();
+        var registry = new ChunkRegistry(new MemoryStore(), new RegionFileProbe(temporary, key -> stored.get()),
+                new RegistryMutationJournal(file));
+        assertFalse(registry.tryClaim(FIRST, GROUP).hasServerData());
+        long bytes = Files.size(file);
+        var authority = registry.claimAuthority(FIRST, GROUP);
+        stored.set(true);
+        // 超时补发不应让预同步暂存失去写权，但数据是否已经落盘必须重新探测。
+        for (int i = 0; i < 32; i++) assertTrue(registry.tryClaim(FIRST, GROUP).hasServerData());
+        assertEquals(bytes, Files.size(file));
+        assertTrue(authority.getAsBoolean());
+        assertFalse(registry.tryClaim(FIRST, GROUP, () -> false).granted());
+        assertTrue(registry.release(FIRST, GROUP));
+        assertTrue(registry.tryClaim(FIRST, GROUP).granted());
+        assertFalse(authority.getAsBoolean(), "真正的卸载后折返必须换代");
+    }
+
+    @Test
     void acknowledgedClaimAndReleaseRecoverWithoutPeriodicSnapshot() {
         MemoryStore snapshot = new MemoryStore();
         Path journalFile = temporary.resolve("mutations.jsonl");

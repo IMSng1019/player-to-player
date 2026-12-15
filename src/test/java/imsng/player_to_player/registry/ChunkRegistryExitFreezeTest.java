@@ -150,6 +150,24 @@ class ChunkRegistryExitFreezeTest {
     }
 
     @Test
+    void secondDisconnectBeforeRoleDoesNotReplaceTheOriginalRecovery() {
+        Path journal = temporary.resolve("reconnected.jsonl");
+        MemoryStore store = new MemoryStore();
+        var registry = new ChunkRegistry(store, null, new RegistryMutationJournal(journal));
+        var members = Set.of(GROUP, SECONDARY);
+        assertTrue(registry.tryClaim(FIRST, GROUP).granted());
+        registry.freezeForExit(GROUP);
+        assertEquals(1, registry.releaseAllDurably(GROUP, members));
+        // 重连只完成了 HELLO，原断连凭证尚未消费。网络再次中断时没有新的世界可释放。
+        registry.freezeForExit(GROUP);
+        assertEquals(0, registry.releaseAllDurably(GROUP));
+        assertFalse(registry.isExitFrozen(GROUP));
+        var recovered = new ChunkRegistry(store, null, new RegistryMutationJournal(journal));
+        recovered.load();
+        assertEquals(Set.of(FIRST), recovered.freezeOrRecoverForExit(GROUP, Set.of(FIRST), members, true));
+    }
+
+    @Test
     void orphanRecoveryAcceptsDurableEmptyOwnershipProof() {
         Path journalFile = temporary.resolve("empty-ownership.jsonl");
         ChunkRegistry first = new ChunkRegistry(

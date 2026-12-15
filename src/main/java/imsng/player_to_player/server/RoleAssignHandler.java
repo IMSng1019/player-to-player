@@ -153,6 +153,9 @@ public final class RoleAssignHandler implements MessageHandler {
 
     /** 在组表写事务前完成旧退出恢复，避免等待清理future时反向持有清理所需的组表锁。 */
     private void abandonExitBeforeAdmission(UUID peer) {
+        // 等待清理期间可能已被下一次 HELLO 替换。只有在当前会话锁内才能耐久消费
+        // 断连恢复凭证，旧连接排队的 ROLE_REQUEST 无权放弃新连接正在恢复的退出。
+        registry.discardDisconnectRecoveryDurably(peer);
         int abandoned = abandonPendingExitNow != null
                 ? abandonPendingExitNow.applyAsInt(peer) : 0;
         if (abandoned > 0) {
@@ -168,6 +171,19 @@ public final class RoleAssignHandler implements MessageHandler {
         UUID owningGroup = findOwningGroup(target, peer);
 
         JsonObject out = new JsonObject();
+        // ROLE 应答可能迟于连接重试，玩家的磁盘坐标也可能比组内实际坐标旧。角色已发布且
+        // 组表仍确认是现任主端时，只重发当前分配。重建同名组会摘掉所有副端，令在途申请
+        // 的组授权失效；改投其他主端还会留下无人负责的旧占用。换主必须走正式交接。
+        var current = players.get(peer);
+        if (current != null && peer.equals(current.groupId()) && peer.equals(groups.primaryOf(peer))) {
+            if (registry.isExitFrozen(peer) || groupExiting.test(peer)) {
+                conn.send(error(msg, "group_exiting", "当前组正在退出，请等待交接完成"));
+                return;
+            }
+            if (owningGroup != null) out.addProperty("joinContact", target.asString());
+            sendPrimaryRole(conn, msg, peer, target, out);
+            return;
+        }
         if (owningGroup != null) {
             // ---- 3. 有在线组占用：算力比较决定加入方式（规范"玩家加入世界"）----
             UUID primary = groups.primaryOf(owningGroup);
@@ -211,6 +227,10 @@ public final class RoleAssignHandler implements MessageHandler {
                     config.minFreeMemoryBytes / (1024 * 1024));
         }
         groups.createGroup(peer);
+        sendPrimaryRole(conn, msg, peer, target, out);
+    }
+
+    private void sendPrimaryRole(ControlConnection conn, ControlMessage msg, UUID peer, ChunkKey target, JsonObject out) {
         out.addProperty("role", "primary");
         out.addProperty("groupId", peer.toString());
         out.addProperty("primaryClientId", peer.toString());

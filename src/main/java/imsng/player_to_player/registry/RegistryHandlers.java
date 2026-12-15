@@ -87,39 +87,33 @@ public final class RegistryHandlers {
         }
         // 请求入队时固定组实例，实际授权时再检查一次，防止合并前排队的旧主请求复活。
         var authority = groups.primaryAuthority(groupId);
-        // 接收顺序来自同一控制连接。必须在投递 IO 池前登记，出队顺序可能与接收顺序相反。
-        var attempt = claims.enqueue(conn, key);
-        try {
-            // 只认 JSON 布尔值，缺失或类型不符继续按原路径分发。该字段不作为申请凭据。
-            var hint = msg.json().get("forward");
-            Boolean forward = hint != null && hint.isJsonPrimitive() && hint.getAsJsonPrimitive().isBoolean()
-                    ? hint.getAsBoolean() : null;
-            claims.execute(conn, forward, ThreadPools.io(), () -> {
-                try {
-                    java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
-                            new java.util.concurrent.atomic.AtomicReference<>();
-                    boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
-                        // 在同会话写锁内摘取最新一代。超时请求若先执行，重试随后幂等确认；
-                        // 若重试抢先，旧任务也不能在 RELEASE 已确认后把区块重新登记回来。
-                        if (!attempt.dequeue()) return false;
-                        resultRef.set(registry.tryClaim(key, groupId, authority));
-                        return true;
-                    });
-                    if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
-                        conn.send(error(msg, "stale_session", "申请已被替换或会话正在退出"));
-                        return;
-                    }
-                    ChunkRegistry.ClaimResult result = resultRef.get();
-                    conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
-                    LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
-                } finally {
-                    attempt.dequeue();
+        // 只认 JSON 布尔值。方向只决定初次排队位置，没有授权含义。
+        var hint = msg.json().get("forward");
+        Boolean forward = hint != null && hint.isJsonPrimitive() && hint.getAsJsonPrimitive().isBoolean()
+                ? hint.getAsBoolean() : null;
+        Runnable stale = () -> conn.send(error(msg, "stale_session", "申请已被替换或会话正在退出"));
+        claims.submit(conn, key, forward, ThreadPools.io(), attempt -> {
+            try {
+                java.util.concurrent.atomic.AtomicReference<ChunkRegistry.ClaimResult> resultRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                boolean current = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
+                    // 在同会话写锁内摘取最新一代。超时请求若先执行，重试随后幂等确认；
+                    // 若重试抢先，旧任务也不能在 RELEASE 已确认后把区块重新登记回来。
+                    if (!attempt.dequeue()) return false;
+                    resultRef.set(registry.tryClaim(key, groupId, authority));
+                    return true;
+                });
+                if (!current || resultRef.get() == null || !authority.getAsBoolean()) {
+                    stale.run();
+                    return;
                 }
-            });
-        } catch (RuntimeException failure) {
-            attempt.dequeue();
-            throw failure;
-        }
+                ChunkRegistry.ClaimResult result = resultRef.get();
+                conn.send(msg.reply(MessageType.CHUNK_CLAIM_RESPONSE, claimResponse(result), null));
+                LOGGER.debug("区块申请: {} 组={} granted={}", key.asString(), groupId, result.granted());
+            } finally {
+                attempt.dequeue();
+            }
+        }, stale);
     }
 
     /** 只有真实占用允许触发合并。临时预约仍保留组号供定向唤醒，中心交还模拟权时只重试。 */
@@ -373,22 +367,15 @@ public final class RegistryHandlers {
         // /tp 的落点；而集成服里的副客户端实体 UUID 是原版**离线派生值**，与档案
         // UUID 不同，若直接按上报 UUID 落行会一人两行（/list 重复计数、/tp 随机落到
         // 0,0,0 的幽灵行）。归一到成员 ID 后，一人一行、位置落在正确的行上。
-        UUID memberId = ConnectionIdentity.canonicalMemberId(
-                groups, conn.peerId(), reportedUuid, playerName);
-        if (memberId == null) {
-            LOGGER.warn("拒绝越权位置上报: 连接 {} 声称玩家 {}（{}）",
-                    conn.peerId(), reportedUuid, playerName);
-            return;
+        String dimension = JsonUtil.getString(msg.json(), "dimension", "");
+        double x = JsonUtil.getDouble(msg.json(), "x", Double.NaN);
+        double y = JsonUtil.getDouble(msg.json(), "y", Double.NaN);
+        double z = JsonUtil.getDouble(msg.json(), "z", Double.NaN);
+        // 只有 HELLO 能建立玩家行或修改名字。断连、合并时迟到的位置帧允许丢弃。
+        if (!HelloHandler.withCurrentSession(conn, () -> ConnectionIdentity.reportPosition(
+                groups, players, conn.peerId(), reportedUuid, playerName, dimension, x, y, z))) {
+            LOGGER.debug("忽略失效组的位置上报: 连接 {} 玩家 {}", conn.peerId(), reportedUuid);
         }
-        String dimension = JsonUtil.getString(msg.json(), "dimension", "minecraft:overworld");
-        HelloHandler.withCurrentSession(conn, () -> {
-            // 未登记的行忽略（HELLO 声明时建行）；已登记则整行刷新位置
-            players.declare(memberId, playerName.isEmpty() ? null : playerName);
-            players.updatePosition(memberId, dimension,
-                    getDouble(msg.json(), "x"), getDouble(msg.json(), "y"),
-                    getDouble(msg.json(), "z"));
-            return true;
-        });
     }
 
     // ------------------------------------------------------------ 工具
@@ -416,11 +403,6 @@ public final class RegistryHandlers {
         } catch (IllegalArgumentException e) {
             return null;
         }
-    }
-
-    private static double getDouble(JsonObject obj, String key) {
-        var el = obj.get(key);
-        return el != null && el.isJsonPrimitive() ? el.getAsDouble() : 0.0;
     }
 
     /** 构造保留 _rid 的 ERROR 应答（json: code, message）。 */

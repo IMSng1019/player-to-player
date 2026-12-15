@@ -329,10 +329,14 @@ public final class ChunkRegistry {
                     discardDisconnectRecoveryDurably(previous);
                 }
             }
-            // 授予：登记目标区块（重复申请刷新占用时间，幂等）
-            journal.appendPut(key, groupId);
-            claims.put(key, new ClaimInfo(groupId, System.currentTimeMillis()));
-            markDirtyLocked();
+            // 重试只确认现有占用。ClaimInfo 的对象身份同时是合并接触与暂存快照的授权代次，
+            // 刷新时间会让未发生卸载的区块误判为换主。只有真正的新占用才写 WAL 并换代；
+            // 重试仍经过上面的组权限、冻结与四邻检查，并在锁外重新探测数据是否就绪。
+            if (!claims.containsKey(key)) {
+                journal.appendPut(key, groupId);
+                claims.put(key, new ClaimInfo(groupId, System.currentTimeMillis()));
+                markDirtyLocked();
+            }
         }
         // hasServerData 是磁盘探测，放锁外做（不占 claimLock，避免拖慢并发申请）
         return ClaimResult.grantedResult(probe != null && probe.hasServerData(key));
@@ -542,6 +546,15 @@ public final class ChunkRegistry {
 
     /** 带服务端权威组成员快照的异常断连耐久释放。 */
     public int releaseAllDurably(UUID groupId, Set<UUID> groupMembers) {
+        return releaseAllDurably(groupId, groupMembers, null);
+    }
+
+    /**
+     * 运行中的中心服还须同步撤销组授权。锁序沿用合并提交的注册表 → 组表。
+     * WAL 失败时保留冻结及原成员；成功时必须先摘组再解冻，否则排队任务可以在
+     * release 返回和清理线程摘组之间凭旧授权重新获得刚刚释放的区块。
+     */
+    public int releaseAllDurably(UUID groupId, Set<UUID> groupMembers, GroupTable groups) {
         if (groupId == null) {
             return 0;
         }
@@ -552,7 +565,12 @@ public final class ChunkRegistry {
         synchronized (persistLock) {
             synchronized (claimLock) {
                 exitFrozenGroups.add(groupId);
-                released = disconnectLocked(groupId, Set.copyOf(claimsOf(groupId)), groupMembers);
+                Set<ChunkKey> owned = Set.copyOf(claimsOf(groupId));
+                // 只有正常重进才消费断连凭证。恢复连接在 ROLE/EXIT_BEGIN 前再次中断时，
+                // 空释放不能覆盖上一次的区块与成员清单，也不能追加会在重放时覆盖它的 WAL。
+                released = owned.isEmpty() && disconnectRecoveries.containsKey(groupId)
+                        ? 0 : disconnectLocked(groupId, owned, groupMembers);
+                if (groups != null) groups.removeClient(groupId);
                 exitFrozenGroups.remove(groupId);
             }
         }
@@ -627,10 +645,16 @@ public final class ChunkRegistry {
             return Set.of();
         }
         synchronized (claimLock) {
-            // 断连回调需要登记空组的清理屏障，不能因中心正模拟而跳过清理。
+            freezeForDisconnect(groupId);
+            return java.util.Set.copyOf(claimsOf(groupId));
+        }
+    }
+
+    /** 断连回调只需立即冻结。完整清单由清理线程在释放锁内读取，避免网络线程遍历全服占用。 */
+    public void freezeForDisconnect(UUID groupId) {
+        synchronized (claimLock) {
             requestIdleStopLocked();
             exitFrozenGroups.add(groupId);
-            return java.util.Set.copyOf(claimsOf(groupId));
         }
     }
 

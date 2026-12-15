@@ -68,6 +68,23 @@ class TeleportCommandRoutingTest {
     }
 
     @Test
+    void crossGroupDestinationNeedsActualReportEvenWhenOriginIsValid() {
+        var players = new PlayerTable();
+        players.declare(ALICE, "Alice");
+        players.declare(BOB, "Bob");
+        players.updateGroupRole(ALICE, GROUP_A, "primary");
+        players.updateGroupRole(BOB, GROUP_B, "primary");
+        var source = source(2);
+        var parse = dispatcher.parse("tp Bob", source);
+        java.util.function.Supplier<TeleportCommandRouting.Plan> route = () ->
+                TeleportCommandRouting.plan(parse, source, OVERWORLD, "Alice", players::byName,
+                        id -> players.get(id).groupId());
+        assertNotNull(route.get().rejection(), "首次坐标到来前不能把占位原点当作传送目的地");
+        players.updatePosition(BOB, OVERWORLD, 0, 0, 0);
+        assertEquals(new ChunkKey(OVERWORLD, 0, 0), route.get().destination());
+    }
+
+    @Test
     void implicitPlayerDestinationResolvesDifferentGroupAndDimension() {
         var plan = plan("tp Bob");
         assertEquals(GROUP_A, plan.groupId());

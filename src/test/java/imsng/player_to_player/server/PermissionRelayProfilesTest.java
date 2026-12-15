@@ -13,6 +13,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 物理服移除原版玩家连接以后，权限下发仍必须携带该次认证的纹理及签名。 */
 class PermissionRelayProfilesTest {
+    @Test void joinAndDisconnectBurstSchedulesOnlyOnePendingDirectorySweep() {
+        var main = new java.util.ArrayDeque<Runnable>();
+        var relay = new PermissionRelay(null, new GroupTable(), main::add);
+        for (int i = 0; i < 256; i++) relay.pushAll();
+        assertEquals(1, main.size());
+        main.remove().run();
+        relay.pushAll();
+        assertEquals(1, main.size(), "上轮已取快照，下一轮变化必须重新调度");
+    }
+
     @Test void permissionFramePreservesAuthenticatedPropertiesUntilControlSessionEnds() throws Exception {
         UUID playerId = UUID.randomUUID();
         GameProfile authenticated = new GameProfile(playerId, "Alice");

@@ -283,6 +283,26 @@ public final class ExitTransactionHandlers {
         }
     }
 
+    /**
+     * 断连回调运行在网络事件循环，不能在那里 join 正等待同一循环接收其他成员应答的
+     * BEGIN。已经发布的屏障串行衔接，完成时再看有无更新的屏障，失败也必须继续摘会话。
+     * 最终是否仍为当前连接、是否受耐久事务保护，交给回调在 HELLO 锁内重新判断。
+     */
+    void afterPendingBegins(UUID clientId, Runnable action) {
+        CompletableFuture<Void> barrier = beginBarriers.get(clientId);
+        if (barrier == null || barrier.isDone()) {
+            action.run();
+            return;
+        }
+        barrier.whenComplete((ignored, error) -> {
+            try {
+                afterPendingBegins(clientId, action);
+            } catch (RuntimeException failure) {
+                LOGGER.error("客户端 {} 的退出屏障后断连处理失败", clientId, failure);
+            }
+        });
+    }
+
     /** 只读取当前耐久事务保护状态；不会等待 BEGIN 屏障。 */
     public boolean isProtectedNow(UUID clientId) {
         return ledger.isProtected(clientId);

@@ -13,6 +13,24 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ControlDiagnosticsTest {
     @Test
+    void reentrantRequestsDuringCloseMustNeverLoseTheirCompletion() {
+        var connection = new NettyControlConnection(Map.of(), List.of(), false, Protocol.RID_BASE_DIALER);
+        EmbeddedChannel channel = new EmbeddedChannel(connection);
+        try {
+            var inFlight = connection.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST));
+            // 断线会同步触发上游回调。由回调启动的重试若在 clear 前登记，连超时器都无法再找到它。
+            var nested = inFlight.handle((reply, failure) ->
+                    connection.request(ControlMessage.of(MessageType.CHUNK_RELEASE)));
+            channel.close();
+            assertTrue(nested.join().isCompletedExceptionally(), "断连回调中新发请求必须立即失败");
+            var late = connection.request(ControlMessage.of(MessageType.PLAYER_DATA_REQUEST));
+            assertTrue(late.isCompletedExceptionally(), "迟到的 IO 任务不应再等待请求超时");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void errorCodeMustBeBoundedAndSingleLine() {
         JsonObject json = new JsonObject();
         assertEquals("unknown", NettyControlConnection.errorCode(json));

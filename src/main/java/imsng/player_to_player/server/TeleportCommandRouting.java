@@ -99,6 +99,10 @@ final class TeleportCommandRouting {
                 return new Plan(targetGroup, "teleport " + target.playerName() + " "
                         + destination.playerName(), sourceDimension, null, target.playerId(), null);
             }
+            // 同组由原版读实体；跨组只能用已收到的位置，不能拿 HELLO 占位行预加载原点。
+            if (!destination.positionKnown() || !destinationGroup.equals(destination.groupId())) {
+                return Plan.reject("目的玩家位置尚未同步，请稍后重试");
+            }
             Vec3 position = new Vec3(destination.x(), destination.y(), destination.z());
             if (!validPosition(position) || ResourceLocation.tryParse(destination.dimension()) == null) {
                 return Plan.reject("目的玩家位置或维度非法，未执行");

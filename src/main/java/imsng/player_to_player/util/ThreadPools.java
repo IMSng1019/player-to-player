@@ -177,14 +177,14 @@ public final class ThreadPools {
     /**
      * 启动一条 <b>长驻阻塞</b> 专用守护线程。
      * <p>
-     * 适用：阻塞 {@code receive} 的接收循环、TCP 隧道的两个方向泵、无限重试的断连清理/
+     * 适用：阻塞 {@code receive} 的接收循环、TCP 隧道的两个方向泵、无限重试的
      * 退出发布/退出事务流程 —— 这些任务的持续时间由对端决定（可能是整局游戏），
      * 放进有界 io 池会永久占住线程名额、饿死真正需要短任务的区块路径。
      * <p>
      * 线程名 {@code p2p-blocking-<name>-<序号>}，与 io 池在日志上一眼可分；
      * 线程退出（正常返回或抛错）时自动从登记表移除。
      *
-     * @param name 任务类别（如 {@code p2p-receive}、{@code tunnel-pump}、{@code disconnect-cleanup}）
+     * @param name 任务类别（如 {@code p2p-receive}、{@code tunnel-pump}）
      * @param body 任务体；<b>必须</b>自行保证在关闭/中断时能退出（不得无限自旋）
      * @return 已启动的线程
      */

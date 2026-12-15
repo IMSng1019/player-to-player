@@ -25,7 +25,14 @@ public final class PlayerTable {
             String dimension,
             double x, double y, double z,
             UUID groupId,
-            String role) {
+            String role,
+            boolean positionKnown) {
+
+        /** 直接提供坐标的调用方已持有真实位置。只有握手占位行尚不能用于跨组传送。 */
+        public PlayerEntry(UUID playerId, String playerName, String dimension,
+                           double x, double y, double z, UUID groupId, String role) {
+            this(playerId, playerName, dimension, x, y, z, groupId, role, true);
+        }
 
         /** 序列化为 JSON（状态查询/调试指令用）。 */
         public JsonObject toJson() {
@@ -38,6 +45,7 @@ public final class PlayerTable {
             obj.addProperty("z", z);
             obj.addProperty("groupId", groupId != null ? groupId.toString() : "");
             obj.addProperty("role", role);
+            obj.addProperty("positionKnown", positionKnown);
             return obj;
         }
 
@@ -60,7 +68,9 @@ public final class PlayerTable {
                     getDouble(obj, "y"),
                     getDouble(obj, "z"),
                     groupId,
-                    JsonUtil.getString(obj, "role", "unassigned"));
+                    JsonUtil.getString(obj, "role", "unassigned"),
+                    JsonUtil.getBoolean(obj, "positionKnown", true)
+                            && obj.has("x") && obj.has("y") && obj.has("z"));
         }
 
         private static double getDouble(JsonObject obj, String key) {
@@ -86,7 +96,7 @@ public final class PlayerTable {
      * {@link #updateGroupRole} 都是 {@code computeIfPresent}，没有本方法表恒空
      * （2026-10-15 复查 G-09：玩家表从未被写入，三个特例全成死代码）。
      * 建行时的维度取主世界：真实维度由 1Hz 的 PLAYER_POS_UPDATE 在 1 秒内覆盖，
-     * 而 {@code /tp} 需要的是一个可用的合法维度名而不是空串。
+     * 首帧前显式标记位置未知，不能用坐标值判断，玩家确实可能在原点。
      */
     public void declare(UUID playerId, String playerName) {
         if (playerId == null) {
@@ -94,10 +104,10 @@ public final class PlayerTable {
         }
         players.compute(playerId, (id, old) -> old == null
                 ? new PlayerEntry(id, playerName != null ? playerName : "?",
-                        "minecraft:overworld", 0.0, 0.0, 0.0, null, "unassigned")
+                        "minecraft:overworld", 0.0, 0.0, 0.0, null, "unassigned", false)
                 : new PlayerEntry(id, playerName != null ? playerName : old.playerName(),
                         old.dimension(), old.x(), old.y(), old.z(),
-                        old.groupId(), old.role()));
+                        old.groupId(), old.role(), old.positionKnown()));
     }
 
     /** 查询玩家；不在表中返回 null。 */
@@ -130,11 +140,21 @@ public final class PlayerTable {
 
     /** 更新玩家位置（PLAYER_POS_UPDATE；未登记的玩家忽略 —— 必须先经 HELLO 登记）。 */
     public void updatePosition(UUID playerId, String dimension, double x, double y, double z) {
-        if (playerId == null) {
+        updatePosition(playerId, null, dimension, x, y, z);
+    }
+
+    /**
+     * 网络上报须传入当前组。副端断开后组表要等耐久清理才摘成员，期间可能已完成下一次
+     * HELLO，但新行还没有组。必须在同一次单键更新内校验，不能先查行再覆盖新登录。
+     */
+    public void updatePosition(UUID playerId, UUID expectedGroup, String dimension, double x, double y, double z) {
+        if (playerId == null || dimension == null || dimension.isBlank()
+                || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
             return;
         }
-        players.computeIfPresent(playerId, (id, old) -> new PlayerEntry(
-                id, old.playerName(), dimension, x, y, z, old.groupId(), old.role()));
+        players.computeIfPresent(playerId, (id, old) ->
+                expectedGroup != null && !expectedGroup.equals(old.groupId()) ? old :
+                        new PlayerEntry(id, old.playerName(), dimension, x, y, z, old.groupId(), old.role()));
     }
 
     /** 更新玩家的组与端级别（角色指派/合并/分离时）。 */
@@ -143,7 +163,7 @@ public final class PlayerTable {
             return;
         }
         players.computeIfPresent(playerId, (id, old) -> new PlayerEntry(
-                id, old.playerName(), old.dimension(), old.x(), old.y(), old.z(), groupId, role));
+                id, old.playerName(), old.dimension(), old.x(), old.y(), old.z(), groupId, role, old.positionKnown()));
     }
 
     /** 当前表快照（防御性拷贝，状态展示/调试用）。 */

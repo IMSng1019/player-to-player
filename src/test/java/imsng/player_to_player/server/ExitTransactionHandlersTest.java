@@ -826,6 +826,14 @@ class ExitTransactionHandlersTest {
         assertEquals(2, tasks.size(), "两次 BEGIN 都应完成入队");
         assertEquals(1, handlers.pendingBeginBarrierCount(),
                 "同一 clientId 只保留最新屏障（先到的被替换），故在册数恒为 1");
+        var disconnected = new AtomicInteger();
+        handlers.afterPendingBegins(CLIENT_ID, disconnected::incrementAndGet);
+        assertEquals(0, disconnected.get(), "断连回调不能堵住同一事件循环上的接管应答");
+        tasks.get(0).run();
+        assertEquals(0, disconnected.get());
+        tasks.get(1).run();
+        assertEquals(1, disconnected.get());
+        assertTrue(handlers.isProtectedNow(CLIENT_ID));
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

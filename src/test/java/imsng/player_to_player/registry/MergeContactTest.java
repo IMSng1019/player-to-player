@@ -34,6 +34,17 @@ class MergeContactTest {
     }
 
     @Test
+    void flightRetryKeepsContactUntilActualReleaseEvenIfOwnerReturns() {
+        assertTrue(registry.tryClaim(key, b).granted());
+        assertTrue(registry.tryClaim(key, a).mergeable());
+        assertTrue(registry.tryClaim(key, b).granted());
+        assertEquals(direct, registry.currentContact(a, b, List.of(direct)), "补发 ACK 不能取消有效的预连接");
+        assertTrue(registry.release(key, b));
+        assertTrue(registry.tryClaim(key, b).granted());
+        assertNull(registry.currentContact(a, b, List.of(direct)), "折返后上一代冲突证据不能重用");
+    }
+
+    @Test
     void sameIdRecreatedGroupNeedsANewDenial() {
         GroupTable groups = new GroupTable();
         groups.createGroup(a);

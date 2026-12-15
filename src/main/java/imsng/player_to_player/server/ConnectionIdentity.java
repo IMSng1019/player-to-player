@@ -1,9 +1,9 @@
 package imsng.player_to_player.server;
 
 import imsng.player_to_player.netproto.ControlConnection;
+import imsng.player_to_player.registry.PlayerTable;
 
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -33,7 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 名字也不匹配才拒。
  * <p>
  * 线程模型：声明表是 {@link ConcurrentHashMap}（写入在 Netty 线程的 HELLO 会话锁内，
- * 读取在 Netty/io 线程），判据只做集合查询，无锁无阻塞。
+ * 读取在 Netty/io 线程）。成员归属由组表锁保护，位置帧在同一事务内校验与写入。
  */
 public final class ConnectionIdentity {
 
@@ -150,15 +150,14 @@ public final class ConnectionIdentity {
         if (groupId == null) {
             return null; // 未入组的连接没有任何可代表的对象
         }
-        Set<UUID> members = groups.membersOf(groupId);
-        if (playerUuid != null && members.contains(playerUuid)) {
+        if (playerUuid != null && groupId.equals(groups.groupOf(playerUuid))) {
             return playerUuid; // 路径 1：档案 UUID 直配
         }
         if (playerName == null || playerName.isBlank()) {
             return null;
         }
         UUID derived = offlineUuid(playerName);
-        for (UUID member : members) {
+        for (UUID member : groups.membersOf(groupId)) {
             Declaration declaration = DECLARATIONS.get(member);
             String declared = declaration == null ? null : declaration.playerName();
             if (declared == null || !declared.equalsIgnoreCase(playerName)) {
@@ -172,6 +171,22 @@ public final class ConnectionIdentity {
             }
         }
         return null;
+    }
+
+    /**
+     * 上报连接通过会话校验后，在组表锁内完成身份归一与更新。合并让出方仍是组成员，
+     * 只核对成员集合会把它的末帧当成新主的位置。直接 UUID 命中时复用反向索引，
+     * 避免大组每秒为每名玩家复制一次全组名单。锁内不发包、不访问磁盘。
+     */
+    public static boolean reportPosition(GroupTable groups, PlayerTable players, UUID reporter,
+                                         UUID uuid, String name, String dimension, double x, double y, double z) {
+        return groups.withMutationLock(() -> {
+            if (!reporter.equals(groups.primaryOf(reporter))) return false;
+            UUID member = canonicalMemberId(groups, reporter, uuid, name);
+            if (member == null) return false;
+            players.updatePosition(member, reporter, dimension, x, y, z);
+            return true;
+        });
     }
 
     /** 原版离线模式派生 UUID（{@code ServerLoginPacketListenerImpl} 同款算法）。 */

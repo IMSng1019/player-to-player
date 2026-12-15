@@ -7,15 +7,18 @@ import imsng.player_to_player.env.EnvironmentSnapshotManager;
 import imsng.player_to_player.group.PlayerDirectory;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
+import imsng.player_to_player.netproto.MessageHandler;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.registry.PlayerTable;
+import imsng.player_to_player.registry.RegistryHandlers;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.net.SocketAddress;
 import java.nio.file.Path;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -26,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HelloSessionGuardTest {
@@ -35,6 +39,79 @@ class HelloSessionGuardTest {
 
     @TempDir
     Path temporary;
+    private final PlayerTable players = new PlayerTable();
+
+    @Test
+    void positionCannotReviveDisconnectedMemberOrOverwriteNextLogin() {
+        var handler = handler();
+        var host = new FakeConnection();
+        var member = new FakeConnection();
+        handler.handle(host, hello());
+        UUID id = UUID.randomUUID();
+        var join = hello();
+        join.json().addProperty("clientId", id.toString());
+        join.json().addProperty("playerName", "Flyer");
+        handler.handle(member, join);
+        GroupTable groups = new GroupTable();
+        groups.createGroup(CLIENT);
+        groups.addSecondary(CLIENT, id);
+        players.updateGroupRole(id, CLIENT, "secondary");
+        EnumMap<MessageType, MessageHandler> routes = new EnumMap<>(MessageType.class);
+        RegistryHandlers.register(routes::put, null, players, null, null, groups);
+        var positions = routes.get(MessageType.PLAYER_POS_UPDATE);
+        positions.handle(host, position(ConnectionIdentity.offlineUuid("Flyer"), 32));
+        assertEquals(32, players.get(id).x());
+
+        // 中心先摘在线行，异步刷盘结束才移除组成员。原主仍可能持有原版实体并发出最后一帧。
+        HelloHandler.unregisterIfCurrent(id, member, () -> players.remove(id));
+        positions.handle(host, position(id, 64));
+        assertNull(players.get(id));
+        handler.handle(new FakeConnection(), join);
+        var fresh = players.get(id);
+        positions.handle(host, position(id, 96));
+        assertEquals(fresh, players.get(id), "重登尚未获分组，不属于旧主的写入范围");
+    }
+
+    @Test
+    void formerPrimaryCannotOverwriteNewHostPositionAfterMerge() {
+        var handler = handler();
+        var old = new FakeConnection();
+        var host = new FakeConnection();
+        handler.handle(old, hello());
+        UUID id = UUID.randomUUID();
+        var join = hello();
+        join.json().addProperty("clientId", id.toString());
+        join.json().addProperty("playerName", "Flyer");
+        handler.handle(host, join);
+        var groups = new GroupTable();
+        groups.createGroup(CLIENT);
+        groups.createGroup(id);
+        groups.mergeGroups(CLIENT, id, id);
+        players.updateGroupRole(id, id, "primary");
+        players.updateGroupRole(CLIENT, id, "secondary");
+        EnumMap<MessageType, MessageHandler> routes = new EnumMap<>(MessageType.class);
+        RegistryHandlers.register(routes::put, null, players, null, null, groups);
+        var positions = routes.get(MessageType.PLAYER_POS_UPDATE);
+        positions.handle(host, position(CLIENT, 800));
+        positions.handle(old, position(CLIENT, 16));
+        assertEquals(800, players.get(CLIENT).x(), "旧主虽仍在组内，已无权写位置");
+        assertEquals("test", players.get(CLIENT).playerName(), "坐标帧不能重命名 HELLO 身份");
+        var incomplete = position(CLIENT, 1024);
+        incomplete.json().remove("y");
+        positions.handle(host, incomplete);
+        assertEquals(800, players.get(CLIENT).x());
+    }
+
+    private static ControlMessage position(UUID uuid, double x) {
+        JsonObject json = new JsonObject();
+        json.addProperty("uuid", uuid.toString());
+        json.addProperty("name", "Flyer");
+        json.addProperty("dimension", "minecraft:overworld");
+        json.addProperty("x", x);
+        json.addProperty("y", 120);
+        json.addProperty("z", -16);
+        return ControlMessage.of(MessageType.PLAYER_POS_UPDATE, json);
+    }
 
     @AfterEach
     void clearOnlineSessions() {
@@ -173,7 +250,7 @@ class HelloSessionGuardTest {
                 List.of(), 10);
         return new HelloHandler(
                 new GlobalConfig(), new ComputeTable(), snapshots, "world",
-                new PlayerTable(), null);
+                players, null);
     }
 
     private static ControlMessage hello() {
