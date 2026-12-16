@@ -88,8 +88,8 @@ public final class PresyncSender {
     };
 
     public PresyncSender(PresyncChannel channel, MinecraftServer server,
-                         ChunkClaimClient claims, String label, Consumer<String> progress) {
-        this(channel, new MinecraftSnapshotSource(server, claims), label, progress);
+                         ChunkClaimClient claims, String label, Consumer<String> progress, boolean boundarySync) {
+        this(channel, new MinecraftSnapshotSource(server, claims, label, boundarySync), label, progress);
     }
 
     /** 世界读取和传输分离，使同一真实协议流程可以验证悬置区块与尾部覆盖顺序。 */
@@ -109,19 +109,46 @@ public final class PresyncSender {
         }
     }
 
+    /**
+     * 建立迁移流之前在原服主线程检查一次。菜单未结算、活人所在列尚未获准时先等原版
+     * 继续推进。缺列只发有限期短票，不在主线程等待归属，也不对已脱离世界的玩家发票。
+     * 快照期间仍可移动或死亡，因此不能用此预检代替冻结后的最终检查。
+     */
+    public static boolean preparePlayers(MinecraftServer server) {
+        if (!server.isSameThread() || server != GroupRuntime.server() || !GroupRuntime.canSimulate()
+                || GroupRuntime.isExitDraining()) return false;
+        boolean ready = true;
+        for (var player : server.getPlayerList().getPlayers()) {
+            if (hasOpenItems(player)) ready = false;
+            if (player.wonGame || player.getHealth() <= 0) continue;
+            ChunkPos pos = player.chunkPosition();
+            ChunkKey key = new ChunkKey(player.serverLevel().dimension().location().toString(), pos.x, pos.z);
+            if (!CommandRelayClient.prepareJoinChunk(server, key)) ready = false;
+        }
+        return ready;
+    }
+
+    private static boolean hasOpenItems(net.minecraft.server.level.ServerPlayer player) {
+        return player.containerMenu != player.inventoryMenu || !player.inventoryMenu.getCarried().isEmpty()
+                || !player.inventoryMenu.getCraftSlots().isEmpty();
+    }
+
     /** 在 IO 线程完成预同步。成功后 A 保持冻结，调用方立即回报 switched 并等待中心裁决。 */
     public Proof run() throws Exception {
         var timing = new imsng.player_to_player.util.WorkflowTrace("presync", label);
         var digest = Sha256.newDigest();
         DataOutputStream out = new DataOutputStream(new DigestOutputStream(channel.outputStream(), digest));
         DataInputStream in = new DataInputStream(channel.inputStream());
-        PresyncTaps.add(tap);
+        // 边界同步使用新事务和空的初始快照。接收方冻结后才读流并确认快照标记，
+        // 此后只发送本轮冻结的完整最终态，不引用上一笔缓存，也不再追赶运动中的增量。
+        boolean boundary = source.boundarySync();
+        if (!boundary) PresyncTaps.add(tap);
         boolean frozen = false;
         try {
             progress.accept("presync_started");
 
             // ---- 1. 快照：占用区块。玩家状态只发送冻结后的最终版本 ----
-            Set<ChunkKey> snapshot = source.claimedChunks();
+            Set<ChunkKey> snapshot = boundary ? Set.of() : source.claimedChunks();
             LOGGER.info("预同步 {} 快照开始: {} 个区块", label, snapshot.size());
             SnapshotTiming snapshotTiming = new SnapshotTiming();
             SnapshotBatchCollector<ChunkKey, CompoundTag> collector = new SnapshotBatchCollector<>(
@@ -162,7 +189,7 @@ public final class PresyncSender {
 
             // ---- 2. 增量追赶：循环吃空快照期间与追赶期间的写盘增量 ----
             int rounds = 0;
-            while (true) {
+            while (!boundary) {
                 Map<ChunkKey, CompoundTag> batch = drainDeltas();
                 if (batch.isEmpty()) {
                     break; // 已追平（无新增量），可以进入冻结切换
@@ -180,10 +207,11 @@ public final class PresyncSender {
             // ---- 3. 切换尾部：冻结 → 历史增量 → 当前完整区块最终态 ----
             long freezeStart = System.nanoTime();
             timing.mark("freeze_begin");
-            frozen = true;
             // 冻结是实例校验后的 volatile 控制标志，可直接设置；不把置位排进可超时
             // 队列，避免“等待已取消，迟到任务却又把世界冻结”的竞态。世界读取仍走主线程。
             source.setFrozen(true);
+            frozen = true;
+            if (!channel.isOpen()) throw new IOException("预同步已取消，撤销本轮冻结");
             // 玩家背包的游标、合成格和打开的工作台不是普通 playerdata 的一部分。
             // 在读取任何最终态之前用主线程验证，避免提交后丢失或重复物品。
             CompletableFuture.runAsync(source::validateFrozen, source.executor())
@@ -227,7 +255,7 @@ public final class PresyncSender {
             }
             throw e;
         } finally {
-            PresyncTaps.remove(tap);
+            if (!boundary) PresyncTaps.remove(tap);
         }
     }
 
@@ -409,6 +437,7 @@ public final class PresyncSender {
 
     /** 仅 executor/claimedChunks 与冻结标志可跨线程，捕获方法只在所属主线程调用。 */
     interface SnapshotSource {
+        default boolean boundarySync() { return false; }
         Executor executor();
         Set<ChunkKey> claimedChunks();
         CompoundTag captureChunk(ChunkKey key);
@@ -419,7 +448,8 @@ public final class PresyncSender {
         CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame);
     }
 
-    private record MinecraftSnapshotSource(MinecraftServer server, ChunkClaimClient claims)
+    private record MinecraftSnapshotSource(MinecraftServer server, ChunkClaimClient claims,
+                                           String transferId, boolean boundarySync)
             implements SnapshotSource {
         public Executor executor() { return GroupControlTasks.executor(server); }
         public CompletableFuture<Void> pauseUploads() {
@@ -484,9 +514,7 @@ public final class PresyncSender {
             for (var player : server.getPlayerList().getPlayers()) {
                 // 任意模组菜单的临时槽语义未知。直接强制关闭可能让满背包中的物品落地，
                 // 因此保留菜单，等玩家完成交互再重新发起合并。
-                if (player.containerMenu != player.inventoryMenu
-                        || !player.inventoryMenu.getCarried().isEmpty()
-                        || !player.inventoryMenu.getCraftSlots().isEmpty()) {
+                if (hasOpenItems(player)) {
                     throw new IllegalStateException("玩家仍有未结算的容器或合成操作: " + player.getUUID());
                 }
             }
@@ -504,7 +532,8 @@ public final class PresyncSender {
         public void setFrozen(boolean frozen) {
             // 失败处理可能来自后台；旧事务不得修改下一实例的冻结状态。
             if (GroupRuntime.server() == server && GroupRuntime.claims() == claims) {
-                GroupRuntime.setTickFrozen(frozen);
+                if (frozen) GroupRuntime.freezeTransfer(server, transferId);
+                else GroupRuntime.resumeTransfer(transferId);
             } else if (frozen) {
                 throw new IllegalStateException("组实例已更换，不能冻结");
             }

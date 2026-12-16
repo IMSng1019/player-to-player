@@ -13,6 +13,18 @@ final class RespawnProbe {
                     requestedRespawn = true;
                     // 换维入口必须在原版发送 Respawn、移除玩家和同步创建末地平台之前拦截。
                     var end = server.getLevel(net.minecraft.world.level.Level.END);
+                    if (imsng.player_to_player.group.PresyncSender.preparePlayers(server))
+                        throw new IllegalStateException("存活玩家脚下没有 FULL 区块时不应进入预同步");
+                    // 上一次 ABORT 或迟到的解冻都不能穿过当前接管屏障。
+                    var first = java.util.UUID.randomUUID().toString();
+                    var second = java.util.UUID.randomUUID().toString();
+                    imsng.player_to_player.group.GroupRuntime.freezeTransfer(server, first);
+                    imsng.player_to_player.group.GroupRuntime.resumeTransfer(second);
+                    if (!imsng.player_to_player.group.GroupRuntime.isTickFrozen())
+                        throw new IllegalStateException("其他事务解除了当前冻结");
+                    imsng.player_to_player.group.GroupRuntime.resumeTransfer(first);
+                    if (imsng.player_to_player.group.GroupRuntime.isTickFrozen())
+                        throw new IllegalStateException("本轮撤销未解冻");
                     imsng.player_to_player.group.GroupRuntime.setTickFrozen(true);
                     try {
                         if (host.changeDimension(end) != null || host.serverLevel() != server.overworld()
@@ -35,16 +47,48 @@ final class RespawnProbe {
                     if (!snapshot.getString("Dimension").equals("minecraft:the_end")
                             || !snapshot.getBoolean("player_to_player:respawn_requested"))
                         throw new IllegalStateException("重生请求或死亡维度丢失");
+                    // 模拟切到另一个组的首次登录。只恢复 playerdata，死亡区块不随玩家迁移。
+                    server.getPlayerList().getPlayers().remove(departing);
+                    var profile = departing.getGameProfile();
+                    try {
+                        var directory = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR);
+                        java.nio.file.Files.createDirectories(directory);
+                        net.minecraft.nbt.NbtIo.writeCompressed(snapshot, directory.resolve(profile.getId() + ".dat"));
+                    } catch (java.io.IOException ex) { throw new IllegalStateException(ex); }
+                    var information = departing.clientInformation();
+                    departing = new net.minecraft.server.level.ServerPlayer(server, server.overworld(), profile, information);
+                    var connection = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+                    var channel = new io.netty.channel.embedded.EmbeddedChannel(connection);
+                    probeChannels.add(channel);
+                    channel.attr(net.minecraft.network.Connection.ATTRIBUTE_SERVERBOUND_PROTOCOL).set(
+                            net.minecraft.network.ConnectionProtocol.PLAY.codec(net.minecraft.network.protocol.PacketFlow.SERVERBOUND));
+                    channel.attr(net.minecraft.network.Connection.ATTRIBUTE_CLIENTBOUND_PROTOCOL).set(
+                            net.minecraft.network.ConnectionProtocol.PLAY.codec(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND));
+                    server.getPlayerList().placeNewPlayer(connection, departing,
+                            new net.minecraft.server.network.CommonListenerCookie(profile, 0, information));
+                    probePlayers.add(departing);
+                    if (end.players().contains(departing) || end.getEntity(departing.getUUID()) != null)
+                        throw new IllegalStateException("接管登录错误地在死亡区块创建了实体或玩家票");
                     var request = (imsng.player_to_player.group.RespawnGate.Request) departing;
-                    request.player_to_player$setWaitingForRespawn(false);
-                    departing.load(snapshot);
                     if (!request.player_to_player$waitingForRespawn())
                         throw new IllegalStateException("读取玩家检查点时丢失已点击的重生请求");
+                    // 通关流程和死亡共用 PERFORM_RESPAWN，但通关要走保留背包的分支。
+                    var credits = snapshot.copy();
+                    credits.putFloat("Health", 20);
+                    credits.putBoolean("seenCredits", true);
+                    credits.putBoolean("player_to_player:end_return", true);
+                    credits.remove("player_to_player:respawn_requested");
+                    var returning = new net.minecraft.server.level.ServerPlayer(server, server.overworld(), profile, information);
+                    returning.load(credits);
+                    if (!returning.wonGame || !((imsng.player_to_player.group.RespawnGate.Request) returning)
+                            .player_to_player$waitingForRespawn()
+                            || !returning.saveWithoutId(new net.minecraft.nbt.CompoundTag()).getBoolean("player_to_player:end_return"))
+                        throw new IllegalStateException("通关返回状态无法跨两次接管保留");
                     return;
                 }
                 listener.tick();
                 // 冷世界的真实地形生成可能超过心跳时限。图形端缺席时由探针答复保活包。
-                var channel = probeChannels.get(1);
+                var channel = probeChannels.get(2);
                 Object packet;
                 while ((packet = channel.readOutbound()) != null) {
                     if (packet instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket ping)

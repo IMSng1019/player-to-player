@@ -13,13 +13,15 @@ import java.util.Comparator;
 /**
  * 原版 PlayerList.respawn 会先移除死者，再同步读床、锚或主世界出生点。受管世界的目标列
  * 可能还在别组手中，必须在移除之前异步等到落点。等待期间旧玩家仍可随本组完成合并，
- * 检查点仍以本组拥有的死亡区块为锚点。所有检查和续票仅在服务器主线程上执行。
+ * 已经脱离世界的玩家仅携带状态，接管后仍须按新组的授权准备真实落点。
+ * 所有检查和续票仅在服务器主线程上执行。
  */
 public final class RespawnGate {
     /** 只记录玩家已经按下重生。跨组接管时跟随玩家 NBT，不传递旧连接、坐标或旧组授权。 */
     public interface Request {
         boolean player_to_player$waitingForRespawn();
         void player_to_player$setWaitingForRespawn(boolean waiting);
+        boolean player_to_player$detachedLogin();
     }
 
     private static final TicketType<ChunkPos> LOADING = TicketType.create(

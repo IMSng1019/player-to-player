@@ -37,6 +37,66 @@ class PresyncSenderTest {
         PresyncStore.clear();
     }
 
+    /** 末地独自死亡后，最后一个玩家票已撤，唯一的主世界重生请求还在等接管组。 */
+    @Test
+    void transferDeadPlayerWithoutAnyOwnedChunkAndKeepClickAcrossCommit() throws Exception {
+        TestWorld world = new TestWorld();
+        CompoundTag player = world.playerAt(new ChunkKey("minecraft:the_end", 6, 0));
+        player.putFloat("Health", 0);
+        player.putShort("DeathTime", (short) 25);
+        player.putBoolean("player_to_player:respawn_requested", true);
+        player.getList("Pos", 6).set(1, DoubleTag.valueOf(-295.667));
+        world.player = player;
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            var proof = new PresyncSender(pair.a, world, "void-respawn", phase -> { }).run();
+            var receiver = received.get(5, TimeUnit.SECONDS);
+            assertEquals(0, proof.checkpointChunks());
+            assertEquals(Set.of(world.playerId), world.checkpoints.keySet());
+            var login = receiver.awaitPlayer(UUID.fromString(world.playerId));
+            assertFalse(login.isDone());
+            receiver.commit(Set.of(), proof.tailDigest());
+            login.join();
+            assertEquals(player, PlayerStateNbt.decodeValidated(Files.readAllBytes(players.resolve(world.playerId + ".dat"))));
+            assertTrue(PresyncStore.includeUnconsumed(Set.of()).isEmpty());
+        }
+    }
+
+    @Test
+    void boundaryHandoffUsesOnlyFrozenWorldAndStillRequiresTheCentralCheckpoint() throws Exception {
+        var key = new ChunkKey("minecraft:overworld", 1, 3);
+        for (boolean reject : new boolean[]{true, false}) {
+            TestWorld world = new TestWorld();
+            world.boundary = true;
+            world.rejectCheckpoint = reject;
+            world.chunks.put(key, tag(key, 7));
+            try (Pair pair = new Pair()) {
+                var received = receive(pair, world);
+                var sender = new PresyncSender(pair.a, world, "boundary", phase -> {
+                    if ("snapshot_done".equals(phase)) {
+                        assertEquals(0, world.captures, "接收方确认冻结前不能发送边界快照");
+                        world.chunks.put(key, tag(key, 8));
+                    }
+                });
+                if (reject) {
+                    assertThrows(Exception.class, sender::run);
+                    assertFalse(world.frozen);
+                    assertEquals(1, world.captures);
+                    pair.b.abort();
+                    assertThrows(Exception.class, () -> received.get(5, TimeUnit.SECONDS));
+                } else {
+                    var proof = sender.run();
+                    assertTrue(world.frozen);
+                    assertEquals(1, world.captures);
+                    assertEquals(1, proof.checkpointChunks());
+                    var receiver = received.get(5, TimeUnit.SECONDS);
+                    receiver.commit(Set.of(key), proof.tailDigest());
+                    assertEquals(8, PresyncStore.take(key).getInt("revision"));
+                }
+            }
+        }
+    }
+
     @Test
     void finalMemoryStateOverridesOldSaveAndIncludesNewClaimsWithoutWaitingForUnknownChunks() throws Exception {
         ChunkKey loaded = new ChunkKey("minecraft:overworld", 26, 27);
@@ -278,6 +338,10 @@ class PresyncSenderTest {
         boolean paused;
         boolean rejectCheckpoint;
         boolean failFrozenCapture;
+        CompoundTag player;
+        boolean boundary;
+        int captures;
+        public boolean boundarySync() { return boundary; }
         public CompletableFuture<Void> pauseUploads() {
             assertTrue(frozen);
             paused = true;
@@ -294,12 +358,17 @@ class PresyncSenderTest {
         public Executor executor() { return Runnable::run; }
         public Set<ChunkKey> claimedChunks() { return Set.copyOf(chunks.keySet()); }
         public CompoundTag captureChunk(ChunkKey key) {
+            captures++;
             if (frozen && failFrozenCapture) throw new IllegalStateException("模拟最终序列化失败");
             return chunks.get(key);
         }
         public Map<String, CompoundTag> capturePlayers() {
+            if (player != null) return Map.of(playerId, player);
             ChunkKey occupied = chunks.entrySet().stream().filter(entry -> entry.getValue() != null)
                     .findFirst().orElseThrow().getKey();
+            return Map.of(playerId, playerAt(occupied));
+        }
+        CompoundTag playerAt(ChunkKey occupied) {
             CompoundTag tag = new CompoundTag();
             tag.putUUID("UUID", UUID.fromString(playerId));
             tag.putString("Dimension", occupied.dimension());
@@ -308,7 +377,7 @@ class PresyncSenderTest {
             pos.add(DoubleTag.valueOf(65));
             pos.add(DoubleTag.valueOf(occupied.z() * 16 + 15.75));
             tag.put("Pos", pos);
-            return Map.of(playerId, tag);
+            return tag;
         }
         public void setFrozen(boolean value) { frozen = value; }
     }

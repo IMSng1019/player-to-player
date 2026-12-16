@@ -106,6 +106,44 @@ class PresyncCheckpointTest {
         assertArrayEquals(data, frames.get(1).binary());
     }
 
+    @Test
+    void missingAnchorRequiresRealDeathOrExplicitEndReturn() throws Exception {
+        var id = UUID.randomUUID();
+        CompoundTag player = new CompoundTag();
+        player.putUUID("UUID", id);
+        player.putString("Dimension", "minecraft:the_end");
+        ListTag position = new ListTag();
+        for (double value : new double[]{99, -295, 0}) position.add(DoubleTag.valueOf(value));
+        player.put("Pos", position);
+        player.putBoolean("player_to_player:respawn_requested", true);
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+        player.putFloat("Health", Float.NaN);
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+        player.putFloat("Health", 20);
+        player.putBoolean("seenCredits", true);
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+        player.putBoolean("player_to_player:end_return", true);
+        transferWithoutChunk(id, player);
+        player.putString("Dimension", "minecraft:the_nether");
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+        player.remove("player_to_player:end_return");
+        player.remove("player_to_player:respawn_requested");
+        player.putFloat("Health", 0);
+        transferWithoutChunk(id, player); // 还没有按下重生的死亡画面也可以迁移。
+        assertThrows(IOException.class, () -> transferWithoutChunk(UUID.randomUUID(), player));
+        player.put("RootVehicle", new CompoundTag());
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+        player.remove("RootVehicle");
+        position.set(0, DoubleTag.valueOf(Double.NaN));
+        assertThrows(IOException.class, () -> transferWithoutChunk(id, player));
+    }
+
+    private static void transferWithoutChunk(UUID id, CompoundTag player) throws Exception {
+        var checkpoint = new PresyncCheckpoint("detached", frame -> CompletableFuture.completedFuture(accepted()));
+        checkpoint.stagePlayer(id.toString(), player);
+        assertEquals(0, checkpoint.finish());
+    }
+
     private static ControlMessage accepted() {
         JsonObject json = new JsonObject();
         json.addProperty("accepted", true);

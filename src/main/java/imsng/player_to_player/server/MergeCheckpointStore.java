@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -30,14 +31,16 @@ public final class MergeCheckpointStore {
     }
 
     /** 上层在持有会话和组归属屏障的情况下调用，区块已走过上行校验。 */
-    public synchronized void apply(ExitCommitPayload payload) {
+    public synchronized Set<UUID> apply(ExitCommitPayload payload) {
         UUID id = payload.manifest().shutdownId();
+        Set<UUID> detached = new HashSet<>();
         Map<UUID, byte[]> players = payload.playerData();
         players.forEach((playerId, bytes) -> {
             try {
                 var player = PlayerStateNbt.decodeValidated(bytes);
-                PlayerStateNbt.verifyIdentity(player, playerId);
-                if (!payload.manifest().chunks().contains(PlayerStateNbt.anchor(player))) {
+                var anchor = PlayerStateNbt.requiredAnchor(player, playerId);
+                if (anchor.isEmpty()) detached.add(playerId);
+                if (anchor.isPresent() && !payload.manifest().chunks().contains(anchor.get())) {
                     throw new IllegalArgumentException("玩家所在区块尚未进入检查点");
                 }
             } catch (IOException e) {
@@ -56,10 +59,11 @@ public final class MergeCheckpointStore {
         }
         if (result.duplicate() && !retry) {
             release(id, players);
-            return;
+            return Set.copyOf(detached);
         }
         publish(id, players);
         if (chunks != null) chunks.materializeDurableBatch(payload.chunkDeltas());
+        return Set.copyOf(detached);
     }
 
     private void reserve(UUID id, Map<UUID, byte[]> players) {

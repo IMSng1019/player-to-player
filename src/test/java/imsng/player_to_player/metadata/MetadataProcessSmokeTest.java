@@ -150,6 +150,15 @@ class MetadataProcessSmokeTest {
 
     @Test
     void centerAndTwoComputeGroupsConvergeRecoverGapsAndFreezeOnDisconnect() throws Exception {
+        runTwoGroups(false);
+    }
+
+    @Test
+    void failedPresyncFallsBackToFrozenTransferWithOnlyDeadPlayer() throws Exception {
+        runTwoGroups(true);
+    }
+
+    private void runTwoGroups(boolean testBoundary) throws Exception {
         Files.createDirectories(root);
         development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
                 RuntimeLaunchCommand.DevelopmentSpec.class);
@@ -188,6 +197,10 @@ class MetadataProcessSmokeTest {
             WorkerNode a = first, b = second;
             assertNotEquals(a.id, b.id);
             a.sync(); b.sync();
+            if (testBoundary) {
+                verifyBoundaryTransfer(a, b);
+                return;
+            }
             a.command("gamerule doDaylightCycle false");
             a.command("time set 1000");
             waitUntil("两组初始昼夜一致", Duration.ofSeconds(20), () -> a.dayTime() == 1000 && b.dayTime() == 1000);
@@ -439,6 +452,90 @@ class MetadataProcessSmokeTest {
         source.sync();
     }
 
+    /**
+     * 用两个真实的计算 JVM 与中心服完成一次零区块交接。父端只代替图形客户端转发
+     * 控制报文和本地双向字节流，组表、申请冲突、元数据屏障及存档发布都走生产路径。
+     */
+    private void verifyBoundaryTransfer(WorkerNode source, WorkerNode target) throws Exception {
+        Files.createFile(source.working.resolve("dead-player"));
+        waitUntil("注入等待重生的末地玩家", Duration.ofSeconds(10),
+                () -> Files.exists(source.working.resolve("dead-ready")));
+        assertTrue(source.rpc.request("presync_check", null).get(5, TimeUnit.SECONDS).json().get("ready").getAsBoolean(),
+                "不能要求死者重新占用原末地列");
+        JsonObject claim = new JsonObject();
+        claim.addProperty("dimension", "minecraft:overworld");
+        claim.addProperty("x", 0); claim.addProperty("z", 0);
+        claim.addProperty("groupId", target.id.toString());
+        assertTrue(target.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
+                .get(10, TimeUnit.SECONDS).json().get("granted").getAsBoolean());
+        claim.addProperty("groupId", source.id.toString());
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertFalse(source.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
+                    .get(10, TimeUnit.SECONDS).json().get("granted").getAsBoolean());
+            JsonObject request = new JsonObject();
+            request.addProperty("targetGroupId", target.id.toString());
+            request.addProperty("blockingChunk", "minecraft:overworld;0;0");
+            // 角色分配会推进任期。等待两个真实 worker 的首轮安全报告，保留生产安全门禁。
+            ControlMessage reply;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            do {
+                reply = source.remote.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).get(10, TimeUnit.SECONDS);
+                String code = JsonUtil.getString(reply.json(), "code", "");
+                if (!"metadata_transfer_unsafe".equals(code) && !"cooldown".equals(code)) break;
+                Thread.sleep(200);
+            } while (System.nanoTime() < deadline);
+            assertEquals(MessageType.MERGE_PLAN, reply.type(), reply.json().toString());
+            JsonObject plan = reply.json();
+            assertEquals(source.id.toString(), plan.get("oldPrimaryClientId").getAsString());
+            String id = plan.get("mergeId").getAsString();
+            source.progress(id, "transport_ready", null);
+            target.progress(id, "transport_ready", null);
+            for (var node : List.of(source, target)) {
+                var start = node.nextMergeEvent(MessageType.MERGE_START, id);
+                assertEquals(attempt == 1, JsonUtil.getBoolean(start, "boundarySync", false));
+            }
+            if (attempt == 0) {
+                // 模拟追赶中途通道中断。中心必须先撤销，又在重新确认占用时下发全新事务。
+                source.progress(id, "failed", null);
+                source.nextMergeEvent(MessageType.MERGE_ABORT, id);
+                target.nextMergeEvent(MessageType.MERGE_ABORT, id);
+                continue;
+            }
+            try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                 var a = new java.net.Socket(listener.getInetAddress(), listener.getLocalPort());
+                 var b = listener.accept()) {
+                source.stream = a; target.stream = b;
+                JsonObject args = new JsonObject();
+                args.addProperty("streamId", id);
+                args.addProperty("boundarySync", true);
+                args.add("sourceMembers", plan.get("sourceMembers"));
+                var receiving = target.rpc.request("presync_receive", args.deepCopy());
+                var sent = source.rpc.request("presync_send", args.deepCopy()).get(20, TimeUnit.SECONDS).json();
+                var received = receiving.get(10, TimeUnit.SECONDS).json();
+                assertEquals(0, sent.get("checkpointChunks").getAsInt());
+                assertEquals(sent.get("tailDigest"), received.get("tailDigest"));
+                waitUntil("两端都在等待中心裁决", Duration.ofSeconds(4), () -> source.frozen() && target.frozen());
+                target.progress(id, "caught_up", received);
+                source.progress(id, "switched", sent);
+                var commit = target.nextMergeEvent(MessageType.MERGE_COMMIT, id);
+                var sourceCommit = source.nextMergeEvent(MessageType.MERGE_COMMIT, id);
+                assertTrue(JsonUtil.getBoolean(sourceCommit, "detachedLogin", false));
+                assertFalse(JsonUtil.getBoolean(commit, "detachedLogin", false));
+                assertTrue(commit.getAsJsonArray("inheritedChunks").isEmpty());
+                commit.addProperty("streamId", id);
+                target.rpc.request("presync_commit", commit).get(10, TimeUnit.SECONDS);
+                waitUntil("接管端恢复演算", Duration.ofSeconds(5), () -> !target.frozen());
+                assertTrue(source.frozen(), "不能同时恢复旧主");
+                Path file = target.folder.resolve("data/world/playerdata/" + source.id + ".dat");
+                var player = imsng.player_to_player.group.PlayerStateNbt.decodeValidated(Files.readAllBytes(file));
+                assertTrue(player.getBoolean("player_to_player:respawn_requested"));
+                assertEquals("minecraft:the_end", player.getString("Dimension"));
+                assertEquals(0, player.getFloat("Health"));
+                source.progress(id, "redirected", null);
+            }
+        }
+    }
+
     /** 每个实例对应一位父客户端；没有借用 WorkerProcess 的进程级单例，两个计算 JVM 真正并行运行。 */
     private final class WorkerNode implements AutoCloseable {
         final UUID id = UUID.randomUUID();
@@ -454,6 +551,8 @@ class MetadataProcessSmokeTest {
         final AtomicInteger catchupSnapshotFallbacks = new AtomicInteger();
         final AtomicBoolean dropNextPatch = new AtomicBoolean();
         final WorkerRpc rpc;
+        final BlockingQueue<ControlMessage> mergeEvents = new LinkedBlockingQueue<>();
+        volatile java.net.Socket stream;
         volatile ControlConnection remote;
         ControlClient control;
         Process process;
@@ -467,6 +566,19 @@ class MetadataProcessSmokeTest {
             createScheduledFunction(env.resolve("world/datapacks/smoke"));
             rpc = new WorkerRpc(message -> {
                 String op = JsonUtil.getString(message.json(), "op", "");
+                if (op.startsWith("stream_")) return CompletableFuture.supplyAsync(() -> {
+                    try {
+                        if (op.equals("stream_abort")) stream.close();
+                        else if (op.equals("stream_write")) stream.getOutputStream().write(message.binary());
+                        else {
+                            byte[] bytes = new byte[message.json().get("length").getAsInt()];
+                            int count = stream.getInputStream().read(bytes);
+                            if (count < 0) throw new EOFException();
+                            return ControlMessage.of(MessageType.WORKER_EVENT, new JsonObject(), Arrays.copyOf(bytes, count));
+                        }
+                        return WorkerRpc.ok();
+                    } catch (IOException error) { throw new UncheckedIOException(error); }
+                });
                 if (op.equals("remote_request")) {
                     ControlMessage request = WorkerEnvelope.unwrap(message);
                     trace("worker_request", request);
@@ -494,6 +606,8 @@ class MetadataProcessSmokeTest {
         void reconnect() throws Exception {
             if (control != null) control.close();
             control = new ControlClient("127.0.0.1", controlPort);
+            for (var type : List.of(MessageType.MERGE_START, MessageType.MERGE_COMMIT, MessageType.MERGE_ABORT))
+                control.on(type, (connection, message) -> mergeEvents.add(message));
             for (MessageType type : List.of(MessageType.METADATA_PATCH, MessageType.METADATA_SNAPSHOT,
                     MessageType.METADATA_EVENT, MessageType.PERMISSION_RELAY, MessageType.COMMAND_RELAY)) {
                 control.on(type, (c, m) -> {
@@ -556,6 +670,22 @@ class MetadataProcessSmokeTest {
         }
 
         void sync() throws Exception { rpc.request("metadata_sync", null).get(30, TimeUnit.SECONDS); }
+        boolean frozen() { return JsonUtil.getBoolean(status(), "frozen", false); }
+        JsonObject nextMergeEvent(MessageType type, String id) throws Exception {
+            var event = mergeEvents.poll(10, TimeUnit.SECONDS);
+            assertNotNull(event, "未收到 " + type);
+            assertEquals(type, event.type(), event.json().toString());
+            assertEquals(id, event.json().get("mergeId").getAsString());
+            return event.json();
+        }
+        void progress(String id, String phase, JsonObject proof) {
+            JsonObject body = proof == null ? new JsonObject() : proof.deepCopy();
+            body.addProperty("phase", phase);
+            body.addProperty("mergeId", id);
+            body.addProperty("success", !"failed".equals(phase));
+            body.addProperty("boundarySync", true);
+            remote.send(ControlMessage.of(MessageType.MERGE_PROGRESS, body));
+        }
         MetadataSnapshot snapshot() throws Exception { return MetadataClient.requestSnapshot(remote, "").get(15, TimeUnit.SECONDS); }
         ControlMessage commandRequest(String command) throws Exception {
             MetadataSnapshot snapshot = snapshot();
@@ -686,6 +816,27 @@ class MetadataProcessSmokeTest {
                             try {
                                 var root = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                                 splitCheckpointProbe(root);
+                                if (java.nio.file.Files.exists(root.resolve("dead-player"))
+                                        && !java.nio.file.Files.exists(root.resolve("dead-ready"))) {
+                                    var context = imsng.player_to_player.core.NodeContext.get();
+                                    var profile = new com.mojang.authlib.GameProfile(context.clientId(), "first");
+                                    var player = new net.minecraft.server.level.ServerPlayer(server, server.overworld(),
+                                            profile, net.minecraft.server.level.ClientInformation.createDefault());
+                                    var connection = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+                                    var channel = new io.netty.channel.embedded.EmbeddedChannel(connection);
+                                    channel.attr(net.minecraft.network.Connection.ATTRIBUTE_SERVERBOUND_PROTOCOL).set(
+                                            net.minecraft.network.ConnectionProtocol.PLAY.codec(net.minecraft.network.protocol.PacketFlow.SERVERBOUND));
+                                    channel.attr(net.minecraft.network.Connection.ATTRIBUTE_CLIENTBOUND_PROTOCOL).set(
+                                            net.minecraft.network.ConnectionProtocol.PLAY.codec(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND));
+                                    player.connection = new net.minecraft.server.network.ServerGamePacketListenerImpl(server, connection,
+                                            player, new net.minecraft.server.network.CommonListenerCookie(profile, 0, player.clientInformation()));
+                                    player.setServerLevel(server.getLevel(net.minecraft.world.level.Level.END));
+                                    player.setPos(99, -295, 0);
+                                    player.setHealth(0);
+                                    ((imsng.player_to_player.group.RespawnGate.Request) player).player_to_player$setWaitingForRespawn(true);
+                                    server.getPlayerList().getPlayers().add(player);
+                                    java.nio.file.Files.createFile(root.resolve("dead-ready"));
+                                }
                                 if (server.overworld() == null || ++samples % 5 != 0) return;
                                 var json = new com.google.gson.JsonObject();
                                 var idle = root.resolve("metadata-idle-probe");
@@ -715,6 +866,7 @@ class MetadataProcessSmokeTest {
                                     json.addProperty("itemTicks", idleItem == null ? 0 : idleItem.tickCount);
                                 }
                                 json.addProperty("sample", samples / 5);
+                                json.addProperty("frozen", imsng.player_to_player.group.GroupRuntime.isTickFrozen());
                                 json.addProperty("dayTime", server.overworld().getDayTime());
                                 json.addProperty("gameTime", server.overworld().getGameTime());
                                 json.addProperty("bossCount", server.getCustomBossEvents().getEvents().size());

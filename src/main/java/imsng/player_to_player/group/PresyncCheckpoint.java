@@ -46,10 +46,9 @@ final class PresyncCheckpoint {
 
     /** B 的初始快照里可能有已卸载的旧区块。A 必须在报 switched 前确认玩家落点随最终态提交。 */
     byte[] stagePlayer(String key, CompoundTag tag) throws Exception {
-        PlayerStateNbt.verifyIdentity(tag, UUID.fromString(key));
-        ChunkKey anchor = PlayerStateNbt.anchor(tag);
-        if (!chunks.contains(anchor.asString()))
-            throw new IOException("迁移玩家所在区块不在最终检查点中: " + anchor);
+        var anchor = PlayerStateNbt.requiredAnchor(tag, UUID.fromString(key));
+        if (anchor.isPresent() && !chunks.contains(anchor.get().asString()))
+            throw new IOException("迁移玩家所在区块不在最终检查点中: " + anchor.get());
         byte[] gzip = PlayerStateNbt.encode(tag);
         stage(key, true, gzip);
         return gzip;

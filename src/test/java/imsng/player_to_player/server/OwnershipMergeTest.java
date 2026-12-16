@@ -77,6 +77,7 @@ class OwnershipMergeTest {
                         assertEquals(source.id, registry.ownerOf(written));
                     }
                     saved.add(payload);
+                    return Set.of();
                 });
         assertTrue(registry.tryClaim(key, source.id).granted());
         assertTrue(registry.tryClaim(blocker, target.id).granted());

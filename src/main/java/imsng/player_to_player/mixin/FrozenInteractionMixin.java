@@ -45,7 +45,9 @@ public abstract class FrozenInteractionMixin {
     @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ServerPlayer;doTick()V"))
     private boolean player_to_player$allowPlayerTick(ServerPlayer current) {
-        return !player_to_player$frozen() && !((RespawnGate.Request) current).player_to_player$waitingForRespawn();
+        var request = (RespawnGate.Request) current;
+        return !player_to_player$frozen() && !request.player_to_player$waitingForRespawn()
+                && !request.player_to_player$detachedLogin();
     }
 
     /** 原版已在 resetLastActionTime 前切到服务端主线程。等待时保留死者实例和原维度。 */
@@ -108,7 +110,7 @@ public abstract class FrozenInteractionMixin {
             "handleSetJigsawBlock", "handleJigsawGenerate", "handleChangeDifficulty", "handleLockDifficulty"
     }, at = @At("HEAD"), cancellable = true)
     private void player_to_player$blockInventoryWrite(CallbackInfo ci) {
-        if (player_to_player$frozen()) {
+        if (player_to_player$frozen() || ((RespawnGate.Request) player).player_to_player$detachedLogin()) {
             player_to_player$needsInventorySync = true;
             ci.cancel();
         }
@@ -117,7 +119,7 @@ public abstract class FrozenInteractionMixin {
     @Inject(method = {"handleMovePlayer", "handleMoveVehicle", "handlePlayerInput",
             "handlePaddleBoat", "handleTeleportToEntityPacket"}, at = @At("HEAD"), cancellable = true)
     private void player_to_player$blockMovement(CallbackInfo ci) {
-        if (player_to_player$frozen()) ci.cancel();
+        if (player_to_player$frozen() || ((RespawnGate.Request) player).player_to_player$detachedLogin()) ci.cancel();
     }
 
     /**

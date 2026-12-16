@@ -1,12 +1,19 @@
 package imsng.player_to_player.mixin;
 
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RespawnGate;
 import imsng.player_to_player.group.ChunkTimestamps;
 import imsng.player_to_player.metadata.MetadataClient;
 import net.minecraft.nbt.CompoundTag;
 import imsng.player_to_player.group.LoginLoadGuard;
 import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
+import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.players.PlayerList;
 import org.spongepowered.asm.mixin.Mixin;
@@ -31,6 +38,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListMixin {
+
+    /**
+     * 保留 PlayerList 中的连接和身份，跳过旧坐标的实体追踪与视距票。此时原维度的区块
+     * 可能已交给第三组。后续由原版 PlayerList.respawn 创建新实体、挂入已获准的目标世界。
+     * 未点击的玩家需要重新看到死亡界面，不能用一次重连代替他的选择。
+     */
+    @WrapWithCondition(method = "placeNewPlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;addNewPlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
+    private boolean player_to_player$attachLivePlayer(ServerLevel level, ServerPlayer player) {
+        RespawnGate.Request request = (RespawnGate.Request) player;
+        if (!GroupRuntime.isManagedLevel(level) || !request.player_to_player$detachedLogin()) return true;
+        player.setRemoved(Entity.RemovalReason.DISCARDED);
+        if (!request.player_to_player$waitingForRespawn()) {
+            var food = player.getFoodData();
+            player.connection.send(new ClientboundSetHealthPacket(0, food.getFoodLevel(), food.getSaturationLevel()));
+            player.connection.send(new ClientboundPlayerCombatKillPacket(player.getId(), Component.empty()));
+        }
+        return false;
+    }
 
     /** 登录时 load 返回的 RootVehicle 随后会单独交给 loadEntityRecursive，先还原载具的本地时间。 */
     @Inject(method = "load", at = @At("RETURN"))

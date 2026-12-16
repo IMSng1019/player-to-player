@@ -32,7 +32,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * 合并/分离协调器（服务端，Phase 3；规范"预连接→预同步→合并"与"分离"的服务端
@@ -78,8 +78,8 @@ public final class MergeCoordinator {
     /** 合并会话总超时（秒）：预同步快照 + 追赶在家用带宽下的宽裕上界。 */
     private static final long MERGE_TIMEOUT_SECONDS = 300;
 
-    /** 只有失败才进入组对冷却。真实需求自然消失或已成功合并均不妨碍下一次接触。 */
-    private static final long RETRY_COOLDOWN_MILLIS = 3_000;
+    /** 边界同步期间两组都暂停演算，不沿用普通后台预同步五分钟的等待时间。 */
+    private static final long BOUNDARY_TIMEOUT_SECONDS = 30;
 
     /** 合并会话状态。 */
     private enum State { PLANNED, RECHECKING, PRESYNCING, COMMITTED, ABORTED }
@@ -102,6 +102,10 @@ public final class MergeCoordinator {
         final MergeDecision plan;
         MergeContact initialContact;
         boolean recheckContact;
+        boolean sourceSupportsBoundary;
+        boolean targetSupportsBoundary;
+        boolean boundarySync;
+        MergeRetry retry;
         final Set<UUID> awaitingContacts = new HashSet<>();
         ScheduledFuture<?> contactTimeout;
         volatile MergeCheckpointBuffer checkpoint;
@@ -157,8 +161,8 @@ public final class MergeCoordinator {
         return false;
     }
 
-    /** 冷却表："小组id|大组id"（有序拼接）→ 上次失败时刻。惰性清理。 */
-    private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
+    /** 以无方向的组对为键，避免另一端同时发起申请绕过退避。 */
+    private final Map<String, MergeRetry> cooldowns = new ConcurrentHashMap<>();
 
     /** 按中心核验出的真实原因计数，不能采信客户端声明的 reason；由协调器锁保护。 */
     private long staleRequests, directPlans, neighborPlans, endedBeforeStart, presyncStarts, commits;
@@ -190,14 +194,14 @@ public final class MergeCoordinator {
     private final PermissionRelay permissions;
     private final SplitCoordinator splits;
     private final ChunkDataHandlers chunkData;
-    private final Consumer<ExitCommitPayload> saveCheckpoint;
+    private final Function<ExitCommitPayload, Set<UUID>> saveCheckpoint;
     /** 退出保护开始后不再建立新的合并/分离；直到旧组表退役才解除这一门槛。 */
     private volatile java.util.function.Predicate<UUID> groupUnavailable;
 
     private MergeCoordinator(GlobalConfig config, ChunkRegistry registry, GroupTable groups,
                              ComputeTable computes, PlayerTable players,
                              PermissionRelay permissions, ChunkDataHandlers chunkData,
-                             Consumer<ExitCommitPayload> saveCheckpoint) {
+                             Function<ExitCommitPayload, Set<UUID>> saveCheckpoint) {
         this.config = config;
         this.registry = registry;
         this.groups = groups;
@@ -241,7 +245,7 @@ public final class MergeCoordinator {
                                             ChunkRegistry registry, GroupTable groups,
                                             ComputeTable computes, PlayerTable players,
                                             PermissionRelay permissions, ChunkDataHandlers chunkData,
-                                            Consumer<ExitCommitPayload> saveCheckpoint) {
+                                            Function<ExitCommitPayload, Set<UUID>> saveCheckpoint) {
         MergeCoordinator coordinator =
                 new MergeCoordinator(config, registry, groups, computes, players, permissions, chunkData, saveCheckpoint);
         reg.on(MessageType.MERGE_REQUEST, coordinator::handleMergeRequest);
@@ -311,8 +315,8 @@ public final class MergeCoordinator {
         // 重试退避只针对之前失败的同一组对。
         String pairKey = pairKey(requesterGroup, targetGroup);
         long now = System.currentTimeMillis();
-        Long last = cooldowns.get(pairKey);
-        if (last != null && now - last < RETRY_COOLDOWN_MILLIS) {
+        MergeRetry retry = cooldowns.get(pairKey);
+        if (retry != null && retry.cooling(now)) {
             conn.send(error(msg, "cooldown", "该组对处于合并冷却期"));
             return;
         }
@@ -385,6 +389,7 @@ public final class MergeCoordinator {
 
         MergeSession session = new MergeSession(requesterGroup, targetGroup, newPrimary, oldPrimary,
                 groups.membersOf(oldPrimary));
+        session.retry = retry != null && !retry.expired(now) ? retry : null;
         if (!session.preparingMembers.contains(oldPrimary)) {
             conn.send(error(msg, "busy", "合并准备期间原组已经变更"));
             return;
@@ -573,6 +578,11 @@ public final class MergeCoordinator {
         }
         switch (phase) {
             case "transport_ready" -> {
+                // 能力只认本次会话两位主端各自的声明。旧端缺字段时保持原有后台预同步。
+                if (session.state == State.PLANNED && JsonUtil.getBoolean(msg.json(), "boundarySync", false)) {
+                    if (reporter.equals(session.oldPrimary)) session.sourceSupportsBoundary = true;
+                    if (reporter.equals(session.newPrimary)) session.targetSupportsBoundary = true;
+                }
                 // 两个方向都可能存在真实需求。如果 A 已转身，但 B 仍需要 A 的区块，
                 // 复用这次已建好的传输，只需任意一方给出有效阻塞即可继续。
                 if (session.state == State.PLANNED && session.recheckContact && reporter.equals(session.groupB)
@@ -645,6 +655,16 @@ public final class MergeCoordinator {
         presyncStarts++;
         JsonObject start = new JsonObject();
         start.addProperty("mergeId", session.mergeId.toString());
+        if (session.retry != null && session.retry.useBoundary(
+                session.sourceSupportsBoundary, session.targetSupportsBoundary)) {
+            session.boundarySync = true;
+            start.addProperty("boundarySync", true);
+            cancelTimeout(session);
+            session.timeoutTask = ThreadPools.scheduler().schedule(
+                    () -> expireSession(session, false), BOUNDARY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            LOGGER.info("[P2P-DIAG] event=merge_boundary_sync tx={} failures={} 两组确认冲突，转入冻结边界同步",
+                    session.mergeId, session.retry.failures());
+        }
         session.participants.get(session.newPrimary).send(ControlMessage.of(MessageType.MERGE_START, start.deepCopy()));
         session.participants.get(session.oldPrimary).send(ControlMessage.of(MessageType.MERGE_START, start));
         LOGGER.info("[P2P-DIAG] event=merge_presync tx={} group={} requested={} blocker={} total_ms={} 启动预同步 累计={}",
@@ -687,6 +707,7 @@ public final class MergeCoordinator {
         commit.addProperty("tailDigest", decision.tailDigest());
         JsonArray inheritedChunks = new JsonArray();
         JsonArray inheritedClaims = new JsonArray();
+        Set<UUID> detached = new HashSet<>();
         java.util.function.Supplier<GroupTable.GroupInfo> publish = () -> registry.finishMerge(
                 decision, groups, preparedSource,
                 group -> groupUnavailable.test(group) || !session.participantsCurrent(),
@@ -712,7 +733,7 @@ public final class MergeCoordinator {
                     }
                     // 一次完整的源世界存盘先于归属切换。此后即使注册表写入失败，
                     // 也只是原主多了一份有效存盘，不会让接管方抢到写权。
-                    saveCheckpoint.accept(checkpoint);
+                    detached.addAll(saveCheckpoint.apply(checkpoint));
                 });
         GroupTable.GroupInfo merged;
         try {
@@ -727,6 +748,7 @@ public final class MergeCoordinator {
             return;
         }
         session.state = State.COMMITTED;
+        cooldowns.remove(pairKey(session.groupA, session.groupB));
         // 仅延长登录排空阶段的互斥，超时释放会话时绝不能回滚已提交的区块归属。
         cancelTimeout(session);
         armLandingTimeout(session);
@@ -742,6 +764,8 @@ public final class MergeCoordinator {
             ControlConnection c = HelloHandler.connectionOf(member);
             if (c != null && c.isOpen()) {
                 JsonObject message = commit.deepCopy();
+                // 仅告知本人是否需要等待脚下地形。主端仍按已验证的玩家 NBT 决定如何恢复。
+                if (detached.contains(member)) message.addProperty("detachedLogin", true);
                 if (member.equals(session.newPrimary)) {
                     message.add("inheritedChunks", inheritedChunks);
                     message.add("inheritedClaims", inheritedClaims);
@@ -825,9 +849,11 @@ public final class MergeCoordinator {
         if (session.contactTimeout != null) session.contactTimeout.cancel(false);
         if (contactEnded) {
             endedBeforeStart++;
+            cooldowns.remove(pairKey(session.groupA, session.groupB));
         } else {
             long now = System.currentTimeMillis();
-            cooldowns.put(pairKey(session.groupA, session.groupB), now);
+            session.retry = MergeRetry.after(session.retry, now, previous == State.PRESYNCING, session.boundarySync);
+            cooldowns.put(pairKey(session.groupA, session.groupB), session.retry);
             purgeCooldowns(now);
         }
         session.checkpoint = null;
@@ -853,7 +879,7 @@ public final class MergeCoordinator {
         if (contactEnded) LOGGER.info("[P2P-DIAG] event=merge_withdrawn tx={} total_ms={} 预同步前撤回 累计={}",
                 session.mergeId, session.elapsedMillis(), contactStats());
         else LOGGER.warn("[P2P-DIAG] event=merge_aborted tx={} stage={} total_ms={} cooldown_ms={} 合并已中止 原因={}",
-                session.mergeId, previous, session.elapsedMillis(), RETRY_COOLDOWN_MILLIS, logReason);
+                session.mergeId, previous, session.elapsedMillis(), session.retry.delayMillis(), logReason);
     }
 
     /**
@@ -1077,7 +1103,7 @@ public final class MergeCoordinator {
 
     /** 惰性清理超龄冷却条目（无定时器，借请求路径顺带做）。 */
     private void purgeCooldowns(long now) {
-        cooldowns.entrySet().removeIf(e -> now - e.getValue() > RETRY_COOLDOWN_MILLIS * 4);
+        cooldowns.entrySet().removeIf(e -> e.getValue().expired(now));
     }
 
     /** 防御性 UUID 解析：null / 格式非法返回 null 而非抛异常。 */

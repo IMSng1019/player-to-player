@@ -347,6 +347,19 @@ public final class GroupRuntime {
      * 最终态。冻结窗口 = 尾部序列化 + 传输 + ACK 往返，正常在数百毫秒内。
      */
     private static volatile boolean tickFrozen;
+    /** 合并冻结的唯一持有者。分离、停服、断连保护都不能被迟到的合并回滚解冻。 */
+    private static String transferFreeze;
+
+    public static synchronized void freezeTransfer(MinecraftServer server, String id) {
+        if (server == null || server != managedServer || id == null || id.isBlank()
+                || tickFrozen || isExitDraining()) throw new IllegalStateException("当前世界不能进入合并冻结");
+        setTickFrozen(true);
+        transferFreeze = id;
+    }
+
+    public static synchronized void resumeTransfer(String id) {
+        if (transferFreeze != null && transferFreeze.equals(id) && !isExitDraining()) setTickFrozen(false);
+    }
     private static long freezeStartedNanos;
 
     /** 与解冻互斥，防止 ABORT 已恢复普通上行之后，迟到的尾部任务再次封住队列。 */
@@ -359,6 +372,8 @@ public final class GroupRuntime {
 
     /** 冻结/解冻被接管集成服务端的世界 tick（任意线程；Mixin 每 tick 一次 volatile 读）。 */
     public static synchronized void setTickFrozen(boolean frozen) {
+        // 其他生命周期即使重复置位，也已接管冻结的解除权。
+        transferFreeze = null;
         if (tickFrozen == frozen) {
             return; // 幂等去噪：失败/中止路径可能重复解冻
         }

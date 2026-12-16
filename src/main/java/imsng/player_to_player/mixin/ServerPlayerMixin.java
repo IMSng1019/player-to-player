@@ -5,6 +5,7 @@ import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.PortalPreloader;
+import imsng.player_to_player.group.PlayerStateNbt;
 import imsng.player_to_player.group.RespawnGate;
 import imsng.player_to_player.group.ChunkTimestamps;
 import imsng.player_to_player.metadata.MetadataClient;
@@ -54,6 +55,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerMixin implements RespawnGate.Request {
     @Unique private boolean player_to_player$respawnRequested;
+    @Unique private boolean player_to_player$detachedLogin;
+
+    @Override
+    public boolean player_to_player$detachedLogin() {
+        return player_to_player$detachedLogin;
+    }
     @Unique private long player_to_player$nextPortalHint;
 
     /** 原版早于 findDimensionEntryPoint 就会移除旧玩家，必须在方法入口决定是否搁置。 */
@@ -81,12 +88,18 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request {
         player_to_player$respawnRequested = waiting;
     }
 
-    /** 仅恢复已经提交过的死亡重生请求。重新登录的存活玩家不会被旧标记传回出生点。 */
+    /** 连接重建后不会再收到旧字幕界面的退出包，通关者直接续办原版保留物品的返回流程。 */
     @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
     private void player_to_player$readRespawnRequest(CompoundTag tag, CallbackInfo ci) {
         ServerPlayer player = (ServerPlayer) (Object) this;
-        player_to_player$respawnRequested = GroupRuntime.isManagedServer(player.server)
-                && player.getHealth() <= 0 && tag.getBoolean("player_to_player:respawn_requested");
+        if (!GroupRuntime.isManagedServer(player.server)) return;
+        var presence = PlayerStateNbt.presence(tag);
+        boolean returning = presence == PlayerStateNbt.Presence.RETURNING_FROM_END && player.getHealth() > 0;
+        boolean dead = player.getHealth() <= 0 && (presence == PlayerStateNbt.Presence.DEAD
+                || presence == PlayerStateNbt.Presence.RESPAWNING);
+        player.wonGame = returning;
+        player_to_player$detachedLogin = dead || returning;
+        player_to_player$respawnRequested = returning || (dead && presence == PlayerStateNbt.Presence.RESPAWNING);
     }
 
     /** 统一覆盖普通玩家存盘、预同步快照和退出兜底文件，防止各条发送路径重复换算。 */
@@ -94,7 +107,8 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request {
     private void player_to_player$saveVehicleTime(CompoundTag player, CallbackInfo ci) {
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
-            if (player_to_player$respawnRequested) player.putBoolean("player_to_player:respawn_requested", true);
+            if (player_to_player$respawnRequested) player.putBoolean(PlayerStateNbt.RESPAWN_REQUESTED, true);
+            if (((ServerPlayer) (Object) this).wonGame) player.putBoolean(PlayerStateNbt.END_RETURN, true);
         }
     }
 

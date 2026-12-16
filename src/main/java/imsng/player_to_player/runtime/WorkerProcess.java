@@ -650,12 +650,22 @@ public final class WorkerProcess {
         Session session = current; if (session == null) return;
         JsonObject json = new JsonObject(); json.addProperty("splitId", split.toString()); session.rpc.request("split_cancel", json);
     }
+    /** 在合并准备线程查询，旧进程和旧会话的应答都不能放行新主。 */
+    public static boolean prepareTransfer(ControlConnection conn) throws Exception {
+        Session session = requireSession();
+        if (session.remote != conn) return false;
+        var reply = session.rpc.request("presync_check", null).get(5, TimeUnit.SECONDS);
+        return current == session && session.remote == conn && !session.closing && !session.exiting
+                && !session.retired && JsonUtil.getBoolean(reply.json(), "ready", false);
+    }
+
     /** 所有终结消息都携带原事务号，迟到的 ABORT 不得清空下一笔预同步。 */
-    public static void cancelPresync(UUID id) {
+    public static void cancelPresync(UUID id, boolean aborted) {
         Session session = current;
         if (session == null) return;
         JsonObject json = new JsonObject();
         json.addProperty("streamId", id.toString());
+        json.addProperty("aborted", aborted);
         session.rpc.request("presync_cancel", json);
     }
 
@@ -670,13 +680,14 @@ public final class WorkerProcess {
     }
 
     public static PresyncSender.Proof runPresync(ReliableChannel channel, String id, boolean sending,
-                                  JsonArray sourceMembers, Consumer<String> progress) throws Exception {
+                                  boolean boundarySync, JsonArray sourceMembers, Consumer<String> progress) throws Exception {
         Session session = requireSession();
         if (session.streams.putIfAbsent(id, channel) != null) throw new IllegalStateException("重复预同步通道");
         session.progress.put(id, progress);
         try {
             JsonObject json = new JsonObject(); json.addProperty("streamId", id);
             json.add("sourceMembers", sourceMembers);
+            json.addProperty("boundarySync", boundarySync);
             synchronizeMetadata().get();
             if (!channel.isOpen() || session != current) throw new IOException("预同步通道或计算实例已失效");
             ControlMessage confirmed = session.rpc.request(sending ? "presync_send" : "presync_receive", json).get();

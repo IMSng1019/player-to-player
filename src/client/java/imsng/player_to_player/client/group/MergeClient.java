@@ -49,6 +49,8 @@ public final class MergeClient {
         volatile PreparedTunnel tunnel;
         volatile ReliableChannel sync;
         volatile boolean commitReceived;
+        volatile boolean boundarySync;
+        volatile boolean detachedLogin;
         volatile PresyncSender.Proof proof;
 
         ActiveMerge(UUID id, UUID target, UUID source, UUID self, JsonArray sourceMembers) {
@@ -58,12 +60,12 @@ public final class MergeClient {
             receiving = target.equals(self);
         }
 
-        void cancel() {
+        void cancel(boolean authoritativeAbort) {
             aborted.set(true);
             receiveAllowed.completeExceptionally(new IllegalStateException("预建传输已撤销"));
             if (tunnel != null) tunnel.close();
             if (sync != null) sync.abort();
-            if (!commitReceived && (yielding || receiving)) WorkerProcess.cancelPresync(id);
+            if (!commitReceived && (yielding || receiving)) WorkerProcess.cancelPresync(id, authoritativeAbort);
             committed.completeExceptionally(new IllegalStateException("合并已取消"));
             drained.completeExceptionally(new IllegalStateException("合并已取消"));
         }
@@ -76,6 +78,8 @@ public final class MergeClient {
         client.on(MessageType.MERGE_PROGRESS, (c, msg) -> checkContact(conn, msg));
         client.on(MessageType.MERGE_START, (c, msg) -> {
             ActiveMerge merge = matching(msg);
+            if (merge == null || merge.aborted.get() || merge.commitReceived) return;
+            merge.boundarySync = JsonUtil.getBoolean(msg.json(), "boundarySync", false);
             if (merge != null && merge.receiving) merge.receiveAllowed.complete(null);
             if (merge != null && merge.yielding && merge.sync != null
                     && merge.started.compareAndSet(false, true))
@@ -93,7 +97,7 @@ public final class MergeClient {
     public static synchronized void reset() {
         ActiveMerge previous = active;
         active = null;
-        if (previous != null) previous.cancel();
+        if (previous != null) previous.cancel(false);
         MergeTriggers.setConsumer(null);
         GroupHost.setPresyncHandler(null);
         requesting.clear();
@@ -183,6 +187,12 @@ public final class MergeClient {
 
     /** A 的单条传输先预同步、后游戏，避免第二条握手使用过期的 NAT 端点。 */
     private static void prepareSource(ControlConnection conn, ActiveMerge merge) throws Exception {
+        if (!WorkerProcess.prepareTransfer(conn)) {
+            // 活人所在区块未就绪时，保留原组继续加载。此阶段尚未启动预同步，不能升级为双端冻结。
+            if (active == merge && !merge.aborted.get()) progress(conn, merge, "failed", false);
+            return;
+        }
+        if (active != merge || merge.aborted.get()) return;
         var transport = P2PSessions.connect(conn, merge.target);
         var channel = new ReliableChannel(transport, "merge:" + merge.id);
         synchronized (MergeClient.class) {
@@ -213,7 +223,7 @@ public final class MergeClient {
                 throw new IllegalStateException("预建传输已失效");
             if (!WorkerProcess.isManagedWorld() || merge.aborted.get())
                 throw new IllegalStateException("原组运行时已失效");
-            merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), true, merge.sourceMembers,
+            merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), true, merge.boundarySync, merge.sourceMembers,
                     phase -> progress(conn, merge, phase, true));
             if (merge.aborted.get()) return;
             // 接收器已读完区块尾部及双向元数据版本屏障，同一流随后只交给游戏隧道准备协议。
@@ -280,7 +290,8 @@ public final class MergeClient {
                     // 这里是独立接收线程，取消/断开会唤醒它，不能在 Netty 或游戏主线程等待。
                     merge.receiveAllowed.join();
                     if (merge.aborted.get() || active != merge || !WorldSession.isCurrentConnection(conn)) return;
-                    merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.sourceMembers, phase -> { });
+                    merge.proof = WorkerProcess.runPresync(channel, merge.id.toString(), false, merge.boundarySync,
+                            merge.sourceMembers, phase -> { });
                     if (merge.aborted.get()) return;
                     progress(conn, merge, "caught_up", true);
                     JsonObject tunnelHeader = JsonUtil.parseObject(TcpTunnel.readHeader(channel, 15));
@@ -310,8 +321,7 @@ public final class MergeClient {
     private static synchronized void handleAbort(ControlMessage msg) {
         ActiveMerge merge = matching(msg);
         if (merge == null || merge.commitReceived) return;
-        merge.cancel();
-        if (merge.yielding && merge.started.get()) WorkerProcess.freeze(false);
+        merge.cancel(true);
         GroupHost.setPresyncHandler(null);
         active = null;
         if (JsonUtil.getBoolean(msg.json(), "contactEnded", false) && (merge.yielding || merge.receiving))
@@ -324,6 +334,7 @@ public final class MergeClient {
         if (merge == null || merge.aborted.get() || merge.commitReceived) return;
         UUID group = uuid(msg.json(), "groupId"), primary = uuid(msg.json(), "primaryClientId");
         if (!merge.target.equals(group) || !merge.target.equals(primary)) return;
+        merge.detachedLogin = JsonUtil.getBoolean(msg.json(), "detachedLogin", false);
         merge.commitReceived = true;
         SwitchTelemetry.mark("ownership_committed");
         if (merge.yielding) {
@@ -416,13 +427,15 @@ public final class MergeClient {
         if (!merge.landing.pending()) return;
         var server = client.getCurrentServer();
         int port = server == null ? 0 : WorldSwitcher.matchingTunnelPort(server.ip);
-        boolean ready = client.screen == null && client.level != null && client.player != null
+        // 中心从本次耐久检查点确认的离世玩家没有旧坐标地形。等匹配隧道 JOIN 即可释放合并，
+        // 否则若落点还需与第三组合并，等待脚下地形和等待上一笔合并结束会互相阻塞。
+        boolean ready = client.level != null && client.player != null
                 && client.getConnection() != null && client.getConnection().getConnection().isConnected()
-                && client.level.hasChunkAt(client.player.blockPosition());
+                && (merge.detachedLogin || (client.screen == null && client.level.hasChunkAt(client.player.blockPosition())));
         if (merge.landing.confirm(port, ready)) {
             clearIfCurrent(merge);
             progress(conn, merge, "redirected", true);
-            SwitchTelemetry.finish("playable");
+            SwitchTelemetry.finish(merge.detachedLogin ? "joined_pending_respawn" : "playable");
         } else if (client.screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen screen) {
             // 已提交的合并不能回滚旧写权。仅为仍停留在该失败页的玩家重建一次游戏隧道。
             merge.landing.cancel();
@@ -488,8 +501,10 @@ public final class MergeClient {
         report.addProperty("mergeId", merge.id.toString());
         report.addProperty("phase", phase);
         report.addProperty("success", success);
-        if ("transport_ready".equals(phase) && (merge.yielding || merge.receiving))
+        if ("transport_ready".equals(phase) && (merge.yielding || merge.receiving)) {
             report.addProperty("recheckContact", true);
+            report.addProperty("boundarySync", true);
+        }
         if (merge.proof != null) {
             report.addProperty("tailDigest", merge.proof.tailDigest());
             if (merge.yielding) report.addProperty("checkpointChunks", merge.proof.checkpointChunks());

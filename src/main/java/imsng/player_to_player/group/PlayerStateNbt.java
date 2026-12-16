@@ -11,6 +11,7 @@ import net.minecraft.nbt.Tag;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -21,6 +22,42 @@ import java.util.UUID;
  * 玩家落到 {@code (0, 0, 0)} 并黑屏的直接原因。
  */
 public final class PlayerStateNbt {
+
+    public static final String RESPAWN_REQUESTED = "player_to_player:respawn_requested";
+    public static final String END_RETURN = "player_to_player:end_return";
+
+    /** 死亡画面和已点击重生必须区分。仅后者能在登录后自动执行原版重生。 */
+    public enum Presence { IN_WORLD, DEAD, RESPAWNING, RETURNING_FROM_END }
+
+    /**
+     * Pos 始终保留原版真实坐标。玩家仍在线不代表实体仍在世界中，死亡动画结束、通关字幕
+     * 期间原版会撤销玩家票。只允许身份完整且没有待恢复载具的明确状态脱离旧区块迁移。
+     * 旧存档缺少 Health 时 getFloat 会返回 0，绝不能据此把存活玩家误判为死者。
+     */
+    public static Presence presence(CompoundTag tag) {
+        if (!tag.hasUUID("UUID") || !tag.contains("Health", Tag.TAG_FLOAT) || tag.contains("RootVehicle"))
+            return Presence.IN_WORLD;
+        float health = tag.getFloat("Health");
+        if (!Float.isFinite(health)) return Presence.IN_WORLD;
+        if (health == 0 && !tag.contains(END_RETURN)) {
+            return flag(tag, RESPAWN_REQUESTED) ? Presence.RESPAWNING : Presence.DEAD;
+        }
+        // seenCredits 是永久成就，单独使用会令所有再次进入末地的玩家被传回主世界。
+        if (health > 0 && flag(tag, END_RETURN) && flag(tag, "seenCredits")
+                && "minecraft:the_end".equals(tag.getString("Dimension"))) return Presence.RETURNING_FROM_END;
+        return Presence.IN_WORLD;
+    }
+
+    private static boolean flag(CompoundTag tag, String key) {
+        return tag.contains(key, Tag.TAG_BYTE) && tag.getByte(key) == 1;
+    }
+
+    /** 三端共用同一迁移条件。无落点需求也要完整验证身份和坐标，且不会凭玩家记录授予区块。 */
+    public static Optional<ChunkKey> requiredAnchor(CompoundTag tag, UUID player) throws IOException {
+        verifyIdentity(tag, player);
+        ChunkKey location = anchor(tag);
+        return presence(tag) == Presence.IN_WORLD ? Optional.of(location) : Optional.empty();
+    }
 
     /** 玩家 NBT 解压上限；正常玩家数据通常只有数 KB。 */
     public static final long MAX_PLAYER_NBT_BYTES = 16L * 1024 * 1024;

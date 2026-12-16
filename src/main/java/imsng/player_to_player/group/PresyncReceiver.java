@@ -281,10 +281,11 @@ public final class PresyncReceiver {
             if (!sourceMembers.contains(uuid) || stagedPlayers.containsKey(uuid))
                 throw new IOException("预同步玩家不属于本次迁移或重复发送: " + uuid);
             CompoundTag tag = PlayerStateNbt.decodeValidated(gzip);
-            PlayerStateNbt.verifyIdentity(tag, uuid);
-            ChunkKey anchor = PlayerStateNbt.anchor(tag);
-            if (!pending.contains(anchor)) throw new IOException("迁移玩家所在区块缺失: " + anchor);
-            playerChunks.add(anchor);
+            var anchor = PlayerStateNbt.requiredAnchor(tag, uuid);
+            if (anchor.isPresent()) {
+                if (!pending.contains(anchor.get())) throw new IOException("迁移玩家所在区块缺失: " + anchor.get());
+                playerChunks.add(anchor.get());
+            }
             Files.createDirectories(playerDataDir);
             // 仅使用本机随机名，取消旧事务时永远不会误删下一笔事务的同名玩家文件。
             Path tmp = Files.createTempFile(playerDataDir, ".p2p-" + uuid + "-", ".tmp");

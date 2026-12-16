@@ -326,6 +326,16 @@ public final class WorkerBootstrap {
                         return ControlMessage.of(MessageType.WORKER_EVENT, result);
                     });
                 }
+                case "presync_check" -> {
+                    MinecraftServer server = GroupRuntime.server();
+                    if (server == null) throw new IllegalStateException("预同步计算实例未就绪");
+                    return CompletableFuture.supplyAsync(() -> {
+                        JsonObject result = new JsonObject();
+                        result.addProperty("ready", !stopping && !retired && remoteConnected
+                                && PresyncSender.preparePlayers(server));
+                        return ControlMessage.of(MessageType.WORKER_EVENT, result);
+                    }, GroupControlTasks.executor(server));
+                }
                 case "merge_contacts" -> {
                     // 跨进程只取当前仍需加载的拒绝项，绝不为复核主动加载或在主线程上等待。
                     ChunkClaimClient claims = GroupRuntime.claims();
@@ -338,7 +348,8 @@ public final class WorkerBootstrap {
                 }
                 case "wake" -> { if (GroupRuntime.claims() != null) GroupRuntime.claims().wakeBlockedClaims(UUID.fromString(message.json().get("groupId").getAsString())); }
                 case "split_cancel" -> SplitMonitor.requestCancel(UUID.fromString(message.json().get("splitId").getAsString()));
-                case "presync_cancel" -> cancelPresync(message.json().get("streamId").getAsString());
+                case "presync_cancel" -> cancelPresync(message.json().get("streamId").getAsString(),
+                        JsonUtil.getBoolean(message.json(), "aborted", false));
                 case "presync_commit" -> { return commitPresync(message.json()); }
                 case "dispose" -> RELEASE.countDown();
                 case "presync_send", "presync_receive" -> { return startPresync(message, op.equals("presync_send")); }
@@ -372,6 +383,7 @@ public final class WorkerBootstrap {
         MinecraftServer server = GroupRuntime.server();
         if (server == null || stopping) return CompletableFuture.failedFuture(new IllegalStateException("计算世界未就绪"));
         String id = message.json().get("streamId").getAsString();
+        boolean boundary = JsonUtil.getBoolean(message.json(), "boundarySync", false);
         Set<UUID> members = new HashSet<>();
         for (var value : message.json().getAsJsonArray("sourceMembers")) {
             if (!members.add(UUID.fromString(value.getAsString())))
@@ -398,8 +410,18 @@ public final class WorkerBootstrap {
                         GroupControlTasks.executor(server)).get();
                 PresyncSender.Proof proof;
                 if (sending) {
-                    proof = new PresyncSender(stream, server, GroupRuntime.claims(), id, progress).run();
+                    proof = new PresyncSender(stream, server, GroupRuntime.claims(), id, progress, boundary).run();
                 } else {
+                    if (boundary) {
+                        // 先让接管端跨过主线程屏障，再读取首帧回 ACK。让出端见到 ACK 才能拍冻结尾部。
+                        CompletableFuture.runAsync(() -> {
+                            synchronized (WorkerBootstrap.class) {
+                                if (stopping || presyncStream != stream || !stream.isOpen())
+                                    throw new IllegalStateException("边界同步已取消");
+                                GroupRuntime.freezeTransfer(server, id);
+                            }
+                        }, GroupControlTasks.executor(server)).get(10, TimeUnit.SECONDS);
+                    }
                     local.run();
                     proof = new PresyncSender.Proof(local.tailDigest(), 0);
                 }
@@ -447,6 +469,8 @@ public final class WorkerBootstrap {
                 future.complete(ControlMessage.of(MessageType.WORKER_EVENT, confirmed));
             } catch (Throwable error) {
                 if (local != null) local.cancel();
+                // 尚未向父进程返回完整证明，当前事务无法提交。只释放本轮持有的冻结。
+                GroupRuntime.resumeTransfer(id);
                 synchronized (WorkerBootstrap.class) {
                     if (presyncStream == stream || (local != null && receiver == local)) {
                         presyncStream = null;
@@ -484,11 +508,15 @@ public final class WorkerBootstrap {
             synchronized (WorkerBootstrap.class) {
                 if (receiver == local) { receiver = null; presyncId = null; }
             }
+            // 必须等继承占用、玩家文件及区块缓存同时发布。发布异常时保持门禁。
+            GroupRuntime.resumeTransfer(json.get("streamId").getAsString());
             return WorkerRpc.ok();
         }, ThreadPools.io());
     }
 
-    private static synchronized void cancelPresync(String id) {
+    private static synchronized void cancelPresync(String id, boolean aborted) {
+        // 源端回报完整证明后流已交给游戏隧道，只有中心明确 ABORT 才能恢复它的写权。
+        if (aborted) GroupRuntime.resumeTransfer(id);
         if (!id.equals(presyncId)) return;
         if (receiver != null) receiver.cancel();
         if (presyncStream != null) presyncStream.abort();

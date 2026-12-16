@@ -41,6 +41,26 @@ class MergeCheckpointStoreTest {
     }
 
     @Test
+    void playerOnlyCommitSurvivesRestartButClickAloneCannotAuthorizeLivePlayer() throws Exception {
+        var player = PlayerStateNbt.decodeValidated(checkpoint(7).playerData().get(source));
+        player.putBoolean("player_to_player:respawn_requested", true);
+        var manifest = new ExitManifest(merge, source, source, Set.of(source), Set.of());
+        try (var wal = new DurableChunkJournal(root)) {
+            var store = new MergeCheckpointStore(wal, root, null);
+            player.putFloat("Health", 18);
+            assertThrows(IllegalArgumentException.class, () -> store.apply(new ExitCommitPayload(
+                    manifest, Map.of(source, PlayerStateNbt.encode(player)), List.of())));
+            player.putFloat("Health", 0);
+            store.apply(new ExitCommitPayload(manifest, Map.of(source, PlayerStateNbt.encode(player)), List.of()));
+        }
+        try (var wal = new DurableChunkJournal(root)) {
+            new MergeCheckpointStore(wal, root, null);
+            assertEquals(player, PlayerStateNbt.decodeValidated(Files.readAllBytes(root.resolve(source + ".dat"))));
+            assertTrue(wal.latest(key).isEmpty());
+        }
+    }
+
+    @Test
     void recoversBothHalvesAndNeverReplaysOverNewerPlayer() throws Exception {
         ExitCommitPayload first = checkpoint(3);
         ExitCommitPayload later = checkpoint(8);
