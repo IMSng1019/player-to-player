@@ -52,6 +52,12 @@ public final class RuntimeInstallation {
 
     static Path install(Path environment, Path runtime, String worldPath,
                         Map<String, String> properties, String runtimeHash, EnvironmentManifest frozen) throws IOException {
+        return install(environment, runtime, worldPath, properties, runtimeHash, frozen, null);
+    }
+
+    static Path install(Path environment, Path runtime, String worldPath, Map<String, String> properties,
+                        String runtimeHash, EnvironmentManifest frozen,
+                        imsng.player_to_player.env.WorkerData data) throws IOException {
         Path source = environment.toAbsolutePath().normalize();
         Path target = runtime.toAbsolutePath().normalize();
         requireNoLinks(source);
@@ -62,6 +68,15 @@ public final class RuntimeInstallation {
         String world = normalizedWorldPath(worldPath);
         Files.createDirectories(target.getParent());
         EnvironmentManifest inventory = WorkerInstallationFiles.inventory(source, world, frozen);
+        if (data != null && data.changed()) {
+            // 先核对原始下载源，再按动态清单选择安装集合。新增和删除同样会反映在安装记录中，
+            // 后续快速重用和旧版本回收将以本次实际安装的字节为准。
+            var files = new java.util.TreeMap<>(data.manifest().files());
+            files.keySet().removeIf(path -> excluded(path, world));
+            var directories = new java.util.TreeSet<>(data.manifest().emptyDirectories());
+            directories.removeIf(path -> excluded(path, world));
+            inventory = new EnvironmentManifest(files, directories);
+        }
         boolean versioned = runtimeHash != null && !runtimeHash.isBlank();
         if (versioned && WorkerInstallationFiles.reuse(target, inventory, cacheIdentity(runtimeHash))) {
             writeSettings(target, properties);
@@ -72,11 +87,19 @@ public final class RuntimeInstallation {
         boolean movedOld = false;
         try {
             WorkerInstallationFiles.record(staging, inventory);
+            // 目录存在本身可能控制模组初始化，先恢复清单中的空目录，再复制普通文件。
+            for (String relative : inventory.emptyDirectories()) {
+                Path copy = staging.resolve(relative).normalize();
+                if (copy.equals(staging) || !copy.startsWith(staging)) throw new IOException("运行环境空目录越界");
+                requireNoLinks(copy);
+                Files.createDirectories(copy);
+            }
             // 仅安装刚确认的集合，避免第二次遍历把校验后新增的模组带入运行目录。
             for (String relative : inventory.files().keySet()) {
-                Path file = source.resolve(relative).normalize();
+                Path origin = data == null ? source : data.source(source, relative);
+                Path file = origin.resolve(relative).normalize();
                 Path copy = staging.resolve(relative).normalize();
-                if (!file.startsWith(source) || !copy.startsWith(staging)
+                if (!file.startsWith(origin) || !copy.startsWith(staging)
                         || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                     throw new IOException("运行环境包含非常规文件: " + relative);
                 }

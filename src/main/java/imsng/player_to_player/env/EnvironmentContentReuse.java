@@ -9,9 +9,9 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.HashMap;
-import java.util.List;
+import java.util.Set;
 import java.util.Map;
 
 /**
@@ -28,7 +28,7 @@ final class EnvironmentContentReuse {
     private record Source(Path root, String relativePath) {
     }
 
-    private final Map<EnvironmentManifest.Entry, List<Source>> sources = new HashMap<>();
+    private final Map<EnvironmentManifest.Entry, Set<Source>> sources = new HashMap<>();
 
     /**
      * 先按角色清单和大小登记候选；真正复制后必须验证 SHA-256。
@@ -51,10 +51,8 @@ final class EnvironmentContentReuse {
     /** 仅由已完成清单校验、下载校验或复制校验的调用点登记，不在这里持有文件句柄。 */
     void remember(Path root, String relativePath, EnvironmentManifest.Entry entry) {
         Source candidate = new Source(root.toAbsolutePath().normalize(), relativePath);
-        List<Source> candidates = sources.computeIfAbsent(entry, ignored -> new ArrayList<>());
-        if (!candidates.contains(candidate)) {
-            candidates.add(candidate);
-        }
+        // 同一整合包可能含大量同内容或零长度文件，按插入顺序去重，避免逐项线性查重。
+        sources.computeIfAbsent(entry, ignored -> new LinkedHashSet<>()).add(candidate);
     }
 
     /**
@@ -63,7 +61,7 @@ final class EnvironmentContentReuse {
      */
     boolean copyTo(Path root, String relativePath, EnvironmentManifest.Entry entry) throws IOException {
         Path destination = resolveDestination(root, relativePath);
-        for (Source candidate : sources.getOrDefault(entry, List.of())) {
+        for (Source candidate : sources.getOrDefault(entry, Set.of())) {
             Path temporary = null;
             try {
                 Path source = resolveDestination(candidate.root(), candidate.relativePath());

@@ -68,16 +68,21 @@ public final class EnvironmentScanner {
         List<CompletableFuture<Void>> hashTasks = new ArrayList<>();
         // 哈希并发限流（见 MAX_CONCURRENT_HASHES 注释的取舍说明）
         Semaphore hashPermits = new Semaphore(MAX_CONCURRENT_HASHES);
+        var empty = new java.util.HashSet<Path>();
 
         try (Stream<Path> walk = Files.walk(absoluteRoot)) {
             walk.forEach(path -> {
-                if (!Files.isRegularFile(path)) {
-                    return; // 只收文件；目录本身不进清单（空目录不参与环境一致性）
-                }
+                if (path.equals(absoluteRoot)) return;
+                empty.remove(path.getParent());
                 String relative = pathPolicy.normalize(absoluteRoot.relativize(path).toString());
                 if (!pathPolicy.includes(relative)) {
                     return;
                 }
+                if (Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    empty.add(path);
+                    return;
+                }
+                if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
                 // 在遍历线程上先取许可再提交：io() 是 cached 无界池，每个排队任务都会
                 // 新建线程，若在任务体内才取许可，几千个文件仍会瞬间建几千个线程；
                 // 提交前取许可把"在飞"任务数（=占用线程数）硬限在 MAX_CONCURRENT_HASHES
@@ -110,7 +115,9 @@ public final class EnvironmentScanner {
         // 等全部哈希任务完成（本方法整体阻塞，见类 Javadoc 线程模型）
         CompletableFuture.allOf(hashTasks.toArray(new CompletableFuture[0])).join();
 
-        EnvironmentManifest manifest = new EnvironmentManifest(entries);
+        var directories = new java.util.TreeSet<String>();
+        for (Path path : empty) directories.add(pathPolicy.normalize(absoluteRoot.relativize(path).toString()));
+        EnvironmentManifest manifest = new EnvironmentManifest(entries, directories);
         LOGGER.info("环境扫描完成: {} — {} 个文件, 全局哈希 {}",
                 absoluteRoot, manifest.files().size(), manifest.globalHash());
         return manifest;

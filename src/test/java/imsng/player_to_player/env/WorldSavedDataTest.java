@@ -21,6 +21,28 @@ class WorldSavedDataTest {
     private static final String WORLD = "saves/custom";
     private static final String FILE = WORLD + "/data/mod.dat";
 
+    @Test void reusingWorldTracksCustomFoldersButNeverTouchesPlayerOrDimensionFiles() throws Exception {
+        String name = "ExampleMod/子目录/progress.json";
+        write(save.resolve(name), "v1");
+        write(save.resolve("ExampleMod/deleted.nbt"), "old");
+        write(save.resolve("mod.conf"), "before");
+        WorldSavedData.recordInitial(save);
+        update(Map.of(WORLD + "/" + name, "v2", WORLD + "/ExampleMod/new.bin", "created", WORLD + "/mod.conf", "after"));
+        assertEquals("after", read("mod.conf"));
+        assertEquals("v2", read(name));
+        assertEquals("created", read("ExampleMod/new.bin"));
+        assertFalse(Files.exists(save.resolve("ExampleMod/deleted.nbt")));
+        write(save.resolve(name), "local");
+        update(Map.of(WORLD + "/" + name, "v3"));
+        assertEquals("v3", read(name));
+        assertEquals("local", read(WorldSavedData.CONFLICTS + "/" + Sha256.hex("local") + "/" + name));
+        for (String path : List.of("level.dat", "entities/r.mca", "region/r.mca", "datapacks/test/data.json",
+                "serverconfig/test.json", "playerdata/player.dat", "advancements/user.json", "stats/user.json",
+                "dimensions/mod/moon/data/test.dat", "DIM1/data/mod.dat", "ExampleMod/test.db", "mod/hook.js")) {
+            assertFalse(WorldSavedData.isManaged(WORLD + "/" + path, WORLD), path);
+        }
+    }
+
     @Test void newLocalFileWithNoCenterCopySurvivesRepeatedPromotion() throws Exception {
         // 未明确授权 data/ 上传时，模组只在本机新建的文件不会有中心记录。
         // 即使其他受管文件反复更新，也不能移动或丢弃本机独有的数据。

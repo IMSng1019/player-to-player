@@ -25,7 +25,8 @@ public final class Protocol {
     // v9 将 level.dat 拆为权威字段快照/版本补丁，旧端无法遵守元数据接管屏障。
     // v11 要求冻结检查点和区块附属状态随所有权共同交接，禁止混用会丢失实体的旧端。
     // v12 元数据补齐、确认和控制事件必须携带存档实例及恢复代次，旧端不能复用新存档。
-    public static final int VERSION = 12;
+    // v13 环境清单分页、空目录摘要与客户端回传排除表。旧版无法在发送前执行排除规则。
+    public static final int VERSION = 13;
 
     /** 单帧最大长度（16 MB）：超限视为恶意/损坏连接，立即断开。环境文件按块传输不会超过它。 */
     public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;

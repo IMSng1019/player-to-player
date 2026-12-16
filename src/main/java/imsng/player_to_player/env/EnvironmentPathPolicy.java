@@ -35,6 +35,8 @@ public final class EnvironmentPathPolicy {
     private static List<String> builtinExclusions() {
         List<String> paths = new ArrayList<>(List.of(
             "logs",
+            "backups", "backup", "crash-reports", "debug", ".git", ".ssh", ".aws",
+            ".gradle", "cache", "caches", "launcher_accounts.json",
             "player-to-player",
             // Loader会重新提取/重映射这些缓存；.fabric/server是真实启动依赖，必须保留。
             ".fabric/processedMods",
@@ -60,6 +62,46 @@ public final class EnvironmentPathPolicy {
 
     /** 已规范化为小写正斜杠形式的完整排除表。 */
     private final List<String> exclusions;
+
+    /** 中心把精确的相对路径排除表交给主端，保证扫描前就跳过未授权的子树。 */
+    public List<String> exclusions() { return exclusions; }
+
+    // 即使只允许下载也不应分发密钥和活动数据库。SQLite 的主文件、WAL 和共享内存
+    // 文件属于一个事务，逐个文件复制无法给出一致快照。数据库必须经模组自己的后端处理。
+    private static final java.util.Set<String> PRIVATE_NAMES = java.util.Set.of(
+            ".env", ".git", ".ssh", ".aws", ".gnupg", "leveldb", "leveldbstore", "rocksdb", "id_rsa", "id_ed25519", "id_ecdsa",
+            "credentials.json", "credentials.yml", "credentials.yaml", "credentials.properties",
+            "secrets.json", "secrets.yml", "secrets.yaml", "secrets.toml", "secrets.properties",
+            "passwords.json", "passwords.yml", "private.key", "server.key", "tokens.json", "auth.json");
+    private static final java.util.regex.Pattern PRIVATE_SUFFIX = java.util.regex.Pattern.compile(
+            ".*\\.(?:(?:db|db3|sqlite[23]?)(?:-(?:wal|shm|journal))?|key|pem|pfx|p12|jks|keystore|bak|hprof|sst|ldb)$");
+
+    // 存档根的临时 level 文件和移位的玩家档，不能据扩展名清除其他模组的同名数据。
+    private static final java.util.regex.Pattern TRANSIENT_WORLD_FILE = java.util.regex.Pattern.compile(
+            "(?:level[0-9]+\\.dat|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\.dat(?:_old)?)");
+    private static final java.util.regex.Pattern ROOT_ARTIFACT = java.util.regex.Pattern.compile(
+            "(?:hs_err_pid[0-9]+\\.(?:log|mdmp)|qr-[0-9]+\\.png|.*\\.(?:deb|rpm|dmp|mdmp))");
+
+    private boolean privatePath(String path) {
+        int slash = path.lastIndexOf('/');
+        if (path.startsWith("mods/") && slash > 4 && path.endsWith("/current")) return true;
+        if (slash < 0 && ROOT_ARTIFACT.matcher(path).matches()) return true;
+        if (slash >= 0 && TRANSIENT_WORLD_FILE.matcher(path.substring(slash + 1)).matches()
+                && exclusions.contains(path.substring(0, slash + 1) + "level.dat")) return true;
+        // 网页地图瓦片和运行日志可能比整合包大数百倍，不参与游戏逻辑。
+        // 数据包/资源包里的同名路径仍按游戏资源处理。
+        if (!path.contains("/datapacks/") && !path.contains("/serverconfig/")
+                && !path.startsWith("resourcepacks/") && !path.startsWith("assets/")) {
+            String parts = "/" + path + "/";
+            if (parts.contains("/web/maps/") || parts.contains("/server_log/")
+                    || path.endsWith(".log") || path.endsWith(".log.gz")) return true;
+        }
+        for (String segment : path.split("/")) {
+            if (PRIVATE_NAMES.contains(segment) || segment.startsWith(".env.")
+                    || PRIVATE_SUFFIX.matcher(segment).matches()) return true;
+        }
+        return false;
+    }
 
     private EnvironmentPathPolicy(List<String> exclusions) {
         this.exclusions = Collections.unmodifiableList(exclusions);
@@ -124,7 +166,7 @@ public final class EnvironmentPathPolicy {
             return false;
         }
         // 音量、语言和按键属于每位玩家自己的设置，不能被打包下发或推动环境版本。
-        if (ClientLocalSettings.isLocalPath(lower)) return false;
+        if (ClientLocalSettings.isLocalPath(lower) || privatePath(lower)) return false;
         for (String exclusion : exclusions) {
             if (lower.equals(exclusion) || lower.startsWith(exclusion + "/")) {
                 return false;

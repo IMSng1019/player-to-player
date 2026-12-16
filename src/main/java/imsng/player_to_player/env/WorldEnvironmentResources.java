@@ -28,7 +28,11 @@ public final class WorldEnvironmentResources {
             for (String name : DIRECTORIES) {
                 Path resources = source.resolve(name);
                 EnvironmentDirectoryTransaction.validateRoot(resources);
-                EnvironmentManifest manifest = EnvironmentScanner.scan(resources, List.of());
+                // 已下载的资源来自中心过滤后的清单。这里再次把 logs 解释成根日志目录，
+                // 会丢掉 datapacks/logs/pack.mcmeta 等合法文件。不可读目录也不能视为删除。
+                EnvironmentManifest manifest = Files.notExists(resources, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        ? new EnvironmentManifest(java.util.Map.of())
+                        : EnvironmentDirectoryTransaction.inventory(resources);
                 Path staging = transaction.stage(destination.resolve(name), manifest);
                 for (String path : manifest.files().keySet()) {
                     Path original = EnvironmentContentReuse.resolveDestination(resources, path);

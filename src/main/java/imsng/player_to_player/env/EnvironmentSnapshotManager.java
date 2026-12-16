@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Comparator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -40,6 +42,12 @@ public final class EnvironmentSnapshotManager {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env-snapshot");
 
+    // 普通历史版本使用双重上限。大型整合包还按文件和空目录总数收紧，避免几十万条目乘以 32。
+    // 正在分发或准入中的版本不强制淘汰，下载暂停超过两分钟后才参与容量回收。
+    static final int MAX_SNAPSHOTS = 32;
+    static final long MAX_MANIFEST_ENTRIES = 1_000_000L;
+    private static final long DOWNLOAD_WINDOW = TimeUnit.MINUTES.toMillis(2);
+
     private final Path sourceRoot;
     private final EnvironmentPathPolicy pathPolicy;
     private final EnvironmentSnapshotStore store;
@@ -49,6 +57,8 @@ public final class EnvironmentSnapshotManager {
 
     private final Object stateLock = new Object();
     private final Map<String, EnvironmentSnapshot> snapshots = new ConcurrentHashMap<>();
+    /** 单独记录真实请求的访问时间。定时重建和内部 current() 查询不能为全部历史版本续期。 */
+    private final Map<String, Long> downloadedAt = new HashMap<>();
     private final Map<WatchKey, Path> watchDirectories = new ConcurrentHashMap<>();
     private final List<Consumer<EnvironmentSnapshot>> publicationListeners = new CopyOnWriteArrayList<>();
 
@@ -58,7 +68,14 @@ public final class EnvironmentSnapshotManager {
     private final Set<String> changedPaths = new HashSet<>();
     private boolean verifyAll = true;
     private boolean building;
-    private boolean maintenanceRunning;
+    private Thread buildThread;
+    /** 只在构建线程内回收。批次或构建占用期间触发的维护不能被吞掉。 */
+    private boolean maintenanceDue;
+    /** 启动时校验保留的历史快照需要读取大文件，和首次构建放在同一后台线程。 */
+    private boolean restoreSnapshots;
+    /** 最新一轮确认写入与其后的稳定发布之间，首组登录不能重新固定旧快照。 */
+    private boolean pendingUploads;
+    private boolean incomplete;
     private int sourceUpdateDepth;
     /** 配置回传只修改源目录中的个别文件，批次期间保留 WatchService，禁止发布半批内容。 */
     private boolean writingFiles;
@@ -88,10 +105,15 @@ public final class EnvironmentSnapshotManager {
                                List<String> extraExclusions,
                                Duration debounce, Duration reconciliation,
                                Duration retention) {
+        this(sourceRoot, new EnvironmentSnapshotStore(sourceRoot, repositoryRoot, extraExclusions),
+                extraExclusions, debounce, reconciliation, retention);
+    }
+
+    EnvironmentSnapshotManager(Path sourceRoot, EnvironmentSnapshotStore store,
+                               List<String> extraExclusions, Duration debounce, Duration reconciliation, Duration retention) {
         this.sourceRoot = sourceRoot.toAbsolutePath().normalize();
         this.pathPolicy = EnvironmentPathPolicy.create(extraExclusions);
-        this.store = new EnvironmentSnapshotStore(
-                this.sourceRoot, repositoryRoot, extraExclusions);
+        this.store = store;
         this.debounceMillis = Math.max(0L, debounce.toMillis());
         this.reconciliationMillis = Math.max(1L, reconciliation.toMillis());
         this.retentionMillis = Math.max(1L, retention.toMillis());
@@ -105,11 +127,11 @@ public final class EnvironmentSnapshotManager {
             }
             running = true;
             dirty = true;
+            restoreSnapshots = true;
             verifyAll = true;
         }
         try {
             Files.createDirectories(sourceRoot);
-            snapshots.putAll(store.loadSnapshots());
             startWatcher();
             scheduleBuild(0L);
             maintenanceTask = ThreadPools.scheduler().scheduleWithFixedDelay(
@@ -118,6 +140,16 @@ public final class EnvironmentSnapshotManager {
         } catch (IOException e) {
             stop();
             throw new IllegalStateException("环境快照管理器启动失败: " + sourceRoot, e);
+        }
+    }
+
+    /** 和下载、监听共用同一份含实际世界路径的排除规则。 */
+    public EnvironmentPathPolicy pathPolicy() { return pathPolicy; }
+
+    /** 供登录线程非阻塞查询，无需持锁等待磁盘 IO。 */
+    public boolean hasPendingUploads() {
+        synchronized (stateLock) {
+            return writingFiles || pendingUploads || incomplete;
         }
     }
 
@@ -140,7 +172,7 @@ public final class EnvironmentSnapshotManager {
             if (snapshotId != null && !snapshots.containsKey(snapshotId)) return false;
             if (admissionSnapshotId != null) {
                 EnvironmentSnapshot prior = snapshots.get(admissionSnapshotId);
-                if (prior != null) prior.touch();
+                if (prior != null && !admissionSnapshotId.equals(snapshotId)) rememberDownload(prior);
             }
             admissionSnapshotId = snapshotId;
             return true;
@@ -154,11 +186,11 @@ public final class EnvironmentSnapshotManager {
     public CompletableFuture<EnvironmentSnapshot> publishedAfterUpdates() {
         synchronized (stateLock) {
             if (!running) return CompletableFuture.failedFuture(new IOException("环境服务已停止"));
-            if (dirty || writingFiles || (!building && verifyAll)) {
+            if (dirty || writingFiles || (!building && (verifyAll || incomplete || pendingUploads))) {
                 // 失败后的首个读取必须重试校验，不能把上一次的磁盘内容当作已确认更新返回。
                 dirty = true;
                 if (nextPublication == null) nextPublication = new CompletableFuture<>();
-                if (!writingFiles && !building && !maintenanceRunning && sourceUpdateDepth == 0
+                if (!writingFiles && !building && sourceUpdateDepth == 0
                         && debounceTask == null) scheduleBuildLocked(debounceMillis);
                 return nextPublication.copy();
             }
@@ -178,6 +210,14 @@ public final class EnvironmentSnapshotManager {
         return () -> publicationListeners.remove(listener);
     }
 
+    /** 首次请求允许不指定 ID，在锁内读取并登记，防止刚选中的版本被换出。 */
+    EnvironmentSnapshot currentForDownload() {
+        synchronized (stateLock) {
+            if (current != null) rememberDownload(current);
+            return current;
+        }
+    }
+
     /** 按 ID 查找仍在保留期内的快照。 */
     public EnvironmentSnapshot find(String snapshotId) {
         if (snapshotId == null || snapshotId.isBlank()) {
@@ -186,10 +226,16 @@ public final class EnvironmentSnapshotManager {
         synchronized (stateLock) {
             EnvironmentSnapshot snapshot = snapshots.get(snapshotId);
             if (snapshot != null) {
-                snapshot.touch();
+                rememberDownload(snapshot);
             }
             return snapshot;
         }
+    }
+
+    /** 调用方已持有 stateLock，同一快照的所有分页和分块只更新同一条记录。 */
+    private void rememberDownload(EnvironmentSnapshot snapshot) {
+        snapshot.touch();
+        downloadedAt.put(snapshot.snapshotId(), snapshot.lastAccessMillis());
     }
 
     public EnvironmentManifest.Entry entry(EnvironmentSnapshot snapshot, String path)
@@ -199,6 +245,9 @@ public final class EnvironmentSnapshotManager {
 
     public byte[] readChunk(EnvironmentSnapshot snapshot, String path,
                             long offset, int maxBytes) throws IOException {
+        synchronized (stateLock) {
+            if (snapshot != null && snapshots.containsKey(snapshot.snapshotId())) rememberDownload(snapshot);
+        }
         return store.readChunk(snapshot, path, offset, maxBytes);
     }
 
@@ -215,7 +264,7 @@ public final class EnvironmentSnapshotManager {
             dirty = true;
             changedPaths.addAll(paths);
             verifyAll |= fullVerification;
-            if (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0) {
+            if (building || writingFiles || sourceUpdateDepth > 0) {
                 return;
             }
             // 以首个事件为窗口起点，不因连续新事件无限推迟构建。
@@ -230,7 +279,7 @@ public final class EnvironmentSnapshotManager {
     public void applyFileBatch(Consumer<Set<String>> writer) throws InterruptedException {
         Set<String> changes = new HashSet<>();
         synchronized (stateLock) {
-            while (running && (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0)) {
+            while (running && (building || writingFiles || sourceUpdateDepth > 0)) {
                 stateLock.wait();
             }
             if (!running) throw new IllegalStateException("环境服务已停止");
@@ -244,6 +293,7 @@ public final class EnvironmentSnapshotManager {
                 if (running) {
                     changedPaths.addAll(changes);
                     dirty |= !changes.isEmpty();
+                    pendingUploads |= !changes.isEmpty();
                     // 以首批为窗口起点，持续回传也不能无限重置防抖计时。
                     if (buildDueAfterBatch) {
                         buildDueAfterBatch = false;
@@ -263,7 +313,7 @@ public final class EnvironmentSnapshotManager {
      */
     public void beginSourceUpdate() throws InterruptedException {
         synchronized (stateLock) {
-            while (running && (building || maintenanceRunning || writingFiles)) {
+            while (running && (building || writingFiles)) {
                 stateLock.wait();
             }
             sourceUpdateDepth++;
@@ -317,6 +367,7 @@ public final class EnvironmentSnapshotManager {
     /** 停止监听和待执行任务；正在运行的构建结束后会因 running=false 放弃发布。 */
     public void stop() {
         WatchService watcher;
+        Thread writer;
         CompletableFuture<EnvironmentSnapshot> pending;
         CompletableFuture<EnvironmentSnapshot> active;
         synchronized (stateLock) {
@@ -324,7 +375,9 @@ public final class EnvironmentSnapshotManager {
                 return;
             }
             running = false;
+            writer = buildThread;
             admissionSnapshotId = null;
+            downloadedAt.clear();
             buildDueAfterBatch = false;
             pending = nextPublication;
             active = activePublication;
@@ -353,6 +406,13 @@ public final class EnvironmentSnapshotManager {
             }
         }
         watchDirectories.clear();
+        // 正常停服后目录可能立即被释放或重新安装。等待末轮磁盘操作完成，且不能在回调中等待自身。
+        if (writer != null && writer != Thread.currentThread()) {
+            try {
+                writer.join(5000);
+                if (writer.isAlive()) LOGGER.warn("环境构建仍未结束，请暂缓重用其目录");
+            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        }
     }
 
     private void scheduleBuild(long delayMillis) {
@@ -374,10 +434,11 @@ public final class EnvironmentSnapshotManager {
     private void beginBuild() {
         Set<String> changes;
         boolean fullVerification;
+        boolean maintenance;
         synchronized (stateLock) {
             debounceTask = null;
             if (running && writingFiles && dirty) buildDueAfterBatch = true;
-            if (!running || building || maintenanceRunning || writingFiles
+            if (!running || building || writingFiles
                     || sourceUpdateDepth > 0 || !dirty) {
                 return;
             }
@@ -389,23 +450,50 @@ public final class EnvironmentSnapshotManager {
             changedPaths.clear();
             fullVerification = verifyAll;
             verifyAll = false;
+            maintenance = maintenanceDue;
+            maintenanceDue = false;
+            // 在释放状态锁前发布线程引用，避免 stop 在标记构建与线程启动之间漏掉末轮写入。
+            buildThread = ThreadPools.startBlocking("environment-snapshot",
+                    () -> buildOnce(changes, fullVerification, maintenance));
         }
-        // 客户端上传任务可能在有界 IO 池中等待本轮构建完成，构建不能再排入同一个池。
-        ThreadPools.startBlocking("environment-snapshot", () -> buildOnce(changes, fullVerification));
     }
 
-    private void buildOnce(Set<String> changes, boolean fullVerification) {
+    private void buildOnce(Set<String> changes, boolean fullVerification, boolean maintenance) {
         CompletableFuture<EnvironmentSnapshot> publication = activePublication;
         EnvironmentSnapshot result = null;
         Exception failure = null;
         try {
+            boolean initial = restoreSnapshots;
+            if (initial) {
+                var restored = store.loadSnapshots(MAX_SNAPSHOTS, MAX_MANIFEST_ENTRIES);
+                synchronized (stateLock) {
+                    if (!running) return;
+                    snapshots.putAll(restored);
+                    restoreSnapshots = false;
+                }
+            }
+            if (!running) return;
             long started = System.nanoTime();
             EnvironmentSnapshot built = store.buildSnapshot(changes, fullVerification);
             if (running) {
                 EnvironmentSnapshot previous = current;
-                snapshots.put(built.snapshotId(), built);
-                current = built;
+                var delayed = store.deferredPaths();
+                synchronized (stateLock) {
+                    if (!running) return;
+                    incomplete = !delayed.isEmpty();
+                    if (!incomplete) pendingUploads = false;
+                    snapshots.put(built.snapshotId(), built);
+                    current = built;
+                }
+                // 普通读取仍能取得其余文件的更新，只有要求新鲜数据的接管请求需要失败重试。
+                if (!delayed.isEmpty()) failure = new IOException("尚有环境文件未能稳定读取: " + delayed.iterator().next());
                 result = built;
+                if (initial || maintenance || previous != built) {
+                    try { cleanupExpiredSnapshots(initial || maintenance); }
+                    catch (IOException | RuntimeException error) {
+                        LOGGER.warn("环境快照回收失败，下个周期重试", error);
+                    }
+                }
                 if (previous == null || !previous.snapshotId().equals(built.snapshotId())) {
                     EnvironmentSnapshotStore.BuildStats stats = store.lastBuildStats();
                     LOGGER.info("环境快照已发布: id={} 文件数={} 复制文件={} 复制字节={} 复用文件={} 耗时={}ms",
@@ -423,14 +511,19 @@ public final class EnvironmentSnapshotManager {
             // 失败时绝不清空 current：已经发布的上一版仍可继续服务正在加入的客户端。
             LOGGER.error("环境快照构建失败，继续保留上一有效版本", e);
             // 已消费的事件不能在失败后丢失；下一次重试/维护扩大校验范围。
-            synchronized (stateLock) { verifyAll = true; }
+            synchronized (stateLock) { verifyAll = true; incomplete = true; }
         } finally {
             synchronized (stateLock) {
                 building = false;
+                buildThread = null;
                 activePublication = null;
                 stateLock.notifyAll();
                 if (running && dirty) {
                     scheduleBuildLocked(debounceMillis);
+                } else if (running && incomplete) {
+                    // 文件解除独占时不一定有新事件，短暂等待后主动重试，避免打开失败时忙循环。
+                    dirty = true;
+                    scheduleBuildLocked(Math.max(1000L, debounceMillis));
                 }
             }
             // 完成 future 可能同步触发外部回调，必须在状态锁之外且已解除构建门控后执行。
@@ -444,57 +537,49 @@ public final class EnvironmentSnapshotManager {
     private void runMaintenance() {
         synchronized (stateLock) {
             if (!running) return;
-            // 校验到期是必须保留的事件：忙碌只推迟执行，不能连续增量构建时永远漏检。
-            dirty = true;
-            verifyAll = true;
-            if (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0) {
-                return;
-            }
-            maintenanceRunning = true;
-        }
-        try {
-            // 文件可被同长度改写并恢复 mtime，轻量属性指纹无法保证发现漏事件。
-            // 兜底轮读取内容校验但复用相同 Blob，不再为每个文件创建完整临时副本。
-            cleanupExpiredSnapshots();
-        } catch (Exception e) {
-            if (running) {
-                LOGGER.warn("环境快照周期校验/回收失败，下个周期重试", e);
-            }
-        } finally {
-            synchronized (stateLock) {
-                maintenanceRunning = false;
-                stateLock.notifyAll();
-                if (running && dirty && !building) {
-                    scheduleBuildLocked(debounceMillis);
-                }
-            }
+            maintenanceDue = true;
+            // 只记录任务，由同一轮后台构建校验并回收。周期线程不会被磁盘遍历长时间占用。
+            requestRefresh(Set.of(), true);
         }
     }
 
-    private void cleanupExpiredSnapshots() throws IOException {
-        long cutoff = System.currentTimeMillis() - retentionMillis;
-        List<String> expired = new ArrayList<>();
+    private void cleanupExpiredSnapshots(boolean maintenance) throws IOException {
+        long now = System.currentTimeMillis();
+        long cutoff = now - retentionMillis;
+        long downloadCutoff = now - Math.min(DOWNLOAD_WINDOW, retentionMillis);
+        List<EnvironmentSnapshot> expired = new ArrayList<>();
         List<EnvironmentSnapshot> retained;
         synchronized (stateLock) {
-            EnvironmentSnapshot active = current;
-            for (EnvironmentSnapshot snapshot : snapshots.values()) {
-                if (snapshot != active && !snapshot.snapshotId().equals(admissionSnapshotId)
-                        && snapshot.lastAccessMillis() < cutoff) {
-                    expired.add(snapshot.snapshotId());
-                }
-            }
-            for (String snapshotId : expired) {
-                snapshots.remove(snapshotId);
+            downloadedAt.values().removeIf(time -> time < downloadCutoff);
+            long entries = snapshots.values().stream().mapToLong(EnvironmentSnapshotManager::entryCount).sum();
+            if (!maintenance && snapshots.size() <= MAX_SNAPSHOTS && entries <= MAX_MANIFEST_ENTRIES) return;
+            // 版本切换和读取在同一把锁内选定，磁盘清理在锁外执行。按旧到新淘汰，优先保护组和下载。
+            List<EnvironmentSnapshot> oldest = new ArrayList<>(snapshots.values());
+            oldest.sort(Comparator.comparingLong(EnvironmentSnapshot::lastAccessMillis)
+                    .thenComparingLong(EnvironmentSnapshot::createdAtMillis));
+            for (EnvironmentSnapshot snapshot : oldest) {
+                String id = snapshot.snapshotId();
+                if (snapshot == current || id.equals(admissionSnapshotId) || downloadedAt.containsKey(id)) continue;
+                if (snapshot.lastAccessMillis() >= cutoff && snapshots.size() <= MAX_SNAPSHOTS
+                        && entries <= MAX_MANIFEST_ENTRIES) continue;
+                snapshots.remove(id);
+                entries -= entryCount(snapshot);
+                expired.add(snapshot);
             }
             retained = List.copyOf(snapshots.values());
         }
-
-        for (String snapshotId : expired) {
-            store.deleteSnapshotManifest(snapshotId);
-            LOGGER.info("已回收过期环境快照: {}", snapshotId);
+        for (EnvironmentSnapshot snapshot : expired) store.deleteSnapshotManifest(snapshot.snapshotId());
+        if (maintenance) {
+            store.deleteUnreferencedBlobs(retained);
+            store.cleanupStaging(cutoff);
+        } else if (!expired.isEmpty()) {
+            store.deleteReleasedBlobs(expired, retained);
         }
-        store.deleteUnreferencedBlobs(retained);
-        store.cleanupStaging(cutoff);
+        if (!expired.isEmpty()) LOGGER.info("环境快照回收完成，移除 {} 份，保留 {} 份", expired.size(), retained.size());
+    }
+
+    static long entryCount(EnvironmentSnapshot snapshot) {
+        return (long) snapshot.manifest().files().size() + snapshot.manifest().emptyDirectories().size();
     }
 
     /** 每个监听线程只使用创建时的 watcher，避免旧线程在关闭时误接管新 watcher。 */
@@ -522,8 +607,13 @@ public final class EnvironmentSnapshotManager {
                     String relative = pathPolicy.normalize(
                             sourceRoot.relativize(changed).toString());
                     if (event.kind() == StandardWatchEventKinds.ENTRY_CREATE
-                            && Files.isDirectory(changed) && pathPolicy.includes(relative)) {
-                        registerAllDirectories(changed);
+                            && Files.isDirectory(changed, java.nio.file.LinkOption.NOFOLLOW_LINKS) && pathPolicy.includes(relative)) {
+                        try { registerAllDirectories(changed); }
+                        catch (IOException unavailable) {
+                            // 子目录可能在事件出队前已被替换。始终处理本批其余事件并重置 key。
+                            fullVerification = true;
+                            LOGGER.debug("新增环境目录暂时不能监听: {}", relative, unavailable);
+                        }
                     }
                     if (pathPolicy.includes(relative)) {
                         paths.add(relative);
@@ -582,7 +672,8 @@ public final class EnvironmentSnapshotManager {
                     throws IOException {
                 String relative = pathPolicy.normalize(
                         sourceRoot.relativize(directory).toString());
-                if (!relative.isEmpty() && !pathPolicy.includes(relative)) {
+                if (attributes.isSymbolicLink() || attributes.isOther() ||
+                        (!relative.isEmpty() && !pathPolicy.includes(relative))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 WatchKey key = directory.register(watcher,

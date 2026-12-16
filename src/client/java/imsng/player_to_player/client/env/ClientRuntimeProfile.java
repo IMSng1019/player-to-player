@@ -97,7 +97,14 @@ public final class ClientRuntimeProfile {
             installedFiles.put(name, new EnvironmentManifest.Entry(
                     Sha256.hexOfFile(local.getValue()), Files.size(local.getValue())));
         }
-        return new RenderFiles(new EnvironmentManifest(installedFiles), Map.copyOf(sources));
+        // 渲染端也要保留模组依赖的初始目录，世界资源仍只交给独立计算进程。
+        var directories = new java.util.TreeSet<String>();
+        for (String name : environment.manifest().emptyDirectories()) {
+            if (!name.equals(info.worldPath()) && !name.startsWith(info.worldPath() + "/")
+                    && EnvironmentRuntimeIdentity.isRuntimePath(name + "/", info.worldPath()))
+                directories.add(name);
+        }
+        return new RenderFiles(new EnvironmentManifest(installedFiles, directories), Map.copyOf(sources));
     }
 
     static Installation install(Path worldFolder, RenderFiles files,

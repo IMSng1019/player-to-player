@@ -62,6 +62,10 @@ public final class ClientRuntimeCache {
                 // 只有最后原子改名才对启动校验和复用逻辑可见。
                 Path pending = instance.resolve(INSTALLING);
                 reserve(pending, hash, manifest);
+                for (String name : manifest.emptyDirectories()) {
+                    EnvironmentDirectoryTransaction.validateManifestPath(game, name);
+                    Files.createDirectories(game.resolve(name));
+                }
                 for (var item : manifest.files().entrySet()) {
                     String name = item.getKey();
                     EnvironmentDirectoryTransaction.validateManifestPath(game, name);
@@ -120,7 +124,7 @@ public final class ClientRuntimeCache {
                 Path game = instance.resolve("game");
                 Path record = instance.resolve(ClientRuntimeStartup.MANIFEST_FILE);
                 EnvironmentManifest installed = available(record, current, reserved, hash);
-                if (installed == null || !installed.files().equals(wanted.files())) continue;
+                if (installed == null || !installed.globalHash().equals(wanted.globalHash())) continue;
                 if (!reusable(game, wanted, world)) continue;
                 reserve(record, hash, wanted);
                 ClientLocalSettings.prepare(world, current, game);
@@ -132,6 +136,10 @@ public final class ClientRuntimeCache {
     }
 
     private static boolean reusable(Path game, EnvironmentManifest wanted, Path world) throws IOException {
+        for (String name : wanted.emptyDirectories()) {
+            EnvironmentDirectoryTransaction.validateManifestPath(game, name);
+            if (!Files.isDirectory(game.resolve(name), NOFOLLOW_LINKS)) return false;
+        }
         for (var item : wanted.files().entrySet()) {
             EnvironmentDirectoryTransaction.validateManifestPath(game, item.getKey());
             if (!matches(game.resolve(item.getKey()), item.getValue())) return false;

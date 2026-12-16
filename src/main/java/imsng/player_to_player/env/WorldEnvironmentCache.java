@@ -114,7 +114,7 @@ final class WorldEnvironmentCache {
                 missing.put(entry.getKey(), entry.getValue());
             }
         }
-        return new EnvironmentManifest(missing);
+        return new EnvironmentManifest(missing, required.emptyDirectories());
     }
 
     /** 只有成功验证/发布正式环境后才执行。清理失败不影响登录，也不删除其他同级文件。 */

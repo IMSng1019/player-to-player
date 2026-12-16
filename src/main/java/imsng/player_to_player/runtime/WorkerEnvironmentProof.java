@@ -31,6 +31,17 @@ public final class WorkerEnvironmentProof {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         Path runtime = runtimeRoot.toAbsolutePath().normalize();
         Path world = saveWorld == null ? null : saveWorld.toAbsolutePath().normalize();
+        // 空目录本身可能启用某个模组功能，启动时验证存在即可，允许模组随后生成内容。
+        for (String directory : manifest.emptyDirectories()) {
+            if (!EnvironmentRuntimeIdentity.isRuntimePath(directory + "/", worldPath)) continue;
+            boolean resource = directory.startsWith(prefix);
+            if (resource && world == null) continue;
+            Path root = resource ? world : runtime;
+            Path path = root.resolve(resource ? directory.substring(prefix.length()) : directory).normalize();
+            if (!path.startsWith(root) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("实际运行环境缺少目录: " + directory);
+            RuntimeInstallation.requireNoLinks(path);
+        }
         for (var entry : manifest.files().entrySet()) {
             String relative = entry.getKey();
             if (LOCAL_SETTINGS.contains(relative)) continue;

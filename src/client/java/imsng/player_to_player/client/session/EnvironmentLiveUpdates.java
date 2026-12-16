@@ -61,7 +61,10 @@ public final class EnvironmentLiveUpdates {
         CompletableFuture<Void> done = new CompletableFuture<>();
         ThreadPools.startBlocking("environment-final-upload", () -> {
             try { session.upload(runtime, true); done.complete(null); }
-            catch (Exception failure) { done.completeExceptionally(failure); }
+            catch (Exception failure) {
+                if (active == session) notifyPlayer("停服环境回传未完成，请保留本机运行目录并检查日志。");
+                done.completeExceptionally(failure);
+            }
         });
         return done;
     }
@@ -82,7 +85,9 @@ public final class EnvironmentLiveUpdates {
             this.connection = connection;
             this.folder = folder;
             this.initial = info;
-            this.uploads = new EnvironmentUploads(installed.primaryManifest(), info.worldPath(), EnvironmentLiveUpdates::notifyPlayer);
+            this.uploads = new EnvironmentUploads(() -> Objects.requireNonNullElse(
+                    WorkerProcess.installedManifest(), installed.primaryManifest()), info.worldPath(),
+                    EnvironmentLiveUpdates::notifyPlayer);
         }
 
         void tick() {

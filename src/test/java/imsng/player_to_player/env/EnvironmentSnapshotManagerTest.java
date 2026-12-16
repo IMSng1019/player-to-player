@@ -45,6 +45,7 @@ class EnvironmentSnapshotManagerTest {
             // 用真实发布回调固定住一轮构建，只提前触发维护时点，不修改内部状态标志。
             var maintenance = EnvironmentSnapshotManager.class.getDeclaredMethod("runMaintenance");
             maintenance.setAccessible(true);
+            Path orphan = Files.writeString(tempDir.resolve("repository/blobs").resolve("0".repeat(64)), "orphan");
             maintenance.invoke(manager);
             var storage = EnvironmentSnapshotManager.class.getDeclaredField("store");
             storage.setAccessible(true);
@@ -53,6 +54,7 @@ class EnvironmentSnapshotManagerTest {
             release.countDown();
             // 第二轮无变化，应实际完成校验并复用首轮内容，不能把忙碌时的维护请求丢掉。
             await(() -> store.lastBuildStats().reusedFiles() == 1);
+            await(() -> Files.notExists(orphan));
         } finally {
             release.countDown();
             manager.stop();

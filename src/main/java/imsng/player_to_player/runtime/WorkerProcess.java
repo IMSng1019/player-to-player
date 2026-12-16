@@ -81,6 +81,7 @@ public final class WorkerProcess {
         volatile int gamePort;
         volatile String expectedRuntimeHash;
         volatile String expectedManifestHash;
+        volatile EnvironmentManifest installedManifest;
         volatile long metadataVersion = -1;
         volatile long metadataTerm;
         volatile ExitManifest exitManifest;
@@ -177,6 +178,11 @@ public final class WorkerProcess {
     public static Path currentSaveDirectory() { Session session = current; return session == null ? null : session.saveDirectory; }
     /** 安装路径会复用；只有进程代次才能隔离同一次登录里的多次升主。 */
     public static UUID currentRuntimeId() { Session session = current; return session == null ? null : session.id; }
+    /** 上传必须以实际安装的动态文件为起点，沿用登录清单会令刚刷新的文件被当成新修改。 */
+    public static EnvironmentManifest installedManifest() {
+        Session session = current;
+        return session == null ? null : session.installedManifest;
+    }
     public static UUID retiredMerge() { Session session = current; return session == null ? null : session.retiredMerge; }
     public static ControlConnection uploadConnection() {
         Session session = current;
@@ -303,11 +309,14 @@ public final class WorkerProcess {
                     System.currentTimeMillis(), prepared);
             // 正式登录或接管传入的世界代次已复核。此时持有跨进程目录锁，且预热子服尚未
             // 打开世界，才能把此次中心发布的模组数据更新到真实存档，避免副端准备时抢写。
+            imsng.player_to_player.env.WorkerData refreshed = null;
             if (prepared != null) {
-                new imsng.player_to_player.env.EnvSyncClient(remote, NodeContext.get().config(), worldPath)
-                        .syncSavedData(environment, session.saveDirectory, worldPath, () ->
+                refreshed = new imsng.player_to_player.env.EnvSyncClient(remote, NodeContext.get().config(), worldPath)
+                        .syncWorkerData(environment, session.saveDirectory, worldPath, primaryManifest,
+                                runtimeRoot.resolve("dynamic-data"), () ->
                                 current == session && !session.cancelled && !session.closing && remote.isOpen());
             }
+            EnvironmentManifest effective = refreshed == null ? primaryManifest : refreshed.manifest();
             applyMetadataProperties(localProperties, metadata);
             // JVM 冷启动期间临时探测的端口可能被其他连接占用。由系统在原版实际
             // bind 时分配并保留端口，通过已认证的本机 IPC 报回真实监听地址。
@@ -316,9 +325,11 @@ public final class WorkerProcess {
             Path working = session.workingDirectory;
             if (working != null) {
                 try {
+                    // 已预热的模组可能在入口前读取过自建目录，切勿直接在运行中的 JVM 下替换这些字节。
+                    if (refreshed != null && refreshed.changed()) throw new IOException("动态文件更新，需要重新启动");
                     // 预热时还没有最新的游戏模式与难度。子服放行前以中心快照重写启动属性。
                     RuntimeInstallation.writeSettings(working, localProperties);
-                    WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, primaryManifest);
+                    WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, effective);
                     if (!session.process.isAlive()) throw new IOException("预热进程已退出");
                 } catch (IOException invalid) {
                     // 其他模组在初始化时可能提前改写配置。拒绝放行旧副本，等进程退出后，
@@ -334,16 +345,17 @@ public final class WorkerProcess {
             }
             if (working == null) {
                 working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
-                        localProperties, runtimeHash, primaryManifest);
+                        localProperties, runtimeHash, primaryManifest, refreshed);
             }
             requireStarting(session);
             session.workingDirectory = working;
             startupPhase(startup, progress, "worker_verify_begin");
             if (session.process == null)
-                WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, primaryManifest);
+                WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, effective);
             if (runtimeHash == null || runtimeHash.isBlank()) throw new IOException("缺少环境运行版本");
             session.expectedRuntimeHash = runtimeHash;
-            session.expectedManifestHash = primaryManifest.globalHash();
+            session.installedManifest = effective;
+            session.expectedManifestHash = effective.globalHash();
             JsonObject spec = new JsonObject();
             spec.addProperty("ipcPort", session.listener.boundPort()); spec.addProperty("token", session.token);
             spec.addProperty("runtimeId", session.id.toString()); spec.addProperty("clientId", NodeContext.get().clientId().toString());
@@ -351,8 +363,8 @@ public final class WorkerProcess {
             spec.addProperty("worldIdentity", identity); spec.addProperty("claimRetrySeconds", NodeContext.get().config().chunkClaimRetrySeconds);
             spec.addProperty("commandRoutingSupported", true);
             spec.addProperty("runtimeHash", runtimeHash);
-            spec.addProperty("manifestHash", primaryManifest.globalHash());
-            spec.add("primaryManifest", primaryManifest.toJson());
+            spec.addProperty("manifestHash", effective.globalHash());
+            spec.add("primaryManifest", effective.toJson());
             spec.addProperty("metadataSnapshot", Base64.getEncoder().encodeToString(
                     MetadataWire.encode(MetadataWire.snapshotToTag(metadata))));
             JsonUtil.writeFileAtomic(session.sessionFile, spec);
@@ -851,7 +863,7 @@ public final class WorkerProcess {
     }
     private static CompletableFuture<Void> flushStopped(Session session) {
         try {
-            return stoppedFlush.apply(session.workingDirectory).orTimeout(30, TimeUnit.SECONDS)
+            return stoppedFlush.apply(session.workingDirectory).orTimeout(100, TimeUnit.SECONDS)
                     .exceptionally(error -> {
                         // 环境配置冲突/断网不允许覆盖服务端，也不把已经耐久的世界退出永久卡住；
                         // 完整运行目录保留，下次会话/人工解决可重试这些修改。

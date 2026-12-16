@@ -11,6 +11,7 @@ import imsng.player_to_player.env.EnvironmentSnapshotManager;
 import imsng.player_to_player.env.EnvironmentUploadStore;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,16 +24,18 @@ import java.util.UUID;
 public final class EnvironmentUpdateServer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env-update");
     private final AutoCloseable subscription;
+    private final List<String> dynamicPaths;
     private volatile boolean closed;
     private volatile String lastRuntimeHash = "";
 
     private EnvironmentUpdateServer(HandlerRegistry handlers, EnvironmentSnapshotManager snapshots,
                                     Path source, GroupTable groups, GlobalConfig config, String worldPath) {
         // 与下行清单使用同一份排除规则，不能因为允许整个 config 树又重新放开管理员排除的子树。
-        var policy = EnvironmentPathPolicy.create(config.nonEnvironmentPaths);
-        List<String> paths = config.environmentUploadPaths == null ? List.of()
-                : config.environmentUploadPaths.stream().filter(java.util.Objects::nonNull)
-                    .map(policy::normalize).filter(policy::includes).distinct().toList();
+        // 快照管理器还包含自定义世界路径的完整排除表，不能只读取总配置中的手动排除项。
+        var policy = snapshots.pathPolicy();
+        List<String> paths = normalized(config.environmentUploadPaths, policy);
+        dynamicPaths = java.util.stream.Stream.concat(paths.stream(),
+                normalized(config.environmentDynamicPaths, policy).stream()).distinct().toList();
         int maximum = Math.max(1, Math.min(EnvironmentUploadBatch.MAX_BYTES, config.environmentUploadMaxBytes));
         handlers.on(MessageType.ENV_CHANGED, (connection, request) -> {
             // 动态数据必须能看到刚收到 ACK 的修改；普通轮询不等待磁盘构建。
@@ -53,7 +56,7 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                 String merge = JsonUtil.getString(request.json(), "mergeId", "");
                 boolean tail = !merge.isEmpty();
                 java.util.function.BooleanSupplier authorized = () -> !closed && (tail
-                        ? groups.environmentTails.permit(connection, merge, null) : authority.getAsBoolean());
+                        ? groups.environmentTails.permit(connection, merge) : authority.getAsBoolean());
                 String action = JsonUtil.getString(request.json(), "action", "");
                 try {
                     if (!authorized.getAsBoolean()) {
@@ -68,6 +71,12 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                                 JsonArray allowed = new JsonArray();
                                 paths.forEach(allowed::add);
                                 reply.add("allowedPaths", allowed);
+                                // 只下发允许树内部还需要剪枝的条目，避免泄露无关管理目录名。
+                                JsonArray excluded = new JsonArray();
+                                policy.exclusions().stream().filter(path -> paths.stream().anyMatch(prefix ->
+                                        path.startsWith(prefix.toLowerCase(java.util.Locale.ROOT) + "/")))
+                                        .forEach(excluded::add);
+                                reply.add("excludedPaths", excluded);
                                 reply.addProperty("maxBytes", maximum);
                                 reply.addProperty("batch", true);
                                 reply.addProperty("status", "policy");
@@ -87,17 +96,18 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                                             || !(EnvironmentRuntimeIdentity.isRuntimePath(path, worldPath)
                                             || WorldSavedData.isManaged(path, worldPath))) {
                                         status = "forbidden";
-                                    } else if (!authorized.getAsBoolean() ||
-                                            (tail && !groups.environmentTails.permit(connection, merge, path))) {
+                                    } else if (!authorized.getAsBoolean()) {
                                         status = "not_primary";
                                     } else {
-                                        try {
-                                            status = EnvironmentUploadStore.apply(source, paths, path, file.base(), file.bytes());
-                                            if (status.equals("applied")) changed.add(path);
-                                        } catch (java.io.IOException failure) {
-                                            LOGGER.warn("环境配置更新失败: {}", path, failure);
-                                            status = "failed";
+                                        if (tail) {
+                                            String signature = Sha256.hex(path + "\n" + file.base() + "\n"
+                                                    + (file.bytes() == null ? "delete" : Sha256.hex(file.bytes())));
+                                            status = groups.environmentTails.apply(connection, merge, path, signature,
+                                                    () -> store(source, paths, file));
+                                        } else {
+                                            status = store(source, paths, file);
                                         }
+                                        if (status.equals("applied")) changed.add(path);
                                     }
                                     statuses.add(status);
                                 }
@@ -136,9 +146,33 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
         });
     }
 
+    private static List<String> normalized(List<String> paths, EnvironmentPathPolicy policy) {
+        if (paths == null) return List.of();
+        return paths.stream().filter(java.util.Objects::nonNull).map(policy::normalize)
+                .filter(policy::includes).filter(path -> EnvironmentUploadStore.allowed(path, List.of(path)))
+                .distinct().toList();
+    }
+
+    private static String store(Path source, List<String> paths, EnvironmentUploadBatch.Change file) {
+        try {
+            return EnvironmentUploadStore.apply(source, paths, file.path(), file.base(), file.bytes());
+        } catch (java.io.IOException failure) {
+            LOGGER.warn("环境配置更新失败: {}", file.path(), failure);
+            return "failed";
+        }
+    }
+
     private void sendLatest(ControlConnection connection, ControlMessage request) {
         var info = EnvironmentPreflightServer.latestInfo();
-        if (!closed && info != null) connection.send(request.reply(MessageType.ENV_CHANGED, info.toJson(), null));
+        if (!closed && info != null) {
+            var json = info.toJson();
+            if ("saved_data".equals(JsonUtil.getString(request.json(), "action", ""))) {
+                var dynamic = new JsonArray();
+                dynamicPaths.forEach(dynamic::add);
+                json.add("dynamicPaths", dynamic);
+            }
+            connection.send(request.reply(MessageType.ENV_CHANGED, json, null));
+        }
     }
 
     public static EnvironmentUpdateServer register(HandlerRegistry handlers, EnvironmentSnapshotManager snapshots,

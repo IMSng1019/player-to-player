@@ -79,6 +79,10 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
         Files.createDirectories(normalized.getParent());
         Path staging = Files.createTempDirectory(normalized.getParent(), ".p2p-env-stage-");
         directories.add(new Directory(normalized, staging, manifest));
+        for (String name : manifest.emptyDirectories()) {
+            validateManifestPath(normalized, name);
+            Files.createDirectories(EnvironmentContentReuse.resolveDestination(staging, name));
+        }
         return staging;
     }
 
@@ -97,8 +101,14 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
 
     /** 网络清单只允许规范的相对路径，不接受重复分隔符、Windows ADS 或别名路径。 */
     static void validateManifestPath(Path root, String path) throws IOException {
+        validateRelativePath(path);
+        EnvironmentContentReuse.resolveDestination(root, path);
+    }
+
+    /** 不依赖实际安装根的检查。清单还会交给动态存档和预热流程，必须在分发给各用方前验证。 */
+    static void validateRelativePath(String path) throws IOException {
         if (path == null || path.isBlank() || path.indexOf('\\') >= 0 || path.indexOf(':') >= 0
-                || path.startsWith("/") || path.endsWith("/")) {
+                || path.indexOf('\0') >= 0 || path.startsWith("/") || path.endsWith("/")) {
             throw new IOException("清单含非法相对路径: " + path);
         }
         for (String component : path.split("/", -1)) {
@@ -106,7 +116,6 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
                 throw new IOException("清单含非法相对路径: " + path);
             }
         }
-        EnvironmentContentReuse.resolveDestination(root, path);
     }
 
     /**
@@ -114,11 +123,24 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
      * 而下载目录内的任何额外文件都可能影响实际运行，必须同样被发现。
      */
     static void verify(Path root, EnvironmentManifest expected) throws IOException {
+        // 校验时也必须发现多余空目录，避免服务端删除的模组初始化标记留在本机。
+        var actual = inventory(root);
+        if (!expected.globalHash().equals(actual.globalHash()))
+            throw new IOException("环境完整文件集校验失败: " + root);
+    }
+
+    /** 对已安装子树做严格盘点。这里的相对路径不再基于游戏根目录，不能再次套用根排除规则。 */
+    static EnvironmentManifest inventory(Path root) throws IOException {
         Map<String, EnvironmentManifest.Entry> observed = new TreeMap<>();
+        var empty = new java.util.HashSet<Path>();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attrs)
                     throws IOException {
                 ManagedPath.check(directory, attrs);
+                if (!directory.equals(root)) {
+                    empty.remove(directory.getParent());
+                    empty.add(directory);
+                }
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
@@ -126,11 +148,14 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
                     throw new IOException("环境包含非普通文件: " + file);
                 }
                 String path = root.relativize(file).toString().replace('\\', '/');
+                empty.remove(file.getParent());
                 observed.put(path, new EnvironmentManifest.Entry(Sha256.hexOfFile(file), Files.size(file)));
                 return FileVisitResult.CONTINUE;
             }
         });
-        if (!expected.files().equals(observed)) throw new IOException("环境完整文件集校验失败: " + root);
+        var directories = new java.util.HashSet<String>();
+        for (var path : empty) directories.add(root.relativize(path).toString().replace('\\', '/'));
+        return new EnvironmentManifest(observed, directories);
     }
 
     void commit() throws IOException {

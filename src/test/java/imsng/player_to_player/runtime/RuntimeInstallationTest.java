@@ -213,6 +213,21 @@ class RuntimeInstallationTest {
         }
     }
 
+    @Test void repeatedCustomFilesOnlyKeepDistinctCopies() throws Exception {
+        Path env = temp.resolve("environment"), runtime = temp.resolve("primary");
+        write(env.resolve("mods/test.jar"), "fixture");
+        for (int i = 0; i < 6; i++) {
+            RuntimeInstallation.install(env, runtime, "world", Map.of(), "v" + i);
+            RuntimeInstallation.markReady(runtime, "v" + i);
+            if (i < 5) write(runtime.resolve("plugin/unacknowledged.dat"), i == 2 ? "v2" : "v1");
+        }
+        try (var tree = Files.walk(temp)) {
+            var kept = tree.filter(p -> p.endsWith("plugin/unacknowledged.dat")).toList();
+            assertEquals(2, kept.size());
+            assertNotEquals(Files.readString(kept.get(0)), Files.readString(kept.get(1)));
+        }
+    }
+
     @Test
     void sameLengthTamperRequiresFreshInstallation() throws Exception {
         Path env = temp.resolve("environment"), runtime = temp.resolve("primary");

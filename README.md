@@ -29,7 +29,7 @@
 | Java | 17 或更高版本 |
 | Mod Loader | Fabric Loader `>= 0.19.3` |
 | Fabric API | `0.97.3+1.20.4` 或与当前构建兼容的版本 |
-| 协议版本 | P2P 控制协议 v12，中心服、中转服和玩家端须同步升级 |
+| 协议版本 | P2P 控制协议 v13，中心服、中转服和玩家端须同步升级 |
 
 服务端、客户端和中转端需要使用兼容的模组版本、协议版本以及相同的环境文件。主客户端和副客户端随时可能切换，因此客户端侧应同时准备两类角色所需的模组和环境。
 
@@ -136,7 +136,7 @@
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。
 - `chunkClaimRetrySeconds`：区块申请被其他组占用后的重试间隔。
 - `nonEnvironmentPaths` 同时限制下发和回传，路径相对于服务端根目录。
-- `environmentUploadPaths` 默认仅允许主端回传 `config`。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
+- `environmentDynamicPaths` 指定接管前需获取最新版的自建数据目录。`environmentUploadPaths` 默认仅允许主端回传 `config`，显式授权的自建数据目录也会在接管前刷新。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
 - `envSyncViaRelay` 默认关闭。客户端开启后，登录和在线预取优先从独立中转下载文件，中心提供清单并负责回源。
 - `suspendWorldTick` 控制物理服的世界挂起策略。全局元数据服务启用时仍会阻止与组端重复演算，无人独占接管期间允许原版区块模拟。
 - `disableSpawnChunks`：是否禁用出生点常加载区块，默认开启。
@@ -212,7 +212,7 @@ player-to-player/
 - 控制协议默认最大帧为 16 MiB，并带心跳、请求 ID、长度校验和超时处理。
 - P2P 数据通道使用 X25519 ECDH 派生 AES-256-GCM 会话密钥，并带递增 nonce 防重放。
 - 不要把 MySQL 密码、真实 IP、relay 地址或运行期世界数据提交到 Git；生产部署前应限制控制端口来源并配置备份策略。
-- 控制协议 v12 在握手阶段拒绝与旧版混连。升级前请阅读[存档恢复指引](docs/WORLD_METADATA.md)和[世界标记、存档隔离与联机验证](docs/CONSISTENCY.md)。
+- 控制协议 v13 在握手阶段拒绝与旧版混连。升级前请阅读[存档恢复指引](docs/WORLD_METADATA.md)和[世界标记、存档隔离与联机验证](docs/CONSISTENCY.md)。
 
 ## 构建与测试
 

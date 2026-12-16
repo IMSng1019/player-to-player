@@ -24,8 +24,15 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
     private static volatile Snapshot startup;
     private static volatile String runtimeHash = "";
 
-    public record Snapshot(Map<String, EnvironmentManifest.Entry> files, boolean complete) {
-        public Snapshot { files = Map.copyOf(files); }
+    public record Snapshot(Map<String, EnvironmentManifest.Entry> files, java.util.Set<String> directories, boolean complete) {
+        public Snapshot {
+            files = Map.copyOf(files);
+            directories = java.util.Set.copyOf(directories);
+        }
+
+        public Snapshot(Map<String, EnvironmentManifest.Entry> files, boolean complete) {
+            this(files, java.util.Set.of(), complete);
+        }
 
         public boolean matches(EnvironmentManifest expected, String worldPath) {
             if (!complete) return false;
@@ -40,7 +47,14 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
                 count++;
             }
             // 同时检查删除项。已加载的旧配置不能因为它从新清单中消失就被视为兼容。
-            return count == files.size();
+            if (count != files.size()) return false;
+            int required = 0;
+            for (String name : expected.emptyDirectories()) {
+                if (name.startsWith(prefix) || name.equals(worldPath)) continue;
+                if (!directories.contains(name)) return false;
+                required++;
+            }
+            return required == directories.size();
         }
     }
 
@@ -88,6 +102,12 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
             if (!path.toRealPath().startsWith(root.toRealPath())) continue;
             files.put(relative, new EnvironmentManifest.Entry(Sha256.hexOfFile(path), Files.size(path)));
         }
-        return new Snapshot(files, required == files.size());
+        var directories = new java.util.HashSet<String>();
+        for (String name : installed.emptyDirectories()) {
+            EnvironmentDirectoryTransaction.validateManifestPath(root, name);
+            if (Files.isDirectory(root.resolve(name), LinkOption.NOFOLLOW_LINKS)) directories.add(name);
+        }
+        return new Snapshot(files, directories,
+                required == files.size() && directories.equals(installed.emptyDirectories()));
     }
 }

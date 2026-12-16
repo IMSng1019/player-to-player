@@ -26,11 +26,16 @@ final class WorkerInstallationFiles {
     /** 复用已有冻结清单的摘要，安装后依然由 WorkerEnvironmentProof 对实际启动文件进行独立校验。 */
     static EnvironmentManifest inventory(Path source, String world, EnvironmentManifest frozen) throws IOException {
         Map<String, EnvironmentManifest.Entry> files = new HashMap<>();
+        Set<String> directories = new java.util.HashSet<>();
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
                 String name = relative(source, dir);
                 if (!name.isEmpty() && RuntimeInstallation.excluded(name, world)) return FileVisitResult.SKIP_SUBTREE;
                 RuntimeInstallation.requireNoLinks(dir);
+                if (!name.isEmpty()) {
+                    directories.remove(relative(source, dir.getParent()));
+                    directories.add(name);
+                }
                 return FileVisitResult.CONTINUE;
             }
 
@@ -42,10 +47,18 @@ final class WorkerInstallationFiles {
                         ? new EnvironmentManifest.Entry(Sha256.hexOfFile(file), attrs.size()) : frozen.files().get(name);
                 if (entry == null || attrs.size() != entry.size()) throw new IOException("环境文件不在冻结清单中或大小变化: " + name);
                 files.put(name, entry);
+                directories.remove(relative(source, file.getParent()));
                 return FileVisitResult.CONTINUE;
             }
         });
-        return new EnvironmentManifest(files);
+        if (frozen != null) {
+            // 离线安装可按磁盘目录建立清单。正式启动只信任中心确认的空目录，避免本地插入启动标记。
+            directories.clear();
+            for (String name : frozen.emptyDirectories()) {
+                if (!RuntimeInstallation.excluded(name, world)) directories.add(name);
+            }
+        }
+        return new EnvironmentManifest(files, directories);
     }
 
     /** 只有已完整启动过且文件集合和摘要均匹配才能原地使用。陌生文件必须退出快速路径。 */
@@ -54,7 +67,21 @@ final class WorkerInstallationFiles {
         RuntimeInstallation.requireNoLinks(marker);
         if (identity == null || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
                 || !identity.equals(Files.readString(marker))) return false;
+        // 动态目录不参与在线准入版本的切换，旧记录仍可能属于同一版本。
+        // 已删除的空目录不会出现在后续文件枚举中，必须先比较安装清单才能决定原地复用。
+        try {
+            var previous = read(runtime);
+            if (previous == null || !previous.globalHash().equals(expected.globalHash())) return false;
+        } catch (IOException | RuntimeException damaged) {
+            LOGGER.warn("计算实例安装记录无法核验，将重新安装并保留旧副本");
+            return false;
+        }
         Map<String, EnvironmentManifest.Entry> remaining = new HashMap<>(expected.files());
+        for (String name : expected.emptyDirectories()) {
+            Path dir = runtime.resolve(name);
+            RuntimeInstallation.requireNoLinks(dir);
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return false;
+        }
         try (var tree = Files.walk(runtime)) {
             var it = tree.iterator();
             while (it.hasNext()) {
@@ -153,6 +180,17 @@ final class WorkerInstallationFiles {
     }
 
     private static void prune(Path old, EnvironmentManifest known, String retainedName) throws IOException {
+        // 只比较近期同一角色的隔离副本。每次启动生成内容完全一样的本地文件时，
+        // 不让这些重复副本占满磁盘。未知或变化的存档没有安全的过期时间，绝不按天删除。
+        String prefix = retainedName.substring(0, retainedName.length() - 36);
+        java.util.List<Path> recent;
+        try (var siblings = Files.list(old.getParent())) {
+            recent = siblings.filter(p -> p.getFileName().toString().startsWith(prefix)
+                            && p.getFileName().toString().substring(prefix.length()).matches(UUID_PATTERN)
+                            && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                    .sorted(java.util.Comparator.comparingLong((Path p) -> p.toFile().lastModified()).reversed())
+                    .limit(8).toList();
+        }
         Files.walkFileTree(old, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
                 imsng.player_to_player.util.ManagedPath.check(dir, attrs);
@@ -163,7 +201,8 @@ final class WorkerInstallationFiles {
                 String key = relative(old, path);
                 if (key.equals(RECORD)) return FileVisitResult.CONTINUE;
                 if (key.equals(RuntimeInstallation.CACHE_IDENTITY) || GENERATED.contains(key)
-                        || loaderCache(key) || matches(path, known.files().get(key))) Files.delete(path);
+                        || loaderCache(key) || matches(path, known.files().get(key))
+                        || alreadyPreserved(recent, path, key, attrs.size())) Files.delete(path);
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
@@ -180,6 +219,21 @@ final class WorkerInstallationFiles {
             Files.move(old, retained);
             LOGGER.info("本机独有或已改动的文件已保留: {}", retained);
         }
+    }
+
+    /** 只有独立目录中已存在逐字节相同的文件才能去重，任何异常都保留当前副本。 */
+    private static boolean alreadyPreserved(java.util.List<Path> recent, Path file, String key, long size) {
+        for (Path root : recent) {
+            try {
+                Path previous = root.resolve(key);
+                RuntimeInstallation.requireNoLinks(previous);
+                if (Files.isRegularFile(previous, LinkOption.NOFOLLOW_LINKS)
+                        && Files.size(previous) == size && Files.mismatch(file, previous) == -1) return true;
+            } catch (IOException ignored) {
+                // 保留本机最新副本，旧副本的访问问题不能让整个旧运行目录无法回收。
+            }
+        }
+        return false;
     }
 
     private static boolean deleteEmpty(Path dir) throws IOException {

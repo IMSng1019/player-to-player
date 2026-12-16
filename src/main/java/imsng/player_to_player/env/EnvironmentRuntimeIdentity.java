@@ -17,7 +17,11 @@ public final class EnvironmentRuntimeIdentity {
         manifest.files().forEach((path, entry) -> {
             if (isRuntimePath(path, worldPath)) kept.put(path, entry);
         });
-        return new EnvironmentManifest(kept).globalHash();
+        var directories = new java.util.TreeSet<String>();
+        for (String path : manifest.emptyDirectories()) {
+            if (isRuntimePath(path + "/", worldPath)) directories.add(path);
+        }
+        return new EnvironmentManifest(kept, directories).globalHash();
     }
 
     /** 游戏设置与文件共同决定运行版，防止配置相同但难度/视距等启动参数串版。 */

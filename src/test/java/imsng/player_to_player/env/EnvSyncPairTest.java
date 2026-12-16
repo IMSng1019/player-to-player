@@ -31,6 +31,30 @@ class EnvSyncPairTest {
     @TempDir
     Path tempDir;
 
+    @Test void workerRefreshesCustomRootDataWithASeparateVerifiedSource() throws Exception {
+        Path cache = tempDir.resolve("primary/environment"), save = Files.createDirectories(tempDir.resolve("save"));
+        String progress = "ExampleMod/子目录/进度.json";
+        var frozen = Map.of(progress, "old", "ExampleMod/removed.bin", "obsolete", "ExampleMod/scripts/run.js", "safe",
+                "config/mod.json", "original", "mods/mod.jar", "original", "Other/settings.json", "old");
+        for (var entry : frozen.entrySet()) write(cache.resolve(entry.getKey()), entry.getValue());
+        var latest = Map.of(progress, "new", "ExampleMod/added.bin", "newfile", "ExampleMod/scripts/run.js", "unsafe",
+                "config/mod.json", "update", "mods/mod.jar", "update", "Other/settings.json", "update");
+        var connection = new PairConnection(latest, Map.of());
+        connection.dynamic = true;
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        var base = EnvironmentScanner.scan(cache, List.of());
+        var prepared = client.syncWorkerData(cache, save, "world", base, tempDir.resolve("overlay"), () -> true);
+        assertTrue(prepared.changed());
+        assertEquals("new", Files.readString(prepared.source(cache, progress).resolve(progress)));
+        assertEquals("old", Files.readString(cache.resolve(progress)));
+        assertFalse(prepared.manifest().files().containsKey("ExampleMod/removed.bin"));
+        assertTrue(prepared.manifest().files().containsKey("ExampleMod/added.bin"));
+        for (var key : List.of("ExampleMod/scripts/run.js", "config/mod.json", "mods/mod.jar", "Other/settings.json")) {
+            assertEquals(base.files().get(key), prepared.manifest().files().get(key));
+            assertEquals(cache, prepared.source(cache, key));
+        }
+    }
+
     @Test
     void workerRefreshesOnlySavedDataFromMostRecentCenterSnapshot() throws Exception {
         // 模拟主副预检仍绑定旧静态清单，但接管时中心已收到另一组的动态文件。
@@ -366,6 +390,7 @@ class EnvSyncPairTest {
     }
 
     private static final class PairConnection implements ControlConnection {
+        boolean dynamic;
         private final Map<ModPrefixResolver.Target, Map<String, String>> contents = new HashMap<>();
         private final Map<ModPrefixResolver.Target, EnvironmentManifest> manifests = new HashMap<>();
         private final List<ModPrefixResolver.Target> manifestRequests = new ArrayList<>();
@@ -398,7 +423,10 @@ class EnvSyncPairTest {
                     savedData = true;
                     var latest = new EnvironmentPreflightInfo(1, 0, "test", "world",
                             "a".repeat(64), "b".repeat(64), Map.of());
-                    return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_CHANGED, latest.toJson()));
+                    var response = latest.toJson();
+                    if (dynamic) response.add("dynamicPaths", com.google.gson.JsonParser.parseString(
+                            "[\"ExampleMod\",\"config\",\"mods\"]"));
+                    return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_CHANGED, response));
                 }
                 if (message.type() == MessageType.ENV_MANIFEST_REQUEST) {
                     var target = message.json().has("target")

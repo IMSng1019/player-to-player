@@ -9,7 +9,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 环境文件清单：相对路径（正斜杠分隔）→ SHA-256 + 文件大小。
@@ -35,6 +38,8 @@ public final class EnvironmentManifest {
 
     /** 路径 → 条目，TreeMap 拷贝后包一层不可变视图（见类 Javadoc 的确定性要求）。 */
     private final Map<String, Entry> files;
+    /** 只记录没有可分发子项的末级目录，其余目录可由子路径推导。 */
+    private final Set<String> emptyDirectories;
 
     /** 全局环境哈希：构造时即计算（清单不可变，算一次缓存终身有效）。 */
     private final String globalHash;
@@ -44,9 +49,18 @@ public final class EnvironmentManifest {
      *              调用方之后对原 map 的修改不影响本清单
      */
     public EnvironmentManifest(Map<String, Entry> files) {
+        this(files, Set.of());
+    }
+
+    public EnvironmentManifest(Map<String, Entry> files, Set<String> emptyDirectories) {
         TreeMap<String, Entry> sorted = new TreeMap<>(files);
         this.files = Collections.unmodifiableMap(sorted);
-        this.globalHash = computeGlobalHash(sorted);
+        this.emptyDirectories = Collections.unmodifiableSet(new TreeSet<>(emptyDirectories));
+        this.globalHash = computeGlobalHash(sorted, this.emptyDirectories);
+    }
+
+    public Set<String> emptyDirectories() {
+        return emptyDirectories;
     }
 
     /** 不可变有序（路径字典序）的 路径 → 条目 映射。 */
@@ -64,14 +78,18 @@ public final class EnvironmentManifest {
         return globalHash;
     }
 
-    private static String computeGlobalHash(TreeMap<String, Entry> sorted) {
-        StringBuilder sb = new StringBuilder(sorted.size() * 112);
+    private static String computeGlobalHash(TreeMap<String, Entry> sorted, Set<String> directories) {
+        // 逐条计算，避免超大清单同时持有整份 UTF-16 拼接串和 UTF-8 字节副本。
+        var digest = Sha256.newDigest();
         for (Map.Entry<String, Entry> e : sorted.entrySet()) {
-            sb.append(e.getKey()).append('\0')
-                    .append(e.getValue().sha256()).append('\0')
-                    .append(e.getValue().size()).append('\n');
+            digest.update((e.getKey() + '\0' + e.getValue().sha256() + '\0'
+                    + e.getValue().size() + '\n').getBytes(StandardCharsets.UTF_8));
         }
-        return Sha256.hex(sb.toString());
+        // 目录记录以 NUL 开头，普通文件路径不可能为空。旧的无空目录清单保持原摘要。
+        for (String path : directories) {
+            digest.update(("\0dir\0" + path + '\n').getBytes(StandardCharsets.UTF_8));
+        }
+        return Sha256.toHex(digest.digest());
     }
 
     /**
@@ -83,6 +101,10 @@ public final class EnvironmentManifest {
      * 天然防止"清单与哈希不一致"的畸形数据。
      */
     public JsonObject toJson() {
+        return encode(files, emptyDirectories);
+    }
+
+    static JsonObject encode(Map<String, Entry> files, Set<String> emptyDirectories) {
         JsonObject filesObj = new JsonObject();
         for (Map.Entry<String, Entry> e : files.entrySet()) {
             JsonObject entryObj = new JsonObject();
@@ -92,6 +114,11 @@ public final class EnvironmentManifest {
         }
         JsonObject root = new JsonObject();
         root.add("files", filesObj);
+        if (!emptyDirectories.isEmpty()) {
+            var dirs = new com.google.gson.JsonArray();
+            emptyDirectories.forEach(dirs::add);
+            root.add("emptyDirectories", dirs);
+        }
         return root;
     }
 
@@ -116,7 +143,16 @@ public final class EnvironmentManifest {
                 result.put(e.getKey(), new Entry(sha256, size));
             }
         }
-        return new EnvironmentManifest(result);
+        var directories = new TreeSet<String>();
+        if (json != null && json.has("emptyDirectories")) {
+            for (var dir : json.getAsJsonArray("emptyDirectories")) {
+                if (!dir.isJsonPrimitive() || !dir.getAsJsonPrimitive().isString()
+                        || dir.getAsString().isBlank() || !directories.add(dir.getAsString())) {
+                    throw new IllegalArgumentException("空目录条目非法或重复");
+                }
+            }
+        }
+        return new EnvironmentManifest(result, directories);
     }
 
     /**

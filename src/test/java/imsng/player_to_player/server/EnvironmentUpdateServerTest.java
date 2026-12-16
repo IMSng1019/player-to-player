@@ -3,7 +3,10 @@ package imsng.player_to_player.server;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
+import imsng.player_to_player.env.EnvironmentManifest;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
+import imsng.player_to_player.env.EnvironmentUploadBatch;
+import imsng.player_to_player.env.EnvironmentUploads;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.registry.PlayerTable;
 import imsng.player_to_player.util.Sha256;
@@ -27,6 +30,11 @@ class EnvironmentUpdateServerTest implements ControlConnection {
     private final BlockingQueue<ControlMessage> replies = new LinkedBlockingQueue<>();
     private EnvironmentUpdateServer updates;
     private EnvironmentSnapshotManager snapshots;
+    private final List<String> sent = new ArrayList<>();
+    private boolean dropFirstAck;
+    private boolean dropPolicyAck;
+    private boolean omitExclusions;
+    private boolean simulateBusyFile;
 
     @BeforeEach void connect() throws Exception {
         config.nonEnvironmentPaths.add("./config/local/");
@@ -34,6 +42,8 @@ class EnvironmentUpdateServerTest implements ControlConnection {
         snapshots = new EnvironmentSnapshotManager(root, root.resolve("player-to-player/repo"),
                 config.nonEnvironmentPaths, 10);
         snapshots.start();
+        // 先等初始快照真正完成，和正式登录时一样，避免极短测试结束后仍有构建在写临时目录。
+        snapshots.publishedAfterUpdates().get(15, TimeUnit.SECONDS);
         var hello = new JsonObject();
         hello.addProperty("version", Protocol.VERSION);
         hello.addProperty("clientId", UUID.randomUUID().toString());
@@ -164,6 +174,164 @@ class EnvironmentUpdateServerTest implements ControlConnection {
         for (int i = 0; i < 300; i++) assertEquals("v1", Files.readString(root.resolve("config/" + i + ".json")));
     }
 
+    @Test void excludedAndExecutablePathsNeverLeaveTheWorkerEvenInsideAnAllowedTree() throws Exception {
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        var dir = Files.createDirectories(runtime.resolve("config/Local"));
+        Files.writeString(dir.resolve("private.json"), "dummy");
+        Files.writeString(dir.resolveSibling("logic.js"), "dummy");
+        Files.writeString(dir.resolveSibling("live.sqlite-wal"), "dummy");
+        Files.writeString(dir.resolveSibling("other.json"), "ok");
+        // 即使旧清单带有后续已排除的条目，也绝不发送对应删除请求。
+        var old = new EnvironmentManifest(Map.of("config/local/gone.json",
+                new EnvironmentManifest.Entry(Sha256.hex("old"), 3)));
+        var uploads = new EnvironmentUploads(old, "world", Assertions::fail);
+        uploads.flush(this, UUID.randomUUID(), runtime, save, null, () -> true);
+        assertEquals(List.of("config/other.json"), sent);
+        assertEquals("ok", Files.readString(root.resolve("config/other.json")));
+    }
+
+    @Test void missingExclusionPolicyBlocksUploadBeforeAnyBytesLeaveTheWorker() throws Exception {
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        Files.writeString(Files.createDirectories(runtime.resolve("config")).resolve("file.json"), "test");
+        omitExclusions = true;
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", Assertions::fail);
+        assertThrows(java.io.IOException.class,
+                () -> uploads.flush(this, UUID.randomUUID(), runtime, save, null, () -> true));
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test void retirementRetriesLostAcknowledgementWithoutRewritingTheFile() throws Exception {
+        UUID target = UUID.randomUUID(), merge = UUID.randomUUID();
+        groups.createGroup(target);
+        groups.environmentTails.open(this, groups.mergeGroups(id, target, target), merge);
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        Files.writeString(Files.createDirectories(runtime.resolve("config")).resolve("last.json"), "save");
+        dropFirstAck = true;
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", Assertions::fail);
+        uploads.flush(this, UUID.randomUUID(), runtime, save, merge, () -> true);
+        assertEquals(List.of("config/last.json", "config/last.json"), sent);
+        assertEquals("save", Files.readString(root.resolve("config/last.json")));
+        assertEquals("not_primary", upload("config/extra.json", "", "late", merge));
+    }
+
+    @Test void replayedRetirementCannotRollBackNewOwnerOrOpenAnotherWrite() throws Exception {
+        UUID target = UUID.randomUUID(), merge = UUID.randomUUID();
+        groups.createGroup(target);
+        groups.environmentTails.open(this, groups.mergeGroups(id, target, target), merge);
+        assertEquals("applied", upload("config/last.json", "", "1", merge));
+        // 模拟服务端已确认，但回执丢失，接管方随后已经删除该文件。
+        Files.delete(root.resolve("config/last.json"));
+        assertEquals("unchanged", upload("config/last.json", "", "1", merge));
+        assertFalse(Files.exists(root.resolve("config/last.json")));
+        assertEquals("not_primary", upload("config/last.json", "", "2", merge));
+    }
+
+    @Test void failedReceiptDoesNotConsumeThePathAndSplitRevokesTheWholeTail() {
+        UUID target = UUID.randomUUID(), merge = UUID.randomUUID();
+        groups.createGroup(target);
+        var tails = groups.environmentTails;
+        tails.open(this, groups.mergeGroups(id, target, target), merge);
+        String ticket = merge.toString();
+        assertEquals("failed", tails.apply(this, ticket, "config/test", "a", () -> "failed"));
+        assertEquals("applied", tails.apply(this, ticket, "config/test", "a", () -> "applied"));
+        assertEquals("unchanged", tails.apply(this, ticket, "config/test", "a", () -> fail("不应重复执行写入")));
+        // 用短路径验证收尾容量，不让磁盘吞吐决定测试结果。
+        for (int i = 0; i < 5000; i++)
+            assertEquals("applied", tails.apply(this, ticket, "config/" + i, "x", () -> "applied"));
+        assertNotNull(groups.splitGroup(target, Set.of(id), id));
+        assertTrue(groups.addSecondary(target, id));
+        assertFalse(tails.permit(this, ticket));
+    }
+
+    @Test void temporaryPolicyTimeoutDuringShutdownRetriesBeforeSending() throws Exception {
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        Files.writeString(Files.createDirectories(runtime.resolve("config")).resolve("last"), "ok");
+        dropPolicyAck = true;
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", Assertions::fail);
+        uploads.flush(this, UUID.randomUUID(), runtime, save, null, () -> true);
+        assertEquals(List.of("config/last"), sent);
+    }
+
+    @Test void promotedWorkerUsesItsOwnFreshBaselineWithoutEchoingEarlierChanges() throws Exception {
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        var active = new java.util.concurrent.atomic.AtomicReference<>(new EnvironmentManifest(Map.of()));
+        var uploads = new EnvironmentUploads(active::get, "world", Assertions::fail);
+        var file = Files.writeString(Files.createDirectories(runtime.resolve("config")).resolve("last"), "1");
+        uploads.flush(this, UUID.randomUUID(), runtime, save, null, () -> true);
+        assertEquals(List.of("config/last"), sent);
+        sent.clear();
+        Files.writeString(file, "2");
+        Files.writeString(root.resolve("config/last"), "2");
+        active.set(new EnvironmentManifest(Map.of("config/last", new EnvironmentManifest.Entry(Sha256.hex("2"), 1))));
+        var promotion = UUID.randomUUID();
+        uploads.flush(this, promotion, runtime, save, null, () -> true);
+        assertTrue(sent.isEmpty());
+        Files.writeString(file, "3");
+        uploads.flush(this, promotion, runtime, save, null, () -> true);
+        assertEquals("3", Files.readString(root.resolve("config/last")));
+    }
+
+    @Test void oneTemporarilyLockedFileCannotBlockAllLaterBatches() throws Exception {
+        var runtime = root.resolve("player-to-player/worker");
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        var dir = Files.createDirectories(runtime.resolve("config"));
+        Files.writeString(dir.resolve("000"), "busy");
+        for (int i = 1; i <= EnvironmentUploadBatch.MAX_FILES; i++)
+            Files.writeString(dir.resolve("item" + i), "other");
+        var warnings = new ArrayList<String>();
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", warnings::add);
+        UUID worker = UUID.randomUUID();
+        simulateBusyFile = true;
+        uploads.flush(this, worker, runtime, save, null, () -> true);
+        assertEquals(1, warnings.size());
+        assertFalse(Files.exists(root.resolve("config/000")));
+        for (int i = 1; i <= EnvironmentUploadBatch.MAX_FILES; i++)
+            assertEquals("other", Files.readString(root.resolve("config/item" + i)));
+        simulateBusyFile = false;
+        sent.clear();
+        uploads.flush(this, worker, runtime, save, null, () -> true);
+        assertEquals(List.of("config/000"), sent);
+        assertEquals("busy", Files.readString(root.resolve("config/000")));
+    }
+
+    @Test void aMissingSaveRootDoesNotBlockOtherTreesOrTriggerMassDeletion() throws Exception {
+        updates.close();
+        config.environmentUploadPaths.add("world/serverconfig");
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        var runtime = root.resolve("player-to-player/worker");
+        var remote = Files.writeString(Files.createDirectories(root.resolve("world/serverconfig")).resolve("live"), "1");
+        Files.writeString(Files.createDirectories(runtime.resolve("config")).resolve("other"), "ok");
+        var original = new EnvironmentManifest(Map.of("world/serverconfig/live",
+                new EnvironmentManifest.Entry(Sha256.hex("1"), 1)));
+        var notices = new ArrayList<String>();
+        var uploads = new EnvironmentUploads(original, "world", notices::add);
+        var worker = UUID.randomUUID();
+        uploads.flush(this, worker, runtime, null, null, () -> true);
+        uploads.flush(this, worker, runtime, null, null, () -> true);
+        assertEquals(List.of("config/other"), sent);
+        assertEquals("1", Files.readString(remote));
+        assertEquals(1, notices.size());
+    }
+
+    @Test void aRejectedLocalDeletionLeavesRecoverableConflictEvidence() throws Exception {
+        var runtime = Files.createDirectories(root.resolve("player-to-player/worker"));
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        var remote = Files.writeString(root.resolve("config/current.json"), "new");
+        var old = new EnvironmentManifest(Map.of("config/current.json",
+                new EnvironmentManifest.Entry(Sha256.hex("old"), 3)));
+        var warnings = new ArrayList<String>();
+        var uploads = new EnvironmentUploads(old, "world", warnings::add);
+        uploads.flush(this, UUID.randomUUID(), runtime, save, null, () -> true);
+        assertEquals("new", Files.readString(remote));
+        assertEquals(1, warnings.size());
+        assertTrue(Files.exists(runtime.resolveSibling("environment-conflicts/deletions/config/current.json")));
+    }
+
     private String upload(String name, String base, String value, UUID merge) throws Exception {
         var json = new JsonObject();
         json.addProperty("path", name);
@@ -179,9 +347,37 @@ class EnvironmentUpdateServerTest implements ControlConnection {
     }
 
     public CompletableFuture<ControlMessage> request(ControlMessage msg) {
+        boolean files = msg.json().has("path") || msg.json().has("files");
+        if (files) {
+            var batch = EnvironmentUploadBatch.decode(msg, EnvironmentUploadBatch.MAX_BYTES);
+            batch.forEach(change -> sent.add(change.path()));
+            if (simulateBusyFile && batch.get(0).path().equals("config/000")) {
+                // 模拟中心第一项一直被占用。其余项使用真实请求处理器逐个写入。
+                var reply = new JsonObject();
+                if (batch.size() == 1) reply.addProperty("status", "failed");
+                else {
+                    reply.addProperty("status", "batch");
+                    var results = new com.google.gson.JsonArray();
+                    results.add("failed");
+                    for (var file : batch.subList(1, batch.size()))
+                        results.add(assertDoesNotThrow(() -> upload(file.path(), file.base(), "other", null)));
+                    reply.add("results", results);
+                }
+                return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_UPLOAD_RESULT, reply));
+            }
+        }
         routes.get(msg.type()).handle(this, msg);
         try {
             ControlMessage result = Objects.requireNonNull(replies.poll(15, TimeUnit.SECONDS));
+            if (omitExclusions) result.json().remove("excludedPaths");
+            if (dropPolicyAck && "policy".equals(result.json().get("status").getAsString())) {
+                dropPolicyAck = false;
+                return CompletableFuture.failedFuture(new TimeoutException("模拟策略回执丢失"));
+            }
+            if (files && dropFirstAck) {
+                dropFirstAck = false;
+                return CompletableFuture.failedFuture(new java.io.IOException("模拟回执丢失"));
+            }
             if (beforeAck != null && msg.json().has("path")) {
                 beforeAck.run();
                 beforeAck = null;

@@ -28,21 +28,46 @@ public final class WorldSavedData {
 
     private WorldSavedData() { }
 
-    /** 仅识别主世界 data 下的扩展存档。此判定不授予上传权限，仍须经过中心允许表和排除表。 */
+    /** 识别主世界 data 下的扩展存档及自建数据目录。此判定不授予上传权限，仍须经过中心允许表和排除表。 */
     public static boolean isManaged(String path, String worldPath) {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         return path != null && path.startsWith(prefix) && managedRelative(path.substring(prefix.length()));
     }
 
+    // 原版目录和自定义维度均由各自的持久化通道处理。规则按完整目录名判断，
+    // 避免用 "data" 之类的字符串前缀误伤 data_extra 等模组目录。
+    private static final Set<String> RESERVED = Set.of("playerdata", "players", "stats", "advancements",
+            "datapacks", "serverconfig", "region", "entities", "poi", "dimensions", "dimension",
+            "generated", "config", "logs", "backups", "mods", "libraries", "resources");
+    private static final EnvironmentPathPolicy POLICY = EnvironmentPathPolicy.create(List.of());
+
+    private static boolean customDirectory(String folder) {
+        String name = folder.toLowerCase(Locale.ROOT);
+        return !name.startsWith(".") && !RESERVED.contains(name) && !name.matches("dim-?\\d*");
+    }
+
     private static boolean managedRelative(String relative) {
-        if (!relative.startsWith("data/") || relative.contains("\\") || relative.contains(":")) return false;
-        String name = relative.substring(relative.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-        if (!name.endsWith(".dat") || name.startsWith("map_") || name.startsWith("command_storage_")
-                || VANILLA.contains(name)) return false;
+        int slash = relative.indexOf('/');
+        // 生电模组常把规则放在存档根目录；只接纳常见配置/数据后缀，绝不接管 level.dat 等原版文件。
+        if (slash < 0) {
+            String name = relative.toLowerCase(Locale.ROOT);
+            return !name.startsWith(".") && !name.contains("\\") && !name.contains(":")
+                    && name.matches(".+\\.(?:conf|json|json5|toml|yaml|yml|properties|nbt)")
+                    && POLICY.includes("world/" + name);
+        }
+        if (slash == 0 || relative.contains("\\") || relative.contains(":")) return false;
+        String folder = relative.substring(0, slash);
+        if (!customDirectory(folder) || !POLICY.includes("world/" + relative)) return false;
         for (String part : relative.split("/", -1)) {
             if (part.isBlank() || part.startsWith(".") || part.endsWith(".") || part.endsWith(" ")) return false;
         }
-        return true;
+        String name = relative.substring(relative.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+        if (folder.equalsIgnoreCase("data")) {
+            if (name.startsWith("map_") || name.startsWith("command_storage_") || VANILLA.contains(name)) return false;
+            // data 根有大量原版与模组共用的记录。根层仅跟踪 SavedData，独立子树可用其他数据格式。
+            if (relative.lastIndexOf('/') == slash) return name.endsWith(".dat");
+        }
+        return EnvironmentUploadStore.allowed(relative, List.of(folder));
     }
 
     /**
@@ -50,15 +75,27 @@ public final class WorldSavedData {
      * 缺失的旧文件必须能识别为已删除，不能和升级前没有基线的本机独有文件混淆。
      */
     public static void recordInitial(Path save) throws IOException {
-        Path data = save.resolve("data");
-        if (Files.notExists(data, LinkOption.NOFOLLOW_LINKS)) return;
-        EnvironmentDirectoryTransaction.validateRoot(data);
+        EnvironmentDirectoryTransaction.validateRoot(save);
+        if (Files.notExists(save, LinkOption.NOFOLLOW_LINKS)) return;
         Map<String, Entry> initial = new TreeMap<>();
-        try (var stream = Files.walk(data)) {
-            for (Path path : (Iterable<Path>) stream::iterator) {
-                String relative = save.relativize(path).toString().replace('\\', '/');
-                if (managedRelative(relative) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                    initial.put(relative, inspect(save, relative));
+        // 只遍历模组可能拥有的子树。已有存档中的数万个 region/实体文件不能参与这里的哈希。
+        try (var roots = Files.newDirectoryStream(save)) {
+            for (Path root : roots) {
+                String name = root.getFileName().toString();
+                if (Files.isRegularFile(root, LinkOption.NOFOLLOW_LINKS) && managedRelative(name)) {
+                    initial.put(name, inspect(save, name));
+                    continue;
+                }
+                if (!customDirectory(name)
+                        || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) continue;
+                EnvironmentDirectoryTransaction.validateRoot(root);
+                try (var stream = Files.walk(root)) {
+                    for (Path path : (Iterable<Path>) stream::iterator) {
+                        String relative = save.relativize(path).toString().replace('\\', '/');
+                        if (managedRelative(relative) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                            initial.put(relative, inspect(save, relative));
+                    }
+                }
             }
         }
         if (!initial.isEmpty()) write(save, initial, Set.of());
@@ -76,13 +113,23 @@ public final class WorldSavedData {
 
     /** 只记录中心已确认的字节摘要。回执飞行期间模组可能已经再次保存，不得重读本地当成已提交。 */
     public static synchronized void acknowledge(Path save, String worldPath, String path, Entry entry) throws IOException {
-        if (!isManaged(path, worldPath)) return;
+        acknowledgeBatch(save, worldPath, Collections.singletonMap(path, entry));
+    }
+
+    /** 每批回执只刷一次索引。删除用 null 表示，普通配置和根目录文件没有存档索引。 */
+    public static synchronized void acknowledgeBatch(Path save, String worldPath,
+                                                      Map<String, Entry> changes) throws IOException {
+        if (changes.keySet().stream().noneMatch(path -> isManaged(path, worldPath))) return;
         Index index = read(save);
         if (!index.installing().isEmpty()) throw new IOException("模组数据安装尚未完成，拒绝推进上传基线");
         Map<String, Entry> files = new TreeMap<>(index.files());
-        String relative = path.substring(EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath).length() + 1);
-        Entry previous = entry == null ? files.remove(relative) : files.put(relative, entry);
-        if (!Objects.equals(entry, previous)) write(save, files, Set.of());
+        int prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath).length() + 1;
+        changes.forEach((path, entry) -> {
+            if (!isManaged(path, worldPath)) return;
+            if (entry == null) files.remove(path.substring(prefix));
+            else files.put(path.substring(prefix), entry);
+        });
+        if (!files.equals(index.files())) write(save, files, Set.of());
     }
 
     @FunctionalInterface

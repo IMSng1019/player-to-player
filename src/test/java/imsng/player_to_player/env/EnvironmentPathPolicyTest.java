@@ -9,6 +9,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EnvironmentPathPolicyTest {
 
+    @Test void keepsPrivateMaterialAndDatabaseFamiliesOutsideTheEnvironment() {
+        var policy = EnvironmentPathPolicy.create(List.of());
+        for (String path : List.of(".env", ".git/config", "backups/archive.zip", "crash-reports/log.txt",
+                "Example/private.key", "Example/.env.local", "config/db/passwords.json", "Example/data.sqlite3",
+                "Example/data.sqlite-wal", "Example/data.db-shm", "Example/data.db-journal", "Example/data.db",
+                "mod/web/maps/overworld/tile.gz", "mapping/web/maps", "plugin/server_log/a.txt",
+                "world/level123456789.dat", "world/00000000-0000-0000-0000-000000000000.dat_old",
+                "hs_err_pid1234.log", "hs_err_pid4321.mdmp", "qr-0.png", "Example/credentials.json", "Example/backup.zip.bak", "world/Example/storage.mv.db")) {
+            assertFalse(policy.includes(path), path);
+        }
+        for (String path : List.of("ExampleMod/level123.dat", "ExampleMod/进度.json", "custom/nested/settings.toml",
+                "kubejs/server_scripts/load.js", "world/datapacks/logs/pack.mcmeta"))
+            assertTrue(policy.includes(path), path);
+    }
+
     @Test
     void personalClientOptionsNeverBelongToTheSharedEnvironment() {
         EnvironmentPathPolicy policy = EnvironmentPathPolicy.create(List.of());

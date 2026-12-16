@@ -139,6 +139,12 @@ public final class P2PServerService {
                 serverRoot, paths.environmentSnapshotsDir(), scanExclusions,
                 config.envSnapshotRetentionMinutes);
         snapshots.start();
+        // 仅在启动时读一次候选 JAR，避免每次配置发布都扫描整个整合包。
+        var enabledPacks = new java.util.HashSet<String>();
+        for (var pack : recovered.snapshot().data().getCompound("DataPacks").getList("Enabled", 8))
+            enabledPacks.add(pack.getAsString());
+        imsng.player_to_player.util.ThreadPools.startBlocking("environment-pack-audit", () ->
+                imsng.player_to_player.env.EnvironmentPackAudit.check(serverRoot, enabledPacks, snapshots.pathPolicy()));
 
         // c. 运行期区块 WAL 先恢复，再创建注册表。WAL 是 MCA 的领先视图，服务端
         // 重启后即使后台物化尚未完成，新的 claim 也必须走服务端数据读取路径。

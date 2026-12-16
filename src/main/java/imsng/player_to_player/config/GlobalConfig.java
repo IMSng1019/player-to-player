@@ -122,6 +122,10 @@ public final class GlobalConfig {
     /** 主客户端允许回传的环境路径树。默认仅配置；世界数据不走此通道。 */
     public List<String> environmentUploadPaths = new ArrayList<>(List.of("config"));
 
+    /** 只需中心下发的自定义数据目录。授权回传的自建目录也会在新主启动前刷新。
+     * 该选项不授予写入权限。脚本、依赖、配置等启动资源仍固定在本次登录版本。 */
+    public List<String> environmentDynamicPaths = new ArrayList<>();
+
     /** 单个环境配置上传上限；大文件应由管理员发布，避免控制面被大包长期占用。 */
     public int environmentUploadMaxBytes = 8 * 1024 * 1024;
 

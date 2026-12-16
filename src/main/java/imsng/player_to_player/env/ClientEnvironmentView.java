@@ -33,7 +33,7 @@ public final class ClientEnvironmentView {
     static EnvironmentManifest secondaryFiles(EnvSyncClient.PairResult pair) {
         var files = new TreeMap<>(pair.secondaryManifest().files());
         files.entrySet().removeIf(entry -> entry.getValue().equals(pair.primaryManifest().files().get(entry.getKey())));
-        return new EnvironmentManifest(files);
+        return new EnvironmentManifest(files, pair.secondaryManifest().emptyDirectories());
     }
 
     /**
@@ -71,7 +71,7 @@ public final class ClientEnvironmentView {
                 // 自定义启动包或不完整的元数据不影响兼容性，保留不能证明用途的文件。
             }
         }
-        return new EnvironmentManifest(files);
+        return new EnvironmentManifest(files, pair.secondaryManifest().emptyDirectories());
     }
 
     private boolean shared(String key) {

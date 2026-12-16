@@ -145,6 +145,13 @@ public final class EnvironmentPreflightServer {
     private EnvironmentPreflightInfo forLogin() {
         return groups.withMutationLock(() -> {
             if (admitted != null && groups.hasGroups()) return admitted;
+            // 旧组刚退出时，停服回传可能已经落盘但尚未生成快照。不能再把旧版本固定一轮。
+            // 登录查询运行在网络线程，这里仅报告准备中，不能阻塞等待磁盘构建。
+            if (snapshots.hasPendingUploads()) {
+                return new EnvironmentPreflightInfo(controlPort.getAsInt(), PortSyncServer.publishedRelayPort(),
+                        worldName, worldPath, "", "", worldProperties, serverInstanceId)
+                        .withEnvironmentRelay(config.relayServerAddress, config.relayPort);
+            }
             EnvironmentPreflightInfo candidate = latest();
             if (candidate.ready() && (admitted == null || !admitted.snapshotId().equals(candidate.snapshotId()))) {
                 if (!snapshots.pinForAdmission(candidate.snapshotId()))

@@ -1,5 +1,9 @@
 package imsng.player_to_player.server;
 
+import imsng.player_to_player.netproto.ControlConnection;
+import imsng.player_to_player.util.Sha256;
+import imsng.player_to_player.util.ThreadPools;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,26 +46,37 @@ public final class GroupTable {
     final EnvironmentTails environmentTails = new EnvironmentTails();
 
     final class EnvironmentTails {
-        private record Tail(GroupInfo group, UUID merge, long opened, Set<String> written) { }
-        private final java.util.Map<imsng.player_to_player.netproto.ControlConnection, Tail> pending =
-                new java.util.WeakHashMap<>();
+        // 两分钟只存摘要回执，不保留文件字节。限制单次交接的内存，超限返回明确错误给客户端。
+        private static final int MAX_RECEIPTS = 131072;
+        private record Receipt(String signature, String result) { }
+        private record Tail(GroupInfo group, UUID merge, long opened, Map<String, Receipt> receipts) { }
+        private final Map<ControlConnection, Tail> pending = new java.util.WeakHashMap<>();
 
-        void open(imsng.player_to_player.netproto.ControlConnection connection, GroupInfo group, UUID merge) {
+        void open(ControlConnection connection, GroupInfo group, UUID merge) {
             synchronized (lock) {
                 // mergeGroups 的返回值是通知快照，真正的组实例仍是接管方的原对象。
                 GroupInfo active = groups.get(group.groupId());
                 if (connection == null || active == null || !isFollower(connection.peerId(), active)) return;
-                pending.put(connection, new Tail(active, merge, System.nanoTime(), new java.util.HashSet<>()));
+                pending.put(connection, new Tail(active, merge, System.nanoTime(), new java.util.HashMap<>()));
+                // 即使断线后再也没有 finish 请求，也不让存活的连接长期持有收尾回执。
+                var original = new java.lang.ref.WeakReference<>(connection);
+                ThreadPools.scheduler().schedule(() -> {
+                    synchronized (lock) {
+                        var old = original.get();
+                        Tail tail = pending.get(old);
+                        if (tail != null && tail.merge().equals(merge)) pending.remove(old);
+                    }
+                }, 2, java.util.concurrent.TimeUnit.MINUTES);
             }
         }
 
         private boolean isFollower(UUID client, GroupInfo group) {
-            return group == groups.get(group.groupId()) && group.groupId().equals(memberToGroup.get(client))
+            return client != null && group == groups.get(group.groupId()) && group.groupId().equals(memberToGroup.get(client))
                     && !client.equals(group.primaryClientId());
         }
 
-        /** 授权仅属于原连接、合并事务和当前组对象。每条路径最多提交一次，禁止降级后长期写入。 */
-        boolean permit(imsng.player_to_player.netproto.ControlConnection connection, String merge, String path) {
+        /** 授权仅属于原连接、合并事务和当前组对象。脱离原组即撤销，重新加入也不能恢复旧授权。 */
+        boolean permit(ControlConnection connection, String merge) {
             synchronized (lock) {
                 Tail tail = pending.get(connection);
                 if (tail == null || !tail.merge().toString().equals(merge)) return false;
@@ -70,14 +85,42 @@ public final class GroupTable {
                     pending.remove(connection);
                     return false;
                 }
-                return path == null || (tail.written().size() < 4096
-                        && tail.written().add(path.toLowerCase(java.util.Locale.ROOT)));
+                return true;
             }
         }
 
-        void finish(imsng.player_to_player.netproto.ControlConnection connection, String merge) {
+        /**
+         * 文件写入已由快照管理器串行化。只在写入成功或发生确定冲突后消费路径权限。
+         * ACK 丢失后的相同请求返回原回执，绝不再次执行写入或删除，避免覆盖接管者后来的修改。
+         * 文件摘要和磁盘操作均在锁外完成，不能把主线程的组表访问堵在文件上传上。
+         */
+        String apply(ControlConnection connection, String merge, String path, String signature,
+                     java.util.function.Supplier<String> write) {
+            String key = Sha256.hex(path.toLowerCase(java.util.Locale.ROOT));
+            Tail tail;
             synchronized (lock) {
-                if (permit(connection, merge, null)) pending.remove(connection);
+                if (!permit(connection, merge)) return "not_primary";
+                tail = pending.get(connection);
+                Receipt prior = tail.receipts().get(key);
+                if (prior != null) return prior.signature().equals(signature) ? prior.result() : "not_primary";
+                if (tail.receipts().size() >= MAX_RECEIPTS) return "tail_limit";
+            }
+            String status = write.get();
+            if ("applied".equals(status) || "unchanged".equals(status) || "conflict".equals(status)) {
+                synchronized (lock) {
+                    tail.receipts().put(key, new Receipt(signature, "applied".equals(status) ? "unchanged" : status));
+                }
+            }
+            return status;
+        }
+
+        private void invalidate(UUID client) {
+            pending.keySet().removeIf(connection -> connection != null && client.equals(connection.peerId()));
+        }
+
+        void finish(ControlConnection connection, String merge) {
+            synchronized (lock) {
+                if (permit(connection, merge)) pending.remove(connection);
             }
         }
     }
@@ -143,6 +186,7 @@ public final class GroupTable {
 
     /** 锁内清理实现（见 {@link #removeClient}）。 */
     private UUID removeClientLocked(UUID clientId) {
+        environmentTails.invalidate(clientId);
         UUID groupId = memberToGroup.remove(clientId);
         if (groupId == null) {
             return null;
@@ -295,6 +339,7 @@ public final class GroupTable {
                 return null;
             }
             info.members().removeAll(departing);
+            departing.forEach(environmentTails::invalidate);
             GroupInfo fresh = new GroupInfo(newPrimary, newPrimary,
                     ConcurrentHashMap.newKeySet());
             fresh.members().addAll(departing);

@@ -56,8 +56,9 @@ public final class EnvSyncServerHandlers {
      */
     public static void register(HandlerRegistry reg, EnvironmentSnapshotManager snapshots,
                                 GlobalConfig config) {
+        var cache = new EnvironmentManifestPages.Cache();
         reg.on(MessageType.ENV_MANIFEST_REQUEST, (conn, msg) ->
-                handleManifestRequest(conn, msg, snapshots));
+                handleManifestRequest(conn, msg, snapshots, cache));
         reg.on(MessageType.ENV_FILE_REQUEST, (conn, msg) ->
                 handleFileRequest(conn, msg, snapshots, config));
         reg.on(MessageType.MOD_LIST_REQUEST, (conn, msg) ->
@@ -67,7 +68,8 @@ public final class EnvSyncServerHandlers {
     // ------------------------------------------------------------ ENV_MANIFEST
 
     /**
-     * ENV_MANIFEST_REQUEST（json: target, 可选 snapshotId）→ ENV_MANIFEST。
+     * ENV_MANIFEST_REQUEST（json: target, snapshotId, offset）→ ENV_MANIFEST。
+     * 第一页可不指定快照，后续页必须用首个响应的 snapshotId。total 包含末级空目录。
      * <p>
      * 应答字段：
      * <ul>
@@ -79,27 +81,25 @@ public final class EnvSyncServerHandlers {
      * </ul>
      */
     private static void handleManifestRequest(ControlConnection conn, ControlMessage msg,
-                                              EnvironmentSnapshotManager snapshots) {
+                                              EnvironmentSnapshotManager snapshots, EnvironmentManifestPages.Cache cache) {
         // 双角色以及预检后的正式同步必须能读取同一旧版本；不能无视请求 ID 回最新版。
         String requestedId = JsonUtil.getString(msg.json(), "snapshotId", "");
-        EnvironmentSnapshot snapshot = requestedId.isBlank() ? snapshots.current() : snapshots.find(requestedId);
+        EnvironmentSnapshot snapshot = requestedId.isBlank() ? snapshots.currentForDownload() : snapshots.find(requestedId);
         if (snapshot == null) {
             conn.send(error(msg, requestedId.isBlank() ? "env_not_ready" : "snapshot_not_found",
                     requestedId.isBlank() ? "环境清单尚未就绪（扫描中或扫描失败）" : "环境快照不存在或已过期: " + requestedId));
             return;
         }
-        EnvironmentManifest full = snapshot.manifest();
         String targetName = JsonUtil.getString(msg.json(), "target", "");
         ModPrefixResolver.Target target = parseTarget(targetName);
         // 过滤要重建 TreeMap 并重算全局哈希，大清单下非零成本，转 io() 池执行
         ThreadPools.io().execute(() -> {
             try {
-                EnvironmentManifest filtered = filterForTarget(full, target);
-                JsonObject out = new JsonObject();
-                out.addProperty("snapshotId", snapshot.snapshotId());
-                out.addProperty("globalHash", full.globalHash());
-                out.addProperty("filteredHash", filtered.globalHash());
-                out.add("manifest", filtered.toJson());
+                int offset = msg.json().has("offset")
+                        ? msg.json().get("offset").getAsBigDecimal().intValueExact() : 0;
+                if (offset < 0 || (offset > 0 && requestedId.isBlank()))
+                    throw new IOException("后续页必须指定原快照与有效偏移");
+                JsonObject out = cache.get(snapshot, target).page(snapshot.snapshotId(), offset);
                 conn.send(msg.reply(MessageType.ENV_MANIFEST, out, null));
             } catch (Exception e) {
                 LOGGER.warn("处理 ENV_MANIFEST_REQUEST 失败", e);
@@ -113,7 +113,7 @@ public final class EnvSyncServerHandlers {
      * 其余（配置、数据包等非 mod 文件）原样保留。target 缺失/未知时不过滤
      * （入站数据不可信 —— 容忍未知枚举，宁可多发不可漏发）。
      */
-    private static EnvironmentManifest filterForTarget(EnvironmentManifest full,
+    static EnvironmentManifest filterForTarget(EnvironmentManifest full,
                                                        ModPrefixResolver.Target target) {
         if (target == null) {
             return full;
@@ -130,7 +130,8 @@ public final class EnvSyncServerHandlers {
             }
             kept.put(path, e.getValue());
         }
-        return new EnvironmentManifest(kept);
+        if (kept.size() == full.files().size()) return full;
+        return new EnvironmentManifest(kept, full.emptyDirectories());
     }
 
     // ------------------------------------------------------------ ENV_FILE

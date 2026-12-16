@@ -82,6 +82,36 @@ class RuntimeLaunchCommandTest {
     }
 
     @Test
+    void selectsOnlyCompatibleInstallerAmongOlderServerBackups() throws Exception {
+        Path expected = installer("fabric-server-launch.jar", "1.20.4", "0.19.5");
+        installer("older.jar", "1.20.4", "0.15.11");
+        installer("previous.jar", "1.20.4", "0.16.10");
+        assertEquals(expected, selectedLauncher());
+    }
+
+    @Test
+    void exactGameAndMinimumLoaderBeatMisleadingNamesOrNewerIncompatibleVersions() throws Exception {
+        installer("fabric-server-launch.jar", "1.20.5", "0.19.5");
+        installer("old.jar", "1.20.4", "0.19.2");
+        Path expected = installer("official.jar", "1.20.4", "0.19.3");
+        assertEquals(expected, selectedLauncher());
+    }
+
+    @Test
+    void twoCompatibleInstallersRemainAmbiguousRegardlessOfNameOrSortOrder() throws Exception {
+        installer("fabric-server-launch.jar", "1.20.4", "0.19.5");
+        installer("second.jar", "1.20.4", "0.19.10");
+        assertThrows(java.io.IOException.class, this::selectedLauncher);
+    }
+
+    @Test
+    void anUnknownInstallerCannotBeSilentlyDiscarded() throws Exception {
+        installer("fabric-server-launch.jar", "1.20.4", "0.19.5");
+        installer("unknown.jar", "1.20.4", "unknown");
+        assertThrows(java.io.IOException.class, this::selectedLauncher);
+    }
+
+    @Test
     void missingManifestOrCachedLauncherAloneCannotBeUsed() throws Exception {
         try (var jar = new JarOutputStream(Files.newOutputStream(temp.resolve("fabric-server-launch.jar")))) { }
         launcher(".fabric/server/cached.jar", "net.fabricmc.loader.impl.launch.server.FabricServerLauncher");
@@ -96,12 +126,28 @@ class RuntimeLaunchCommandTest {
 
     /** 使用真实 JAR 清单覆盖入口识别，避免纯文本假包掩盖发行环境的问题。 */
     private Path launcher(String filename, String mainClass) throws Exception {
+        return launcher(filename, mainClass, null);
+    }
+
+    private Path installer(String name, String game, String loader) throws Exception {
+        return launcher(name, "net.fabricmc.installer.ServerLauncher",
+                "game-version=" + game + "\nfabric-loader-version=" + loader + "\n");
+    }
+
+    private Path launcher(String filename, String mainClass, String properties) throws Exception {
         Path file = temp.resolve(filename).toAbsolutePath();
         Files.createDirectories(file.getParent());
         Manifest manifest = new Manifest();
         manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
         manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, mainClass);
-        try (var jar = new JarOutputStream(Files.newOutputStream(file), manifest)) { }
+        if (properties != null) manifest.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_TITLE, "FabricInstaller");
+        try (var jar = new JarOutputStream(Files.newOutputStream(file), manifest)) {
+            if (properties != null) {
+                jar.putNextEntry(new java.util.jar.JarEntry("install.properties"));
+                jar.write(properties.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                jar.closeEntry();
+            }
+        }
         return file;
     }
 }

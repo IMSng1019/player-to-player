@@ -85,7 +85,15 @@ class WorkerProcessSmokeTest {
         exerciseWorker(warm, invalidate, false);
     }
 
+    @Test void parkedWorkerWithStaleCustomRootDataMustRestartBeforeTakingOver() throws Exception {
+        exerciseWorker(true, false, false, true);
+    }
+
     private void exerciseWorker(boolean warm, boolean invalidate, boolean isolate) throws Exception {
+        exerciseWorker(warm, invalidate, isolate, false);
+    }
+
+    private void exerciseWorker(boolean warm, boolean invalidate, boolean isolate, boolean customRoot) throws Exception {
         Path environment = temporary.resolve("environment");
         Files.createDirectories(environment.resolve("mods"));
         Files.createDirectories(environment.resolve("config"));
@@ -116,8 +124,15 @@ class WorkerProcessSmokeTest {
         boolean promotion = warm && !invalidate;
         String savedPath = "world/data/worker-fixture.dat";
         byte[] latestBytes = "current-data".getBytes(StandardCharsets.UTF_8);
-        var latest = new EnvironmentManifest(Map.of(savedPath,
-                new EnvironmentManifest.Entry(Sha256.hex(latestBytes), latestBytes.length)));
+        String customPath = "ExampleMod/progress.json";
+        var currentEntry = new EnvironmentManifest.Entry(Sha256.hex(latestBytes), latestBytes.length);
+        var latest = new EnvironmentManifest(customRoot ? Map.of(savedPath, currentEntry, customPath, currentEntry)
+                : Map.of(savedPath, currentEntry));
+        if (customRoot) {
+            Files.createDirectories(environment.resolve("ExampleMod"));
+            Files.writeString(environment.resolve(customPath), "initial-data");
+            Files.writeString(environment.resolve("ExampleMod/removed.json"), "removed");
+        }
         if (promotion) {
             Files.createDirectories(environment.resolve("world/data"));
             Files.writeString(environment.resolve(savedPath), "initial-data");
@@ -129,7 +144,11 @@ class WorkerProcessSmokeTest {
                     assertEquals("saved_data", message.json().get("action").getAsString());
                     var info = new EnvironmentPreflightInfo(1, 0, "world", "world",
                             latest.globalHash(), "a".repeat(64), Map.of());
-                    return CompletableFuture.completedFuture(message.reply(MessageType.ENV_CHANGED, info.toJson(), null));
+                    var descriptor = info.toJson();
+                    var dynamic = new com.google.gson.JsonArray();
+                    if (customRoot) dynamic.add("ExampleMod");
+                    descriptor.add("dynamicPaths", dynamic);
+                    return CompletableFuture.completedFuture(message.reply(MessageType.ENV_CHANGED, descriptor, null));
                 }
                 if (promotion && message.type() == MessageType.ENV_MANIFEST_REQUEST) {
                     assertEquals(latest.globalHash(), message.json().get("snapshotId").getAsString());
@@ -141,7 +160,8 @@ class WorkerProcessSmokeTest {
                 }
                 if (promotion && message.type() == MessageType.ENV_FILE_REQUEST) {
                     var json = message.json().deepCopy();
-                    assertEquals(savedPath, json.get("path").getAsString());
+                    String requested = json.get("path").getAsString();
+                    assertTrue(requested.equals(savedPath) || (customRoot && requested.equals(customPath)));
                     assertEquals(latest.globalHash(), json.get("snapshotId").getAsString());
                     json.addProperty("total", latestBytes.length);
                     json.addProperty("last", true);
@@ -219,6 +239,12 @@ class WorkerProcessSmokeTest {
                 assertArrayEquals(latestBytes, Files.readAllBytes(WorkerProcess.currentSaveDirectory()
                         .resolve("data/worker-fixture.dat")));
                 assertEquals("initial-data", Files.readString(environment.resolve(savedPath)));
+            }
+            if (customRoot) {
+                assertArrayEquals(latestBytes, Files.readAllBytes(WorkerProcess.currentDirectory().resolve(customPath)));
+                assertFalse(Files.exists(WorkerProcess.currentDirectory().resolve("ExampleMod/removed.json")));
+                assertEquals(currentEntry, WorkerProcess.installedManifest().files().get(customPath));
+                assertEquals("initial-data", Files.readString(environment.resolve(customPath)));
             }
             assertTrue(WorkerProcess.isManagedWorld());
             assertTrue(metadataAcks.get() > 0, "子服启动后必须应用快照并完成元数据版本确认");
@@ -349,7 +375,7 @@ class WorkerProcessSmokeTest {
         String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
                 StandardCharsets.ISO_8859_1);
         assertTrue(console.contains("[P2P-DIAG] event=startup mode=worker"));
-        if (invalidate) {
+        if (invalidate || customRoot) {
             assertFalse(console.contains("event=worker_unparked"));
             assertEquals(2, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());
         } else if (warm) {
@@ -404,6 +430,22 @@ class WorkerProcessSmokeTest {
         Path builtMod = Path.of(System.getProperty("p2p.worker.productionMod"));
         assertTrue(Files.isRegularFile(builtMod), "正式冒烟需要本次 remap JAR");
         Files.copy(builtMod, environment.resolve("mods/player_to_player.jar"));
+        // 仅接受单独指定的测试样本，不能把原服务器直接当成可执行样本。保留真实模组文件名。
+        String extras = System.getProperty("p2p.worker.fixture", "");
+        if (!extras.isBlank()) {
+            Path fixture = Path.of(extras).toAbsolutePath().normalize();
+            assertFalse(fixture.equals(source) || fixture.startsWith(source) || source.startsWith(fixture));
+            RuntimeInstallation.requireNoLinks(fixture);
+            try (var paths = Files.walk(fixture)) {
+                for (Path file : paths.toList()) {
+                    RuntimeInstallation.requireNoLinks(file);
+                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                    Path target = environment.resolve(fixture.relativize(file));
+                    Files.createDirectories(target.getParent());
+                    Files.copy(file, target);
+                }
+            }
+        }
     }
 
     /** 不借用本机真实世界：fixture包含1.20.4三维度原版生成器与字段类型。 */
@@ -426,6 +468,24 @@ class WorkerProcessSmokeTest {
             // fabric-gametest-api 的开发数据包不在发行版 Fabric API 中，不能让测试世界依赖它。
             data.getCompound("DataPacks").getList("Enabled", 8)
                     .removeIf(pack -> pack.getAsString().equals("fabric-gametest-api-v1"));
+            // 测试世界无真实中心服替它记录首次加载的内置数据包。依据样本 JAR 的 data 目录
+            // 准备权威清单，不放宽任何生产环境的 DataPacks 差异检查。
+            String fixture = System.getProperty("p2p.worker.fixture", "");
+            if (!fixture.isBlank() && Files.isDirectory(Path.of(fixture, "mods"))) {
+                var enabled = data.getCompound("DataPacks").getList("Enabled", 8);
+                try (var paths = Files.list(Path.of(fixture, "mods"))) {
+                    for (Path mod : paths.sorted().filter(p -> p.toString().endsWith(".jar")).toList()) {
+                        try (var archive = new java.util.jar.JarFile(mod.toFile(), false)) {
+                            if (archive.stream().noneMatch(e -> e.getName().startsWith("data/"))) continue;
+                        }
+                        String id = imsng.player_to_player.env.ClientEnvironmentCompatibility.metadata(mod).id();
+                        enabled.add(net.minecraft.nbt.StringTag.valueOf(id));
+                    }
+                }
+                // Fabric 将模组的内置包按 ID 插在 vanilla 和 fabric 之后。顺序影响资源覆盖，
+                // 必须模拟真实中心生成的顺序，不能为了通过测试将生产校验改成无序比较。
+                enabled.subList(2, enabled.size()).sort(java.util.Comparator.comparing(net.minecraft.nbt.Tag::getAsString));
+            }
         }
         new MetadataLineage(UUID.randomUUID(), UUID.randomUUID()).putInto(data);
         var root = new net.minecraft.nbt.CompoundTag(); root.put("Data", data);

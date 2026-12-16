@@ -161,8 +161,8 @@ public final class EnvSyncClient {
         return CompletableFuture.supplyAsync(() -> {
             try {
                 if (!stillCurrent.getAsBoolean()) throw new java.util.concurrent.CancellationException();
-                var first = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, snapshotId);
-                var second = requestManifest(ModPrefixResolver.Target.SECONDARY_CLIENT, first.snapshotId());
+                var first = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, snapshotId, stillCurrent);
+                var second = requestManifest(ModPrefixResolver.Target.SECONDARY_CLIENT, first.snapshotId(), stillCurrent);
                 PairResult result = new PairResult(first.filteredHash(), second.filteredHash(), first.snapshotId(),
                         first.manifest(), second.manifest());
                 cache.update(stillCurrent, () -> {
@@ -219,9 +219,9 @@ public final class EnvSyncClient {
                     EnvironmentDirectoryTransaction.validateRoot(secondary);
                     EnvironmentDirectoryTransaction.recover(primary, secondary);
                     ManifestSnapshot primarySnapshot = requestManifest(
-                            ModPrefixResolver.Target.PRIMARY_CLIENT, expectedSnapshotId);
+                            ModPrefixResolver.Target.PRIMARY_CLIENT, expectedSnapshotId, stillCurrent);
                     ManifestSnapshot secondarySnapshot = requestManifest(
-                            ModPrefixResolver.Target.SECONDARY_CLIENT, primarySnapshot.snapshotId());
+                            ModPrefixResolver.Target.SECONDARY_CLIENT, primarySnapshot.snapshotId(), stillCurrent);
                     PairResult result = new PairResult(primarySnapshot.filteredHash(), secondarySnapshot.filteredHash(),
                             primarySnapshot.snapshotId(), primarySnapshot.manifest(), secondarySnapshot.manifest());
                     publishPair(primary, secondary, result, result.primaryManifest(), result.secondaryManifest(),
@@ -265,6 +265,9 @@ public final class EnvSyncClient {
 
     /** 先验证旧目录中的对应路径，不能通过暂存下载绕过原有的符号链接拒绝规则。 */
     private static void validateDestination(Path destination, EnvironmentManifest manifest) throws IOException {
+        for (String path : manifest.emptyDirectories()) {
+            EnvironmentDirectoryTransaction.validateManifestPath(destination, path);
+        }
         for (String path : manifest.files().keySet()) {
             EnvironmentDirectoryTransaction.validateManifestPath(destination, path);
         }
@@ -381,6 +384,12 @@ public final class EnvSyncClient {
      * 动态存档须等中心将上一次交接的上传批次发布后，单独取得最新清单，不能改动启动环境。
      */
     public void syncSavedData(Path environment, Path save, String worldPath, BooleanSupplier current) throws IOException {
+        syncWorkerData(environment, save, worldPath, null, null, current);
+    }
+
+    /** 一次响应同时固定存档和自建目录版本，避免两个下载请求跨过一次发布。 */
+    public WorkerData syncWorkerData(Path environment, Path save, String worldPath, EnvironmentManifest frozen,
+                                     Path overlay, BooleanSupplier current) throws IOException {
         JsonObject query = new JsonObject();
         query.addProperty("action", "saved_data");
         EnvironmentDirectoryTransaction.requireCurrent(current);
@@ -389,55 +398,46 @@ public final class EnvSyncClient {
         EnvironmentPreflightInfo info = EnvironmentPreflightInfo.fromJson(reply.json());
         if (!info.ready() || !info.worldPath().equals(EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath)))
             throw new IOException("中心返回的动态存档快照未就绪或世界路径已变化");
-        ManifestSnapshot snapshot = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, info.snapshotId());
-        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, (staging, changed) -> {
+        ManifestSnapshot snapshot = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, info.snapshotId(), current);
+        WorldSavedData.Download download = (staging, changed) -> {
             EnvironmentContentReuse reuse = new EnvironmentContentReuse();
             validateDestination(environment, changed);
             reuse.indexMatching(environment, changed);
             try (var source = new DownloadSource()) {
                 prepare(staging, new ManifestSnapshot(info.snapshotId(), changed.globalHash(), changed), reuse, current, source);
             }
-        });
+        };
+        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, download);
+        if (frozen == null) return null;
+        var allowed = new java.util.ArrayList<String>();
+        if (reply.json().has("dynamicPaths")) {
+            for (var value : reply.json().getAsJsonArray("dynamicPaths")) allowed.add(value.getAsString());
+        }
+        return WorkerData.prepare(frozen, snapshot.manifest(), overlay, worldPath, allowed, current, download);
     }
 
     private ManifestSnapshot requestManifest(ModPrefixResolver.Target target, String expectedSnapshotId)
             throws IOException {
-        JsonObject req = new JsonObject();
-        if (target != null) req.addProperty("target", target.name());
-        if (expectedSnapshotId != null) {
-            if (expectedSnapshotId.isBlank()) throw new IOException("指定的 snapshotId 不能为空");
-            req.addProperty("snapshotId", expectedSnapshotId);
+        return requestManifest(target, expectedSnapshotId, () -> true);
+    }
+
+    private ManifestSnapshot requestManifest(ModPrefixResolver.Target target, String expectedSnapshotId,
+                                             BooleanSupplier current) throws IOException {
+        if (expectedSnapshotId != null && expectedSnapshotId.isBlank())
+            throw new IOException("指定的 snapshotId 不能为空");
+        var reader = new EnvironmentManifestPages.Reader(pathPolicy, expectedSnapshotId);
+        while (true) {
+            EnvironmentDirectoryTransaction.requireCurrent(current);
+            JsonObject req = new JsonObject();
+            if (target != null) req.addProperty("target", target.name());
+            if (reader.snapshotId() != null) req.addProperty("snapshotId", reader.snapshotId());
+            req.addProperty("offset", reader.offset());
+            ControlMessage reply = await(conn.request(ControlMessage.of(MessageType.ENV_MANIFEST_REQUEST, req)), current);
+            requireType(reply, MessageType.ENV_MANIFEST);
+            if (reader.accept(reply.json())) break;
         }
-        ControlMessage reply = await(conn.request(ControlMessage.of(MessageType.ENV_MANIFEST_REQUEST, req)));
-        requireType(reply, MessageType.ENV_MANIFEST);
-        String snapshotId = JsonUtil.getString(reply.json(), "snapshotId", "");
-        if (snapshotId.isBlank() || (expectedSnapshotId != null && !expectedSnapshotId.equals(snapshotId))) {
-            throw new IOException("服务端清单 snapshotId 缺失或与指定版本不一致");
-        }
-        String filteredHash = JsonUtil.getString(reply.json(), "filteredHash", "");
-        if (!reply.json().has("manifest") || !reply.json().get("manifest").isJsonObject()) {
-            throw new IOException("服务端清单格式错误");
-        }
-        JsonObject manifestJson = reply.json().getAsJsonObject("manifest");
-        if (!manifestJson.has("files") || !manifestJson.get("files").isJsonObject()) {
-            throw new IOException("服务端清单缺少 files 对象");
-        }
-        EnvironmentManifest manifest = EnvironmentManifest.fromJson(manifestJson);
-        for (String path : manifest.files().keySet()) {
-            if (!pathPolicy.includes(path)) throw new IOException("环境清单含已排除文件，必须重新获取v9环境快照: " + path);
-        }
-        // 解析器供其他调用方兼容旧数据而允许忽略坏条目；网络同步必须拒绝丢条目以及
-        // 不可信 filteredHash，避免空清单/截断清单被误当作成功并删除已有环境。
-        if (manifest.files().size() != manifestJson.getAsJsonObject("files").size()
-                || !manifest.globalHash().equals(filteredHash)) {
-            throw new IOException("服务端清单 filteredHash 或文件条目校验失败");
-        }
-        for (var entry : manifest.files().values()) {
-            if (!entry.sha256().matches("[0-9a-f]{64}") || entry.size() < 0) {
-                throw new IOException("服务端清单含非法文件摘要或长度");
-            }
-        }
-        return new ManifestSnapshot(snapshotId, filteredHash, manifest);
+        var manifest = reader.finish();
+        return new ManifestSnapshot(reader.snapshotId(), manifest.globalHash(), manifest);
     }
 
 

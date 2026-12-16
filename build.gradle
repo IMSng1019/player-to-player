@@ -91,6 +91,10 @@ if (productionWorkerEnvironment.isPresent()) {
 		}
 		systemProperty 'p2p.worker.smoke', 'true'
 		systemProperty 'p2p.worker.productionEnvironment', file(productionWorkerEnvironment.get()).absolutePath
+		// 只在显式指定时运行管理员另行整理的测试模组，绝不自动加载现场目录的全部内容。
+		if (providers.gradleProperty('p2pWorkerFixture').isPresent()) {
+			systemProperty 'p2p.worker.fixture', file(providers.gradleProperty('p2pWorkerFixture').get()).absolutePath
+		}
 		systemProperty 'p2p.worker.productionMod', tasks.named('remapJar').get().archiveFile.get().asFile.absolutePath
 	}
 } else if (providers.gradleProperty('p2pWorkerSmoke').isPresent()) {
