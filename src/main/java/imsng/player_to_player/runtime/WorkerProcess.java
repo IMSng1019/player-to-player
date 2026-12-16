@@ -77,6 +77,7 @@ public final class WorkerProcess {
         volatile Process process;
         volatile WorkerRuntimeLease lease;
         volatile boolean retired, exiting, closing, cancelled, localExit;
+        volatile UUID retiredMerge;
         volatile int gamePort;
         volatile String expectedRuntimeHash;
         volatile String expectedManifestHash;
@@ -174,6 +175,14 @@ public final class WorkerProcess {
     public static Path currentDirectory() { Session session = current; return session == null ? null : session.workingDirectory; }
     public static Path currentWorldFolder() { Session session = current; return session == null ? null : session.worldFolder; }
     public static Path currentSaveDirectory() { Session session = current; return session == null ? null : session.saveDirectory; }
+    /** 安装路径会复用；只有进程代次才能隔离同一次登录里的多次升主。 */
+    public static UUID currentRuntimeId() { Session session = current; return session == null ? null : session.id; }
+    public static UUID retiredMerge() { Session session = current; return session == null ? null : session.retiredMerge; }
+    public static ControlConnection uploadConnection() {
+        Session session = current;
+        if (session == null || session.localExit) return null;
+        return session.exitRemote == null ? session.remote : session.exitRemote;
+    }
     public static boolean isRunning() { return current != null; }
 
     public static synchronized void prewarm(Path folder, Path environment, String worldPath,
@@ -292,6 +301,13 @@ public final class WorkerProcess {
             session.lineage = metadata.lineage();
             MetadataFiles.prepareSave(environment.resolve(worldPath), session.saveDirectory, metadata,
                     System.currentTimeMillis(), prepared);
+            // 正式登录或接管传入的世界代次已复核。此时持有跨进程目录锁，且预热子服尚未
+            // 打开世界，才能把此次中心发布的模组数据更新到真实存档，避免副端准备时抢写。
+            if (prepared != null) {
+                new imsng.player_to_player.env.EnvSyncClient(remote, NodeContext.get().config(), worldPath)
+                        .syncSavedData(environment, session.saveDirectory, worldPath, () ->
+                                current == session && !session.cancelled && !session.closing && remote.isOpen());
+            }
             applyMetadataProperties(localProperties, metadata);
             // JVM 冷启动期间临时探测的端口可能被其他连接占用。由系统在原版实际
             // bind 时分配并保留端口，通过已认证的本机 IPC 报回真实监听地址。
@@ -759,11 +775,12 @@ public final class WorkerProcess {
     }
 
     /** 合并退休后停止旧进程；已收到COMMIT，关闭旧子服不能触发世界会话拆除。 */
-    public static void stopRetired() throws Exception {
+    public static void stopRetired(UUID merge) throws Exception {
         Session session = requireSession();
         if (!session.retired) throw new IllegalStateException("旧计算进程尚未退休");
         session.rpc.request("stop", null).get();
         session.stopped.get();
+        session.retiredMerge = java.util.Objects.requireNonNull(merge);
         flushStopped(session).get();
         dispose(session);
     }

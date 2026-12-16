@@ -188,7 +188,7 @@ public final class P2PServerService {
         String worldRelativePath = serverRoot.toAbsolutePath().normalize()
                 .relativize(worldRoot.toAbsolutePath().normalize()).toString().replace('\\', '/');
         EnvironmentPreflightServer.install(control, snapshots, worldName, worldRelativePath,
-                EnvironmentPreflightServer.readGameSettings(serverRoot), control::boundPort);
+                EnvironmentPreflightServer.readGameSettings(serverRoot), control::boundPort, groups, config);
         environmentUpdates = EnvironmentUpdateServer.register(control, snapshots, serverRoot,
                 groups, config, worldRelativePath);
         // 区块数据面（Phase 2）：CHUNK_DATA_REQUEST 下发 / CHUNK_DATA_UPLOAD 实时上行；

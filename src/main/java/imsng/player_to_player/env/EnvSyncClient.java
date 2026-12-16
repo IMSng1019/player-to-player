@@ -2,6 +2,8 @@ package imsng.player_to_player.env;
 
 import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
+import imsng.player_to_player.config.ServiceAddress;
+import imsng.player_to_player.netproto.ControlClient;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
@@ -70,13 +72,24 @@ public final class EnvSyncClient {
 
     private final ControlConnection conn;
     private final EnvironmentPathPolicy pathPolicy;
+    private final ServiceAddress environmentRelay;
 
     public EnvSyncClient(ControlConnection conn, GlobalConfig config) {
         this(conn, config, "world");
     }
 
     public EnvSyncClient(ControlConnection conn, GlobalConfig config, String worldPath) {
+        this(conn, worldPath, null);
+    }
+
+    /** 登录与在线预取共用入口。中转端自身回源始终直连，避免循环下载。 */
+    public static EnvSyncClient forWorld(ControlConnection center, GlobalConfig config, EnvironmentPreflightInfo info) {
+        return new EnvSyncClient(center, info.worldPath(), config.envSyncViaRelay ? info.environmentRelay() : null);
+    }
+
+    private EnvSyncClient(ControlConnection conn, String worldPath, ServiceAddress environmentRelay) {
         this.conn = conn;
+        this.environmentRelay = environmentRelay;
         this.pathPolicy = EnvironmentPathPolicy.create(EnvironmentPathPolicy.worldMetadataExclusions(worldPath));
     }
 
@@ -111,9 +124,9 @@ public final class EnvSyncClient {
                         return snapshot.filteredHash();
                     }
                     reuse.indexMatching(destination, snapshot.manifest());
-                    try (EnvironmentDirectoryTransaction transaction = new EnvironmentDirectoryTransaction()) {
+                    try (var transaction = new EnvironmentDirectoryTransaction(); var source = new DownloadSource()) {
                         Path staging = transaction.stage(destination, snapshot.manifest());
-                        prepare(staging, snapshot, reuse, () -> true);
+                        prepare(staging, snapshot, reuse, () -> true, source);
                         transaction.commit();
                     }
                     return snapshot.filteredHash();
@@ -241,11 +254,11 @@ public final class EnvSyncClient {
         }
         reuse.indexMatching(primary, first);
         reuse.indexMatching(secondary, second);
-        try (var transaction = new EnvironmentDirectoryTransaction()) {
+        try (var transaction = new EnvironmentDirectoryTransaction(); var source = new DownloadSource()) {
             Path primaryStage = transaction.stage(primary, first);
             Path secondaryStage = transaction.stage(secondary, second);
-            prepare(primaryStage, new ManifestSnapshot(result.snapshotId(), first.globalHash(), first), reuse, stillCurrent);
-            prepare(secondaryStage, new ManifestSnapshot(result.snapshotId(), second.globalHash(), second), reuse, stillCurrent);
+            prepare(primaryStage, new ManifestSnapshot(result.snapshotId(), first.globalHash(), first), reuse, stillCurrent, source);
+            prepare(secondaryStage, new ManifestSnapshot(result.snapshotId(), second.globalHash(), second), reuse, stillCurrent, source);
             transaction.commit(stillCurrent);
         }
     }
@@ -257,9 +270,52 @@ public final class EnvSyncClient {
         }
     }
 
+    /**
+     * 仅为本轮双角色文件传输建立一条只读连接，缓存全部命中时不拨号。清单必须由中心给出，
+     * 中转不能决定路径或摘要。不能复用 RELAY_REGISTER：会踢掉正在转发游戏流量的同名连接。
+     */
+    private final class DownloadSource implements AutoCloseable {
+        private ControlClient relay;
+        private ControlConnection active;
+
+        ControlConnection open(String snapshotId, BooleanSupplier current) {
+            if (active != null) return active;
+            active = conn;
+            if (environmentRelay == null) return active;
+            EnvironmentDirectoryTransaction.requireCurrent(current);
+            relay = new ControlClient(environmentRelay.host(), environmentRelay.port());
+            try {
+                ControlConnection candidate = relay.connect();
+                EnvironmentDirectoryTransaction.requireCurrent(current);
+                var hello = new JsonObject();
+                hello.addProperty("version", Protocol.VERSION);
+                hello.addProperty("snapshotId", snapshotId);
+                ControlMessage ack = await(candidate.request(ControlMessage.of(MessageType.ENV_PREFLIGHT, hello))
+                        .orTimeout(3, TimeUnit.SECONDS), current);
+                if (ack.type() == MessageType.ENV_PREFLIGHT
+                        && JsonUtil.getInt(ack.json(), "version", -1) == Protocol.VERSION
+                        && JsonUtil.getBoolean(ack.json(), "accepted", false)
+                        && snapshotId.equals(JsonUtil.getString(ack.json(), "snapshotId", ""))) {
+                    active = candidate;
+                    LOGGER.info("环境中转已命中中心指定快照，文件分块将从中转下载");
+                } else close();
+            } catch (IOException failure) {
+                LOGGER.info("环境中转暂不可用，回退中心下载");
+                close();
+            }
+            return active;
+        }
+
+        @Override public void close() {
+            active = conn;
+            if (relay != null) relay.close();
+            relay = null;
+        }
+    }
+
     /** 空暂存目录只装入清单内容；按哈希复用旧目录及另一角色已完成的暂存文件。 */
     private void prepare(Path staging, ManifestSnapshot snapshot, EnvironmentContentReuse reuse,
-                         BooleanSupplier stillCurrent) throws IOException {
+                         BooleanSupplier stillCurrent, DownloadSource source) throws IOException {
         int downloaded = 0;
         int extracted = 0;
         // 清单按路径排序，.fabric/server/ 必然先于 libraries/ 和 versions/。
@@ -276,7 +332,7 @@ public final class EnvSyncClient {
                 boolean exclusive = bundle || entry.size() > SMALL_FILE_BYTES;
                 while (!pending.isEmpty() && (exclusive || pending.size() >= MAX_IN_FLIGHT
                         || pending.stream().anyMatch(active -> active.entry().equals(entry)))) {
-                    finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+                    finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent, source);
                 }
                 if (reuse.copyTo(staging, path, entry)) {
                     reuse.remember(staging, path, entry);
@@ -284,14 +340,15 @@ public final class EnvSyncClient {
                     reuse.remember(staging, path, entry);
                     extracted++;
                 } else {
-                    var first = requestChunk(snapshot.snapshotId(), path, 0, stillCurrent);
-                    pending.addLast(new PendingFile(path, entry, first));
+                    ControlConnection remote = source.open(snapshot.snapshotId(), stillCurrent);
+                    var first = requestChunk(remote, snapshot.snapshotId(), path, 0, stillCurrent);
+                    pending.addLast(new PendingFile(path, entry, remote, first));
                     downloaded++;
-                    if (exclusive) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+                    if (exclusive) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent, source);
                 }
                 if (bundle) bundles.register(staging, path);
             }
-            while (!pending.isEmpty()) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent);
+            while (!pending.isEmpty()) finishFirst(pending, staging, snapshot.snapshotId(), reuse, stillCurrent, source);
         } finally {
             pending.forEach(file -> file.first().cancel(false));
         }
@@ -302,20 +359,45 @@ public final class EnvSyncClient {
                 snapshot.snapshotId(), count, downloaded, count - downloaded - extracted, extracted);
     }
 
-    private record PendingFile(String path, EnvironmentManifest.Entry entry, CompletableFuture<ControlMessage> first) { }
+    private record PendingFile(String path, EnvironmentManifest.Entry entry, ControlConnection remote,
+                               CompletableFuture<ControlMessage> first) { }
 
-    private CompletableFuture<ControlMessage> requestChunk(String snapshotId, String path, long offset,
+    private CompletableFuture<ControlMessage> requestChunk(ControlConnection remote, String snapshotId, String path, long offset,
                                                             BooleanSupplier current) {
         EnvironmentDirectoryTransaction.requireCurrent(current);
         JsonObject req = new JsonObject();
         req.addProperty("snapshotId", snapshotId);
         req.addProperty("path", path);
         req.addProperty("offset", offset);
-        return conn.request(ControlMessage.of(MessageType.ENV_FILE_REQUEST, req));
+        return remote.request(ControlMessage.of(MessageType.ENV_FILE_REQUEST, req));
     }
 
     /** 清单与其版本号绑定，不能在文件下载过程中改用其他清单的 snapshotId。 */
     private record ManifestSnapshot(String snapshotId, String filteredHash, EnvironmentManifest manifest) {
+    }
+
+    /**
+     * 仅在持有计算实例目录锁的启动线程执行。在线组可能仍使用较早的静态模组清单；
+     * 动态存档须等中心将上一次交接的上传批次发布后，单独取得最新清单，不能改动启动环境。
+     */
+    public void syncSavedData(Path environment, Path save, String worldPath, BooleanSupplier current) throws IOException {
+        JsonObject query = new JsonObject();
+        query.addProperty("action", "saved_data");
+        EnvironmentDirectoryTransaction.requireCurrent(current);
+        ControlMessage reply = await(conn.request(ControlMessage.of(MessageType.ENV_CHANGED, query)), current);
+        requireType(reply, MessageType.ENV_CHANGED);
+        EnvironmentPreflightInfo info = EnvironmentPreflightInfo.fromJson(reply.json());
+        if (!info.ready() || !info.worldPath().equals(EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath)))
+            throw new IOException("中心返回的动态存档快照未就绪或世界路径已变化");
+        ManifestSnapshot snapshot = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, info.snapshotId());
+        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, (staging, changed) -> {
+            EnvironmentContentReuse reuse = new EnvironmentContentReuse();
+            validateDestination(environment, changed);
+            reuse.indexMatching(environment, changed);
+            try (var source = new DownloadSource()) {
+                prepare(staging, new ManifestSnapshot(info.snapshotId(), changed.globalHash(), changed), reuse, current, source);
+            }
+        });
     }
 
     private ManifestSnapshot requestManifest(ModPrefixResolver.Target target, String expectedSnapshotId)
@@ -361,21 +443,32 @@ public final class EnvSyncClient {
 
     /** 传输或校验失败时整文件重试一次，第二次逐块请求以兼容中途改变分块大小的服务端。 */
     private void finishFirst(ArrayDeque<PendingFile> pending, Path staging, String snapshotId,
-                             EnvironmentContentReuse reuse, BooleanSupplier current) throws IOException {
+                             EnvironmentContentReuse reuse, BooleanSupplier current, DownloadSource source) throws IOException {
         PendingFile file = pending.getFirst();
-        for (int attempt = 0; ; attempt++) {
+        int failures = 0;
+        while (true) {
+            ControlConnection remote = source.open(snapshotId, current);
             try {
-                var first = attempt == 0 ? file.first() : requestChunk(snapshotId, file.path(), 0, current);
-                int capacity = attempt == 0 ? MAX_IN_FLIGHT - pending.size() + 1 : 1;
-                downloadOne(staging, snapshotId, file.path(), file.entry(), current, first, capacity);
+                // 中转断开时，已排队的其余首块也不能再拼接到中心重试的数据中。
+                boolean useFirst = failures == 0 && remote == file.remote();
+                if (!useFirst) file.first().cancel(false);
+                var first = useFirst ? file.first() : requestChunk(remote, snapshotId, file.path(), 0, current);
+                int capacity = failures == 0 ? MAX_IN_FLIGHT - pending.size() + 1 : 1;
+                downloadOne(staging, snapshotId, file.path(), file.entry(), current, first, capacity, remote);
                 reuse.remember(staging, file.path(), file.entry());
                 pending.removeFirst();
                 return;
-            } catch (SnapshotNotFoundException e) {
-                throw e; // 快照级失败必须重拉清单，不能在旧 ID 上重复文件请求
             } catch (IOException e) {
-                if (attempt >= HASH_RETRY) throw new IOException("环境文件重试后仍下载失败: " + file.path(), e);
-                LOGGER.warn("环境文件下载失败 (第 {} 次): {} — {}", attempt + 1, file.path(), e.getMessage());
+                if (remote != conn) {
+                    // 中转快照缺失、分块失配、哈希不符都只能说明中转不可用。保留已校验的
+                    // 文件，当前文件从零回源。仅中心有权宣布本轮快照已经过期。
+                    LOGGER.warn("环境中转分块传输或核验失败，切换到中心服务器");
+                    source.close();
+                    continue;
+                }
+                if (e instanceof SnapshotNotFoundException) throw e;
+                if (++failures > HASH_RETRY) throw new IOException("环境文件重试后仍下载失败: " + file.path(), e);
+                LOGGER.warn("环境文件下载失败 (第 {} 次): {} — {}", failures, file.path(), e.getMessage());
             }
         }
     }
@@ -387,7 +480,7 @@ public final class EnvSyncClient {
      */
     private void downloadOne(Path envDir, String snapshotId, String path,
                              EnvironmentManifest.Entry entry, BooleanSupplier current,
-                             CompletableFuture<ControlMessage> first, int capacity) throws IOException {
+                             CompletableFuture<ControlMessage> first, int capacity, ControlConnection remote) throws IOException {
         // 清单来自网络（服务端数据也按不可信处理）：防目录穿越，落点必须在环境目录内
         Path dest = EnvironmentContentReuse.resolveDestination(envDir, path);
         Files.createDirectories(dest.getParent());
@@ -396,7 +489,7 @@ public final class EnvSyncClient {
 
         try {
             try (OutputStream out = Files.newOutputStream(tmp)) {
-                transfer(snapshotId, path, entry.size(), out, current, first, capacity);
+                transfer(snapshotId, path, entry.size(), out, current, first, capacity, remote);
             }
 
             // ---- SHA-256 校验后原子就位 ----
@@ -430,7 +523,7 @@ public final class EnvSyncClient {
      * 分块超过预取预算时仅允许单块在途，保留对旧服自定义大分块的支持。
      */
     private void transfer(String snapshotId, String path, long total, OutputStream out, BooleanSupplier current,
-                          CompletableFuture<ControlMessage> first, int capacity) throws IOException {
+                          CompletableFuture<ControlMessage> first, int capacity, ControlConnection remote) throws IOException {
         var chunks = new ArrayDeque<CompletableFuture<ControlMessage>>();
         chunks.add(first);
         long written = 0;
@@ -467,7 +560,7 @@ public final class EnvSyncClient {
                     capacity = Math.min(capacity, prefetchSlots(stride, elapsed));
                 }
                 while (requested < total && chunks.size() < capacity) {
-                    chunks.addLast(requestChunk(snapshotId, path, requested, current));
+                    chunks.addLast(requestChunk(remote, snapshotId, path, requested, current));
                     requested += Math.min(total - requested, stride);
                 }
             }

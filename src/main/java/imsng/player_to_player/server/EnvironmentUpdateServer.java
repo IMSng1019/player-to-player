@@ -4,6 +4,9 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.env.EnvironmentRuntimeIdentity;
+import imsng.player_to_player.env.EnvironmentPathPolicy;
+import imsng.player_to_player.env.EnvironmentUploadBatch;
+import imsng.player_to_player.env.WorldSavedData;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
 import imsng.player_to_player.env.EnvironmentUploadStore;
 import imsng.player_to_player.netproto.*;
@@ -25,59 +28,100 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
 
     private EnvironmentUpdateServer(HandlerRegistry handlers, EnvironmentSnapshotManager snapshots,
                                     Path source, GroupTable groups, GlobalConfig config, String worldPath) {
+        // 与下行清单使用同一份排除规则，不能因为允许整个 config 树又重新放开管理员排除的子树。
+        var policy = EnvironmentPathPolicy.create(config.nonEnvironmentPaths);
         List<String> paths = config.environmentUploadPaths == null ? List.of()
-                : List.copyOf(config.environmentUploadPaths);
-        int maximum = Math.max(1, Math.min(8 * 1024 * 1024, config.environmentUploadMaxBytes));
+                : config.environmentUploadPaths.stream().filter(java.util.Objects::nonNull)
+                    .map(policy::normalize).filter(policy::includes).distinct().toList();
+        int maximum = Math.max(1, Math.min(EnvironmentUploadBatch.MAX_BYTES, config.environmentUploadMaxBytes));
         handlers.on(MessageType.ENV_CHANGED, (connection, request) -> {
-            var info = EnvironmentPreflightServer.currentInfo();
-            if (!closed && info != null) connection.send(request.reply(MessageType.ENV_CHANGED, info.toJson(), null));
+            // 动态数据必须能看到刚收到 ACK 的修改；普通轮询不等待磁盘构建。
+            if ("saved_data".equals(JsonUtil.getString(request.json(), "action", ""))) {
+                snapshots.publishedAfterUpdates().whenComplete((snapshot, failure) -> {
+                    if (failure == null && snapshot != null) sendLatest(connection, request);
+                    else connection.send(request.reply(MessageType.ERROR, new JsonObject(), null));
+                });
+            } else sendLatest(connection, request);
         });
-        handlers.on(MessageType.ENV_UPLOAD, (connection, request) -> ThreadPools.io().execute(() -> {
-            JsonObject reply = new JsonObject();
-            boolean current = HelloHandler.withCurrentSession(connection, () -> {
-                UUID client = connection.peerId();
-                UUID group = groups.groupOf(client);
-                if (closed || group == null || !client.equals(groups.primaryOf(group))) {
-                    reply.addProperty("status", "not_primary");
-                    return true;
-                }
-                if ("policy".equals(JsonUtil.getString(request.json(), "action", ""))) {
-                    JsonArray allowed = new JsonArray();
-                    paths.forEach(allowed::add);
-                    reply.add("allowedPaths", allowed);
-                    reply.addProperty("maxBytes", maximum);
-                    reply.addProperty("status", "policy");
-                    return true;
-                }
-                String path = JsonUtil.getString(request.json(), "path", "");
-                if (request.binary().length > maximum || !EnvironmentRuntimeIdentity.isRuntimePath(path, worldPath)) {
-                    reply.addProperty("status", "forbidden");
-                    return true;
-                }
-                boolean begun = false;
-                boolean changed = false;
+        handlers.on(MessageType.ENV_UPLOAD, (connection, request) -> {
+            UUID client = connection.peerId();
+            // 排队之前捕获这一代组，避免旧写入在同 UUID 再次晋升时变成合法请求。
+            var authority = client == null ? (java.util.function.BooleanSupplier) () -> false
+                    : groups.primaryAuthority(client);
+            ThreadPools.io().execute(() -> {
+                JsonObject reply = new JsonObject();
+                String merge = JsonUtil.getString(request.json(), "mergeId", "");
+                boolean tail = !merge.isEmpty();
+                java.util.function.BooleanSupplier authorized = () -> !closed && (tail
+                        ? groups.environmentTails.permit(connection, merge, null) : authority.getAsBoolean());
+                String action = JsonUtil.getString(request.json(), "action", "");
                 try {
-                    snapshots.beginSourceUpdate();
-                    begun = true;
-                    String result = EnvironmentUploadStore.apply(source, paths, path,
-                            JsonUtil.getString(request.json(), "baseSha256", ""),
-                            JsonUtil.getBoolean(request.json(), "delete", false) ? null : request.binary());
-                    reply.addProperty("status", result);
-                    changed = result.equals("applied");
+                    if (!authorized.getAsBoolean()) {
+                        reply.addProperty("status", "not_primary");
+                    } else if (action.equals("policy") || action.equals("finish")) {
+                        if (!HelloHandler.withCurrentSession(connection, () -> {
+                            if (!authorized.getAsBoolean()) return false;
+                            if (action.equals("finish")) {
+                                groups.environmentTails.finish(connection, merge);
+                                reply.addProperty("status", "finished");
+                            } else {
+                                JsonArray allowed = new JsonArray();
+                                paths.forEach(allowed::add);
+                                reply.add("allowedPaths", allowed);
+                                reply.addProperty("maxBytes", maximum);
+                                reply.addProperty("batch", true);
+                                reply.addProperty("status", "policy");
+                            }
+                            return true;
+                        })) reply.addProperty("status", "stale_session");
+                    } else {
+                        var changes = EnvironmentUploadBatch.decode(request, maximum);
+                        // 等待上一轮构建时不持有 HELLO 会话锁；批内所有变更处理完才允许生成快照。
+                        snapshots.applyFileBatch(changed -> {
+                            JsonArray statuses = new JsonArray();
+                            boolean current = HelloHandler.withCurrentSession(connection, () -> {
+                                for (var file : changes) {
+                                    String path = file.path();
+                                    String status;
+                                    if (!policy.includes(path) || !EnvironmentUploadStore.allowed(path, paths)
+                                            || !(EnvironmentRuntimeIdentity.isRuntimePath(path, worldPath)
+                                            || WorldSavedData.isManaged(path, worldPath))) {
+                                        status = "forbidden";
+                                    } else if (!authorized.getAsBoolean() ||
+                                            (tail && !groups.environmentTails.permit(connection, merge, path))) {
+                                        status = "not_primary";
+                                    } else {
+                                        try {
+                                            status = EnvironmentUploadStore.apply(source, paths, path, file.base(), file.bytes());
+                                            if (status.equals("applied")) changed.add(path);
+                                        } catch (java.io.IOException failure) {
+                                            LOGGER.warn("环境配置更新失败: {}", path, failure);
+                                            status = "failed";
+                                        }
+                                    }
+                                    statuses.add(status);
+                                }
+                                return true;
+                            });
+                            if (!current) reply.addProperty("status", "stale_session");
+                            else if (request.json().has("files")) {
+                                reply.addProperty("status", "batch");
+                                reply.add("results", statuses);
+                            } else reply.add("status", statuses.get(0));
+                        });
+                    }
+                } catch (IllegalArgumentException | ClassCastException invalid) {
+                    reply.addProperty("status", "forbidden");
                 } catch (Exception failure) {
-                    LOGGER.warn("环境配置更新失败: {} ({})", path, failure.toString());
+                    if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                    LOGGER.warn("环境配置提交失败", failure);
                     reply.addProperty("status", "failed");
-                    reply.addProperty("message", "服务端无法提交环境配置，请检查服务端日志。");
-                } finally {
-                    if (begun) snapshots.endSourceUpdate(changed);
                 }
-                return true;
+                connection.send(request.reply(MessageType.ENV_UPLOAD_RESULT, reply, null));
             });
-            if (!current) reply.addProperty("status", "stale_session");
-            connection.send(request.reply(MessageType.ENV_UPLOAD_RESULT, reply, null));
-        }));
+        });
         subscription = snapshots.onPublished(snapshot -> {
-            var info = EnvironmentPreflightServer.currentInfo();
+            var info = EnvironmentPreflightServer.latestInfo();
             if (closed || info == null || !info.ready() || info.runtimeHash().equals(lastRuntimeHash)) return;
             lastRuntimeHash = info.runtimeHash();
             HashSet<UUID> notified = new HashSet<>();
@@ -90,6 +134,11 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                 }
             }
         });
+    }
+
+    private void sendLatest(ControlConnection connection, ControlMessage request) {
+        var info = EnvironmentPreflightServer.latestInfo();
+        if (!closed && info != null) connection.send(request.reply(MessageType.ENV_CHANGED, info.toJson(), null));
     }
 
     public static EnvironmentUpdateServer register(HandlerRegistry handlers, EnvironmentSnapshotManager snapshots,

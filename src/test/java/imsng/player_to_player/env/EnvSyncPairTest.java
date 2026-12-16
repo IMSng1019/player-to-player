@@ -32,6 +32,26 @@ class EnvSyncPairTest {
     Path tempDir;
 
     @Test
+    void workerRefreshesOnlySavedDataFromMostRecentCenterSnapshot() throws Exception {
+        // 模拟主副预检仍绑定旧静态清单，但接管时中心已收到另一组的动态文件。
+        Path cache = tempDir.resolve("primary/environment"), save = tempDir.resolve("active");
+        String path = "world/data/mod.dat";
+        write(cache.resolve(path), "first");
+        write(save.resolve("data/mod.dat"), "first");
+        WorldSavedData.recordInitial(save);
+        var connection = new PairConnection(Map.of(path, "later", "world/data/chunks.dat", "tickets",
+                "config/mod.json", "pending-version", "mods/next.jar", "pending-jar"), Map.of());
+        var client = new EnvSyncClient(connection, new GlobalConfig());
+        client.syncSavedData(cache, save, "world", () -> true);
+        assertEquals(List.of("PRIMARY_CLIENT:" + path), connection.fileRequests);
+        assertEquals(List.of("a".repeat(64)), connection.requestedSnapshots);
+        assertEquals("later", Files.readString(save.resolve("data/mod.dat")));
+        assertEquals("first", Files.readString(cache.resolve(path)));
+        client.syncSavedData(cache, save, "world", () -> true);
+        assertEquals(1, connection.fileRequests.size(), "已确认的未改动文件无需重复下载");
+    }
+
+    @Test
     void unchangedPairAndProxyKeepVerifiedFilesButRepairEqualSizeDamage() throws Exception {
         PairConnection connection = new PairConnection(Map.of("a", "first"), Map.of("b", "second"));
         var client = new EnvSyncClient(connection, new GlobalConfig());
@@ -353,6 +373,7 @@ class EnvSyncPairTest {
         private final List<String> requestedSnapshots = new ArrayList<>();
         private boolean expireSecondaryOnce;
         private boolean secondaryExpired;
+        private boolean savedData;
         private BeforeFile beforeFile = key -> { };
 
         private PairConnection(Map<String, String> primary, Map<String, String> secondary) {
@@ -372,13 +393,21 @@ class EnvSyncPairTest {
         public CompletableFuture<ControlMessage> request(ControlMessage message) {
             try {
                 JsonObject json = new JsonObject();
+                if (message.type() == MessageType.ENV_CHANGED) {
+                    assertEquals("saved_data", message.json().get("action").getAsString());
+                    savedData = true;
+                    var latest = new EnvironmentPreflightInfo(1, 0, "test", "world",
+                            "a".repeat(64), "b".repeat(64), Map.of());
+                    return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_CHANGED, latest.toJson()));
+                }
                 if (message.type() == MessageType.ENV_MANIFEST_REQUEST) {
                     var target = message.json().has("target")
                             ? ModPrefixResolver.Target.valueOf(message.json().get("target").getAsString())
                             : PRIMARY_CLIENT;
                     manifestRequests.add(target);
                     EnvironmentManifest manifest = manifests.get(target);
-                    json.addProperty("snapshotId", secondaryExpired ? "v2" : "v1");
+                    if (savedData) assertEquals("a".repeat(64), message.json().get("snapshotId").getAsString());
+                    json.addProperty("snapshotId", savedData ? "a".repeat(64) : secondaryExpired ? "v2" : "v1");
                     json.addProperty("filteredHash", manifest.globalHash());
                     json.add("manifest", manifest.toJson());
                     return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_MANIFEST, json));

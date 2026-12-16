@@ -4,6 +4,9 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.config.P2PPaths;
 import imsng.player_to_player.core.*;
+import imsng.player_to_player.env.EnvironmentManifest;
+import imsng.player_to_player.env.EnvironmentPreflightInfo;
+import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.metadata.*;
 import net.fabricmc.api.ModInitializer;
@@ -108,9 +111,42 @@ class WorkerProcessSmokeTest {
         MetadataLineage lineage = MetadataLineage.require(metadata.data());
         byte[] metadataBytes = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         AtomicInteger metadataAcks = new AtomicInteger();
+        // 成功预热后实际晋升的用例走正式准备入口，模拟中心还在维持旧版静态环境，
+        // 但另一主端已经交付了更新后的模组数据。子服启动前应只替换动态文件。
+        boolean promotion = warm && !invalidate;
+        String savedPath = "world/data/worker-fixture.dat";
+        byte[] latestBytes = "current-data".getBytes(StandardCharsets.UTF_8);
+        var latest = new EnvironmentManifest(Map.of(savedPath,
+                new EnvironmentManifest.Entry(Sha256.hex(latestBytes), latestBytes.length)));
+        if (promotion) {
+            Files.createDirectories(environment.resolve("world/data"));
+            Files.writeString(environment.resolve(savedPath), "initial-data");
+        }
         ControlConnection remote = new ControlConnection() {
             public void send(ControlMessage message) { }
             public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                if (promotion && message.type() == MessageType.ENV_CHANGED) {
+                    assertEquals("saved_data", message.json().get("action").getAsString());
+                    var info = new EnvironmentPreflightInfo(1, 0, "world", "world",
+                            latest.globalHash(), "a".repeat(64), Map.of());
+                    return CompletableFuture.completedFuture(message.reply(MessageType.ENV_CHANGED, info.toJson(), null));
+                }
+                if (promotion && message.type() == MessageType.ENV_MANIFEST_REQUEST) {
+                    assertEquals(latest.globalHash(), message.json().get("snapshotId").getAsString());
+                    var json = new JsonObject();
+                    json.addProperty("snapshotId", latest.globalHash());
+                    json.addProperty("filteredHash", latest.globalHash());
+                    json.add("manifest", latest.toJson());
+                    return CompletableFuture.completedFuture(message.reply(MessageType.ENV_MANIFEST, json, null));
+                }
+                if (promotion && message.type() == MessageType.ENV_FILE_REQUEST) {
+                    var json = message.json().deepCopy();
+                    assertEquals(savedPath, json.get("path").getAsString());
+                    assertEquals(latest.globalHash(), json.get("snapshotId").getAsString());
+                    json.addProperty("total", latestBytes.length);
+                    json.addProperty("last", true);
+                    return CompletableFuture.completedFuture(message.reply(MessageType.ENV_FILE_DATA, json, latestBytes));
+                }
                 if (message.type() == MessageType.METADATA_SNAPSHOT_REQUEST) {
                     JsonObject header = new JsonObject();
                     lineage.putInto(header);
@@ -170,11 +206,20 @@ class WorkerProcessSmokeTest {
                         "changed-before-activation");
                 context.setClientRole(ClientRole.PRIMARY);
             }
+            if (promotion) {
+                MetadataFiles.prepareSave(environment.resolve("world"), folder.resolve("data/world"),
+                        metadata, System.currentTimeMillis());
+                assertEquals("initial-data", Files.readString(folder.resolve("data").resolve(savedPath)));
+            }
             int port = WorkerProcess.start(folder, environment, "world", folder.resolve("data"),
-                    "world", metadata.worldId(), context.groupId(), remote,
-                    settings,
-                    manifest, manifest.globalHash());
+                    "world", metadata.worldId(), promotion ? lineage : null, context.groupId(), remote,
+                    settings, manifest, manifest.globalHash(), phase -> { });
             assertTrue(port > 0);
+            if (promotion) {
+                assertArrayEquals(latestBytes, Files.readAllBytes(WorkerProcess.currentSaveDirectory()
+                        .resolve("data/worker-fixture.dat")));
+                assertEquals("initial-data", Files.readString(environment.resolve(savedPath)));
+            }
             assertTrue(WorkerProcess.isManagedWorld());
             assertTrue(metadataAcks.get() > 0, "子服启动后必须应用快照并完成元数据版本确认");
             assertEquals(metadata.version(), WorkerProcess.metadataVersion());

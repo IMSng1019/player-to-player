@@ -16,8 +16,6 @@ import imsng.player_to_player.config.P2PPaths;
 import imsng.player_to_player.config.WorldConfig;
 import imsng.player_to_player.core.ClientRole;
 import imsng.player_to_player.core.NodeContext;
-import imsng.player_to_player.env.EnvSyncClient;
-import imsng.player_to_player.env.ModPrefixResolver;
 import imsng.player_to_player.group.ChatRelay;
 import imsng.player_to_player.group.CommandRelayClient;
 import imsng.player_to_player.group.GroupRuntime;
@@ -59,10 +57,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>连接服务端控制端口并 HELLO 握手（version, clientId=玩家 UUID, playerName,
  *       mode, compute（就绪则带上，最多等 20 秒）, nat）；</li>
  *   <li>按 HELLO_ACK 下发的世界名建立 {@code <IP>+<世界名>} 世界文件夹与世界配置；</li>
- *   <li>环境同步：每次加入都对本地环境做真实校验（拉清单→本地扫描→diff→零差异零下载）——
- *       规范"主客户端和副客户端随时可以切换 所以下载环境文件时需要同时下载"，
- *       对 PRIMARY_CLIENT / SECONDARY_CLIENT 两个目标各同步一套；
- *       服务端未就绪或同步失败时带退避重试（见 {@link #syncEnvironmentsWithRetry}）；</li>
+ *   <li>核对登录前已同步的主副角色环境并启动在线更新。独立中转只提供文件块，
+ *       清单和准入版本始终由中心确认（见 {@link EnvironmentPreflightClient}）；</li>
  *   <li>挂接 P2P 撮合处理器（P2P_ENDPOINT_EXCHANGE）并上报算力（COMPUTE_REPORT）。</li>
  * </ol>
  * <p>
@@ -76,12 +72,6 @@ public final class WorldSession {
 
     /** HELLO 前等待算力检测结果的最长时间（秒）；超时则不携带算力信息降级握手。 */
     private static final long COMPUTE_WAIT_SECONDS = 20;
-
-    /** 环境同步失败/服务端未就绪时的重试间隔（秒）。 */
-    private static final long ENV_SYNC_RETRY_SECONDS = 10;
-
-    /** 环境同步最大尝试次数（10 秒一次共约 5 分钟，覆盖服务端启动扫描的合理耗时）。 */
-    private static final int ENV_SYNC_MAX_ATTEMPTS = 30;
 
     /**
      * 会话锁：把 {代数校验 + controlClient 发布} 与 onLeave 的
@@ -572,7 +562,6 @@ public final class WorldSession {
             if (!worldName.equals(preflight.info().worldName()))
                 throw new IOException("服务器世界在预检后发生变化，请重新连接");
             runtimeProperties = preflight.info().worldProperties();
-            String envHash = JsonUtil.getString(ackJson, "envHash", "");
             boolean envReady = JsonUtil.getBoolean(ackJson, "envReady", false);
             LOGGER.info("[P2P-DIAG] event=hello_accepted generation={} client={} server={} env_ready={} external_relay={}",
                     myGeneration, playerId, preflight.info().serverInstanceId(), envReady,
@@ -592,7 +581,7 @@ public final class WorldSession {
             worldConfig.save(paths.worldConfig(worldFolder));
 
             // ---- 4. 挂接 P2P 撮合处理器（服务端可能随时推 P2P_ENDPOINT_EXCHANGE）
-            //         并配置中转端点（打洞失败降级 / 经中转环境同步共用）----
+            //         并配置游戏中转端点（打洞失败降级用，环境下载使用独立只读连接）----
             P2PSessions.register(cc, conn);
             // 合并/分离客户端（Phase 3）：MERGE_PLAN/ABORT/COMMIT 处理器 +
             // 区块拒绝触发面（服务端可能在角色指派后的任意时刻下发合并计划）
@@ -730,103 +719,6 @@ public final class WorldSession {
 
     /** 解析结果：{@code synced=false} 表示回退本地配置，调用方不得预填中转端点。 */
     private record ResolvedPorts(int controlPort, int relayPort, boolean synced) {
-    }
-
-    /**
-     * 环境同步（带重试，io 线程）：主/副两套目录各同步一次（见类 Javadoc 第 4 步）。
-     * <p>
-     * 每轮先尝试经中转端同步（{@link GlobalConfig#envSyncViaRelay} 开启且存在独立
-     * 中转时；规范：中转服务端"同时可以给主客户端和副客户端分发模组文件以及
-     * 配置文件"），失败自动回退直连服务端 —— 可用性不依赖中转。
-     * <p>
-     * 服务端启动初期环境扫描未完成（HELLO_ACK envReady=false，期间 ENV_MANIFEST_REQUEST
-     * 会被服务端以 ERROR 拒绝）或同步中途失败时，每 {@value #ENV_SYNC_RETRY_SECONDS} 秒
-     * 重试一次、至多 {@value #ENV_SYNC_MAX_ATTEMPTS} 次 —— 否则服务端启动初期加入的玩家
-     * 整局都不会同步环境。每轮动手前校验会话代数，玩家离开世界立即停止。
-     *
-     * @return 是否同步成功（false = 放弃/会话过期，调用方不得继续角色流程）
-     */
-    private static boolean syncEnvironmentsWithRetry(ControlConnection conn, GlobalConfig config,
-                                                     P2PPaths paths, Path worldFolder,
-                                                     WorldConfig worldConfig, String envHash,
-                                                     boolean envReadyAtHello, long myGeneration,
-                                                     String relayAddress, int relayPort) {
-        SwitchTelemetry.mark("environment_begin");
-        EnvSyncClient sync = new EnvSyncClient(conn, config, EnvironmentPreflightClient.worldPath());
-        if (!envReadyAtHello) {
-            // HELLO 已声明环境未就绪：首轮请求注定失败，先等一个周期再开始
-            LOGGER.info("服务端环境尚未就绪，{} 秒后开始环境同步", ENV_SYNC_RETRY_SECONDS);
-            if (!sleepRetryInterval()) {
-                return false;
-            }
-        }
-        for (int attempt = 1; attempt <= ENV_SYNC_MAX_ATTEMPTS; attempt++) {
-            // 每轮动手前校验会话代数：玩家已离开世界（或重进触发了新会话）则立即停止
-            if (myGeneration != generation) {
-                LOGGER.info("会话已过期，环境同步停止");
-                return false;
-            }
-            try {
-                // 优先经中转端分发（减轻服务端上行带宽），失败回退直连
-                if (!trySyncViaProxy(config, paths, worldFolder, relayAddress, relayPort)) {
-                    // io 线程上串行两次同步（本方法已在 io 池内，join 安全）
-                    sync.syncPair(paths.environmentDir(worldFolder, ClientRole.PRIMARY),
-                            paths.environmentDir(worldFolder, ClientRole.SECONDARY)).join();
-                }
-                if (myGeneration == generation && !envHash.isEmpty()) {
-                    // lastEnvironmentHash 仅作诊断记录（最近一次同步成功时服务端的 envHash），
-                    // 不再参与"是否跳过同步"的决策（见 openSession 第 5 步说明）
-                    worldConfig.lastEnvironmentHash = envHash;
-                    worldConfig.save(paths.worldConfig(worldFolder));
-                }
-                LOGGER.info("主/副两套环境同步完成（第 {} 次尝试）", attempt);
-                SwitchTelemetry.mark("environment_ready");
-                return true;
-            } catch (Exception e) {
-                LOGGER.warn("环境同步失败（第 {}/{} 次），{} 秒后重试: {}",
-                        attempt, ENV_SYNC_MAX_ATTEMPTS, ENV_SYNC_RETRY_SECONDS, e.toString());
-            }
-            if (attempt < ENV_SYNC_MAX_ATTEMPTS && !sleepRetryInterval()) {
-                return false;
-            }
-        }
-        LOGGER.error("环境同步重试 {} 次后仍未成功，本次会话放弃（重进世界会再次尝试）",
-                ENV_SYNC_MAX_ATTEMPTS);
-        return false;
-    }
-
-    /**
-     * 尝试经中转端同步环境（Phase 2"中转端环境分发"的客户端消费侧；io 线程）。
-     * <p>
-     * 仅当配置开启且 HELLO_ACK 下发了<b>独立</b>中转地址时才尝试（服务端兼任
-     * 中转时其控制端口本就直接提供环境同步，走中转没有意义）。中转端的控制
-     * 服务器要求先 RELAY_REGISTER 登记身份（帧序保证后续 ENV_* 请求已通过鉴权门）。
-     *
-     * @return true = 已经中转完成两套同步；false = 未启用/失败（调用方回退直连）
-     */
-    private static boolean trySyncViaProxy(GlobalConfig config, P2PPaths paths, Path worldFolder,
-                                           String relayAddress, int relayPort) {
-        if (!config.envSyncViaRelay || relayAddress == null || relayAddress.isEmpty()
-                || relayPort <= 0) {
-            return false;
-        }
-        ControlClient pc = new ControlClient(relayAddress, relayPort);
-        try {
-            ControlConnection conn = pc.connect();
-            JsonObject reg = new JsonObject();
-            reg.addProperty("clientId", NodeContext.get().clientId().toString());
-            conn.send(ControlMessage.of(MessageType.RELAY_REGISTER, reg));
-            EnvSyncClient sync = new EnvSyncClient(conn, config, EnvironmentPreflightClient.worldPath());
-            sync.syncPair(paths.environmentDir(worldFolder, ClientRole.PRIMARY),
-                    paths.environmentDir(worldFolder, ClientRole.SECONDARY)).join();
-            LOGGER.info("环境同步经中转端 {}:{} 完成", relayAddress, relayPort);
-            return true;
-        } catch (Exception e) {
-            LOGGER.warn("经中转端环境同步失败，回退直连服务端: {}", e.toString());
-            return false;
-        } finally {
-            pc.close(); // 环境同步是一次性拉取，不留常驻中转连接
-        }
     }
 
     // ------------------------------------------------------ 角色申请与世界切换
@@ -1189,17 +1081,6 @@ public final class WorldSession {
             } catch (InterruptedException ignored) {
                 // 清除中断并继续等满退避时间；退出事务只有服务端 committed 才结束。
             }
-        }
-    }
-
-    /** 退避等待一个重试周期；线程被中断时恢复中断标志并返回 false（调用方随即退出）。 */
-    private static boolean sleepRetryInterval() {
-        try {
-            Thread.sleep(TimeUnit.SECONDS.toMillis(ENV_SYNC_RETRY_SECONDS));
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
         }
     }
 

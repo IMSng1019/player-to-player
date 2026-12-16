@@ -237,7 +237,7 @@ public final class EnvironmentPreflightClient {
             Path worldFolder = context.paths().worldFolder(active.key, info.worldName()).toAbsolutePath().normalize();
             Path primary = context.paths().environmentDir(worldFolder, ClientRole.PRIMARY);
             Path secondary = context.paths().environmentDir(worldFolder, ClientRole.SECONDARY);
-            EnvSyncClient.PairResult pair = new EnvSyncClient(connection, context.config(), info.worldPath())
+            EnvSyncClient.PairResult pair = EnvSyncClient.forWorld(connection, context.config(), info)
                     .syncWorld(worldFolder, info.snapshotId(), false,
                             () -> STATE.current(active.epoch) && request == active).join();
             if (!STATE.current(active.epoch)) return;

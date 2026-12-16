@@ -135,7 +135,9 @@
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。
 - `chunkClaimRetrySeconds`：区块申请被其他组占用后的重试间隔。
-- `nonEnvironmentPaths`：相对于服务端根目录的额外非环境文件路径。
+- `nonEnvironmentPaths` 同时限制下发和回传，路径相对于服务端根目录。
+- `environmentUploadPaths` 默认仅允许主端回传 `config`。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
+- `envSyncViaRelay` 默认关闭。客户端开启后，登录和在线预取优先从独立中转下载文件，中心提供清单并负责回源。
 - `suspendWorldTick` 控制物理服的世界挂起策略。全局元数据服务启用时仍会阻止与组端重复演算，无人独占接管期间允许原版区块模拟。
 - `disableSpawnChunks`：是否禁用出生点常加载区块，默认开启。
 - `mysql`：可选注册表后端。模组不捆绑 JDBC 驱动，需要服务端环境自行提供 MySQL Connector/J。

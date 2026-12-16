@@ -54,8 +54,7 @@ public final class RelayCore {
     /**
      * 额外处理器挂接钩子（start 前设置，Phase 2 中转端环境分发用）：
      * 中转端把 EnvSyncServerHandlers 挂到同一个 ControlServer 上 ——
-     * 客户端经 RELAY_REGISTER 登记身份（过未鉴权白名单门）后即可在
-     * 同一连接上发起 ENV_MANIFEST_REQUEST / ENV_FILE_REQUEST。
+     * 客户端以 ENV_PREFLIGHT 建立独立只读连接，不能取代转发游戏的登记连接。
      */
     private volatile java.util.function.Consumer<ControlServer> extraHandlers;
 

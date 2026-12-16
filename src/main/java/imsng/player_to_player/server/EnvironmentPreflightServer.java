@@ -9,7 +9,7 @@ import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.util.JsonUtil;
-import imsng.player_to_player.util.Sha256;
+import imsng.player_to_player.config.GlobalConfig;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerLoginNetworking;
@@ -42,11 +42,18 @@ public final class EnvironmentPreflightServer {
     private final IntSupplier controlPort;
     /** 同一主机的同名世界也必须区分；登录查询与控制握手绑定同一个服务实例。 */
     private final String serverInstanceId = java.util.UUID.randomUUID().toString();
+    private final GroupTable groups;
+    private final GlobalConfig config;
+    /** 仅在组表锁内操作，和 ROLE_REQUEST 选择版本、发布首个组共用一个事务。 */
+    private EnvironmentPreflightInfo admitted;
     private volatile EnvironmentSnapshot cachedSnapshot;
     private volatile String cachedRuntimeHash = "";
 
     private EnvironmentPreflightServer(EnvironmentSnapshotManager snapshots, String worldName,
-                                       String worldPath, Map<String, String> properties, IntSupplier controlPort) {
+                                       String worldPath, Map<String, String> properties, IntSupplier controlPort,
+                                       GroupTable groups, GlobalConfig config) {
+        this.groups = groups;
+        this.config = config;
         this.snapshots = snapshots;
         this.worldName = worldName;
         this.worldPath = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath);
@@ -98,9 +105,9 @@ public final class EnvironmentPreflightServer {
     /** 注册独立只读握手；没有 clientId，更不会进入 ONLINE、玩家表或断线组清理。 */
     public static void install(HandlerRegistry handlers, EnvironmentSnapshotManager snapshots,
                                String worldName, String worldPath, Map<String, String> properties,
-                               IntSupplier controlPort) {
+                               IntSupplier controlPort, GroupTable groups, GlobalConfig config) {
         EnvironmentPreflightServer service = new EnvironmentPreflightServer(
-                snapshots, worldName, worldPath, properties, controlPort);
+                snapshots, worldName, worldPath, properties, controlPort, groups, config);
         published = service;
         handlers.on(MessageType.ENV_PREFLIGHT, (connection, request) -> {
             if (connection.peerId() != null) {
@@ -112,17 +119,43 @@ public final class EnvironmentPreflightServer {
                 return;
             }
             connection.restrictToEnvironment();
-            EnvironmentPreflightInfo info = service.info();
+            // 中转同时缓存可加入版本和候选版本。标记只允许读取最新环境，不能授予新版本入组权。
+            EnvironmentPreflightInfo info = JsonUtil.getBoolean(request.json(), "latestEnvironment", false)
+                    ? service.latest() : service.forLogin();
             connection.send(request.reply(MessageType.ENV_PREFLIGHT, info.toJson(), null));
         });
     }
 
     public static EnvironmentPreflightInfo currentInfo() {
         EnvironmentPreflightServer service = published;
-        return service == null || service.controlPort.getAsInt() < 1 ? null : service.info();
+        return service == null || service.controlPort.getAsInt() < 1 ? null : service.forLogin();
     }
 
-    private synchronized EnvironmentPreflightInfo info() {
+    /** 在线通知与预取始终看最新发布版本，不能被当前组持有的登录版本挡住。 */
+    public static EnvironmentPreflightInfo latestInfo() {
+        EnvironmentPreflightServer service = published;
+        return service == null || service.controlPort.getAsInt() < 1 ? null : service.latest();
+    }
+
+    /**
+     * 登录查询、只读下载和角色指派始终给出同一可加入版本。首组指派在组表写锁内重读本方法，
+     * 因此发布新快照、首组并发登录、合并/分离中途的组表变动均不能令跨版本组共存。
+     * 最后一组离开后，下一次查询即可选用最新快照。整个服只需额外保护一份静态清单。
+     */
+    private EnvironmentPreflightInfo forLogin() {
+        return groups.withMutationLock(() -> {
+            if (admitted != null && groups.hasGroups()) return admitted;
+            EnvironmentPreflightInfo candidate = latest();
+            if (candidate.ready() && (admitted == null || !admitted.snapshotId().equals(candidate.snapshotId()))) {
+                if (!snapshots.pinForAdmission(candidate.snapshotId()))
+                    throw new IllegalStateException("登录环境快照已失效");
+                admitted = candidate;
+            }
+            return candidate;
+        });
+    }
+
+    private synchronized EnvironmentPreflightInfo latest() {
         EnvironmentSnapshot snapshot = snapshots.current();
         if (snapshot != cachedSnapshot) {
             cachedRuntimeHash = snapshot == null ? "" : EnvironmentRuntimeIdentity.hash(
@@ -131,10 +164,14 @@ public final class EnvironmentPreflightServer {
         }
         return new EnvironmentPreflightInfo(controlPort.getAsInt(), PortSyncServer.publishedRelayPort(),
                 worldName, worldPath, snapshot == null ? "" : snapshot.snapshotId(), cachedRuntimeHash,
-                worldProperties, serverInstanceId);
+                worldProperties, serverInstanceId).withEnvironmentRelay(config.relayServerAddress, config.relayPort);
     }
 
-    public static void clear() { published = null; }
+    public static void clear() {
+        EnvironmentPreflightServer service = published;
+        published = null;
+        if (service != null) service.snapshots.pinForAdmission(null);
+    }
     private static JsonObject error(String reason) {
         JsonObject json = new JsonObject();
         json.addProperty("message", reason);

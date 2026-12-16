@@ -1,0 +1,163 @@
+package imsng.player_to_player.env;
+
+import imsng.player_to_player.env.EnvironmentManifest.Entry;
+import imsng.player_to_player.util.Sha256;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorldSavedDataTest {
+    @TempDir Path save;
+    private static final String WORLD = "saves/custom";
+    private static final String FILE = WORLD + "/data/mod.dat";
+
+    @Test void newLocalFileWithNoCenterCopySurvivesRepeatedPromotion() throws Exception {
+        // 未明确授权 data/ 上传时，模组只在本机新建的文件不会有中心记录。
+        // 即使其他受管文件反复更新，也不能移动或丢弃本机独有的数据。
+        update(Map.of(FILE, "first"));
+        write(save.resolve("data/extension/local.dat"), "local");
+        update(Map.of(FILE, "second"));
+        update(Map.of());
+        update(Map.of());
+        assertEquals("local", read("data/extension/local.dat"));
+        assertFalse(Files.exists(save.resolve(WorldSavedData.CONFLICTS)));
+        assertTrue(WorldSavedData.startupFiles(save, WORLD).isEmpty());
+    }
+
+    @Test void updatesAndDeletesKnownFilesWithoutReplacingVanillaOrUnknownState() throws Exception {
+        write(save.resolve("data/mod.dat"), "old");
+        write(save.resolve("data/mod/removed.dat"), "gone");
+        write(save.resolve("data/chunks.dat"), "vanilla");
+        WorldSavedData.recordInitial(save);
+        write(save.resolve("data/private.dat"), "local-only");
+        update(Map.of(FILE, "new", WORLD + "/data/chunks.dat", "remote", "config/other.json", "not-installed"));
+        assertEquals("new", read("data/mod.dat"));
+        assertFalse(Files.exists(save.resolve("data/mod/removed.dat")));
+        assertEquals("vanilla", read("data/chunks.dat"));
+        assertEquals("local-only", read("data/private.dat"));
+        assertEquals(Map.of(FILE, entry("new")), WorldSavedData.startupFiles(save, WORLD));
+        assertFalse(Files.exists(save.resolve(WorldSavedData.CONFLICTS)));
+    }
+
+    @Test void unconfirmedChangesSurviveRestartAndDivergenceHasARecoverableCopy() throws Exception {
+        update(Map.of(FILE, "base"));
+        write(save.resolve("data/mod.dat"), "pending");
+        update(Map.of(FILE, "base"));
+        assertEquals("pending", read("data/mod.dat"));
+        assertEquals(entry("base"), WorldSavedData.startupFiles(save, WORLD).get(FILE));
+        update(Map.of(FILE, "other-group"));
+        assertEquals("other-group", read("data/mod.dat"));
+        assertEquals("pending", preserved("pending"));
+        write(save.resolve("data/mod.dat"), "edited");
+        update(Map.of());
+        assertFalse(Files.exists(save.resolve("data/mod.dat")));
+        assertEquals("edited", preserved("edited"));
+        assertTrue(WorldSavedData.startupFiles(save, WORLD).isEmpty());
+    }
+
+    @Test void legacySaveWithoutIndexPreservesLocalCopyAndRepairsMissingCache() throws Exception {
+        write(save.resolve("data/mod.dat"), "legacy");
+        update(Map.of(FILE, "authority"));
+        assertEquals("legacy", preserved("legacy"));
+        assertEquals("authority", read("data/mod.dat"));
+        Files.delete(save.resolve("data/mod.dat"));
+        update(Map.of(FILE, "authority"));
+        assertEquals("authority", read("data/mod.dat"));
+    }
+
+    @Test void acknowledgesOnlyConfirmedBytesEvenIfAnotherSaveRacedTheReply() throws Exception {
+        update(Map.of(FILE, "base"));
+        write(save.resolve("data/mod.dat"), "second");
+        WorldSavedData.acknowledge(save, WORLD, FILE, entry("first"));
+        update(Map.of(FILE, "first"));
+        assertEquals("second", read("data/mod.dat"));
+        assertEquals(entry("first"), WorldSavedData.startupFiles(save, WORLD).get(FILE));
+        WorldSavedData.acknowledge(save, WORLD, FILE, null);
+        assertTrue(WorldSavedData.startupFiles(save, WORLD).isEmpty());
+    }
+
+    @Test void partialDownloadAndCorruptIndexCannotDeleteData() throws Exception {
+        update(Map.of(FILE, "base"));
+        assertThrows(IOException.class, () -> WorldSavedData.refresh(save, WORLD,
+                manifest(Map.of(WORLD + "/data/new.dat", "value")), () -> true, (staging, changed) -> { }));
+        assertEquals("base", read("data/mod.dat"));
+        write(save.resolve(WorldSavedData.INDEX), "{");
+        assertThrows(IOException.class, () -> update(Map.of()));
+        assertEquals("base", read("data/mod.dat"));
+    }
+
+    @Test void cancelledPartialInstallCanReturnToOriginalVersion() throws Exception {
+        String other = WORLD + "/data/next.dat";
+        Map<String, String> before = Map.of(FILE, "old", other, "old");
+        update(before);
+        var after = Map.of(FILE, "new", other, "new");
+        // 第一个文件发布之后取消，模拟整个子服启动中断，随后中心回滚。
+        assertThrows(CancellationException.class, () -> WorldSavedData.refresh(save, WORLD,
+                manifest(after), () -> {
+                    try { return read("data/mod.dat").equals("old"); }
+                    catch (IOException e) { throw new AssertionError(e); }
+                }, prepare(after)));
+        assertEquals("new", read("data/mod.dat"));
+        assertThrows(IOException.class, () -> WorldSavedData.startupFiles(save, WORLD));
+        update(before);
+        assertEquals("old", read("data/mod.dat"));
+        assertEquals("old", read("data/next.dat"));
+        assertEquals(manifest(before).files(), WorldSavedData.startupFiles(save, WORLD));
+    }
+
+    @Test void uploadClassDoesNotIncludeVanillaOrLocalBookkeeping() {
+        assertTrue(WorldSavedData.isManaged(FILE, WORLD));
+        assertTrue(WorldSavedData.isManaged(WORLD + "/data/mod/nested.dat", WORLD));
+        for (String name : List.of("chunks.dat", "raids.dat", "raids_end.dat", "scoreboard.dat", "random_sequences.dat",
+                "command_storage_test.dat", "idcounts.dat", "MAP_42.DAT", "../mod.dat", "sub//mod.dat",
+                "mod.dat.tmp", "mod.jar", "config.json")) {
+            assertFalse(WorldSavedData.isManaged(WORLD + "/data/" + name, WORLD), name);
+        }
+        assertFalse(WorldSavedData.isManaged("world/data/mod.dat", WORLD));
+        var policy = EnvironmentPathPolicy.create(EnvironmentPathPolicy.worldMetadataExclusions(WORLD));
+        assertFalse(policy.includes(WORLD + "/" + WorldSavedData.INDEX));
+        assertFalse(policy.includes(WORLD + "/" + WorldSavedData.CONFLICTS + "/old.dat"));
+        assertTrue(policy.includes(FILE));
+    }
+
+    private void update(Map<String, String> files) throws IOException {
+        WorldSavedData.refresh(save, WORLD, manifest(files), () -> true, prepare(files));
+    }
+
+    private static WorldSavedData.Download prepare(Map<String, String> files) {
+        return (staging, changes) -> {
+            for (String path : changes.files().keySet()) write(staging.resolve(path), files.get(path));
+        };
+    }
+
+    private static EnvironmentManifest manifest(Map<String, String> files) {
+        Map<String, Entry> entries = new TreeMap<>();
+        files.forEach((path, value) -> entries.put(path, entry(value)));
+        return new EnvironmentManifest(entries);
+    }
+
+    private static Entry entry(String value) {
+        return new Entry(Sha256.hex(value), value.getBytes(StandardCharsets.UTF_8).length);
+    }
+
+    private String read(String relative) throws IOException { return Files.readString(save.resolve(relative)); }
+
+    private String preserved(String value) throws IOException {
+        return read(WorldSavedData.CONFLICTS + "/" + Sha256.hex(value) + "/data/mod.dat");
+    }
+
+    private static void write(Path path, String value) throws IOException {
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, value);
+    }
+}

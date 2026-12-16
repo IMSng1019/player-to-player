@@ -748,6 +748,8 @@ public final class MergeCoordinator {
             return;
         }
         session.state = State.COMMITTED;
+        // 旧主需要在收到 COMMIT、排空玩家后才能停服。绑定计划中的连接，重登不能沿用。
+        groups.environmentTails.open(session.participants.get(session.oldPrimary), merged, session.mergeId);
         cooldowns.remove(pairKey(session.groupA, session.groupB));
         // 仅延长登录排空阶段的互斥，超时释放会话时绝不能回滚已提交的区块归属。
         cancelTimeout(session);

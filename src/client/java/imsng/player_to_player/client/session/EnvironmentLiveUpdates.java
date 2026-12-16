@@ -1,20 +1,15 @@
 package imsng.player_to_player.client.session;
 
-import com.google.gson.JsonObject;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.env.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.runtime.WorkerProcess;
-import imsng.player_to_player.util.JsonUtil;
-import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.util.ThreadPools;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -65,7 +60,7 @@ public final class EnvironmentLiveUpdates {
     private static CompletableFuture<Void> flushSession(Session session, Path runtime) {
         CompletableFuture<Void> done = new CompletableFuture<>();
         ThreadPools.startBlocking("environment-final-upload", () -> {
-            try { session.upload(runtime); done.complete(null); }
+            try { session.upload(runtime, true); done.complete(null); }
             catch (Exception failure) { done.completeExceptionally(failure); }
         });
         return done;
@@ -75,22 +70,19 @@ public final class EnvironmentLiveUpdates {
         final ControlConnection connection;
         final Path folder;
         final EnvironmentPreflightInfo initial;
-        final Map<String, EnvironmentManifest.Entry> baseline;
-        final Map<String, String> blocked = new HashMap<>();
+        final EnvironmentUploads uploads;
         final AtomicBoolean polling = new AtomicBoolean();
         final AtomicBoolean downloading = new AtomicBoolean();
         final AtomicReference<EnvironmentPreflightInfo> desired = new AtomicReference<>();
         volatile String preparedHash = "";
         volatile ScheduledFuture<?> timer;
-        List<String> allowed;
-        int maxBytes;
 
         Session(ControlConnection connection, Path folder, EnvironmentPreflightInfo info,
                 EnvSyncClient.PairResult installed) {
             this.connection = connection;
             this.folder = folder;
             this.initial = info;
-            this.baseline = new TreeMap<>(installed.primaryManifest().files());
+            this.uploads = new EnvironmentUploads(installed.primaryManifest(), info.worldPath(), EnvironmentLiveUpdates::notifyPlayer);
         }
 
         void tick() {
@@ -101,7 +93,7 @@ public final class EnvironmentLiveUpdates {
                     ControlMessage reply = connection.request(ControlMessage.of(MessageType.ENV_CHANGED))
                             .get(20, TimeUnit.SECONDS);
                     if (reply.type() == MessageType.ENV_CHANGED) changed(EnvironmentPreflightInfo.fromJson(reply.json()));
-                    if (active == this && WorkerProcess.isManagedWorld()) upload(WorkerProcess.currentDirectory());
+                    if (active == this && WorkerProcess.isManagedWorld()) upload(WorkerProcess.currentDirectory(), false);
                 } catch (Exception failure) {
                     if (active == this) LOGGER.warn("后台环境检查暂未完成，将在下次检查重试: {}", failure.toString());
                 } finally { polling.set(false); }
@@ -118,12 +110,12 @@ public final class EnvironmentLiveUpdates {
                 try {
                     EnvironmentPreflightInfo next;
                     while (active == this && (next = desired.getAndSet(null)) != null) {
-                        new EnvSyncClient(connection, NodeContext.get().config(), next.worldPath()).syncWorld(
+                        EnvSyncClient.forWorld(connection, NodeContext.get().config(), next).syncWorld(
                                 folder, next.snapshotId(), true,
                                 () -> active == this && connection.isOpen()).join();
                         if (active != this) return;
                         preparedHash = next.runtimeHash();
-                        notifyPlayer("服务器环境更新已下载，重新连接后应用。当前世界继续使用已启动的版本。");
+                        notifyPlayer("已预取服务器环境更新，当前组继续使用原版本。所有旧组退出后，新连接将使用更新版本。");
                     }
                 } catch (Exception failure) {
                     if (active == this) LOGGER.warn("新环境暂存失败，保留正在使用的版本: {}", failure.toString());
@@ -135,70 +127,20 @@ public final class EnvironmentLiveUpdates {
             });
         }
 
-        /** 串行普通轮询与停服收尾，避免同一本地变更被两个任务用不同基础版本提交。 */
-        synchronized void upload(Path runtime) throws Exception {
-            if (!ownsRuntime(runtime) || !connection.isOpen()) return;
-            if (allowed == null) {
-                JsonObject request = new JsonObject();
-                request.addProperty("action", "policy");
-                ControlMessage reply = connection.request(ControlMessage.of(MessageType.ENV_UPLOAD, request))
-                        .get(20, TimeUnit.SECONDS);
-                if (!"policy".equals(JsonUtil.getString(reply.json(), "status", ""))) return;
-                List<String> paths = new ArrayList<>();
-                if (reply.json().has("allowedPaths")) reply.json().getAsJsonArray("allowedPaths")
-                        .forEach(path -> paths.add(path.getAsString()));
-                allowed = List.copyOf(paths);
-                maxBytes = Math.min(8 * 1024 * 1024, JsonUtil.getInt(reply.json(), "maxBytes", 0));
-            }
-            Path root = runtime.toAbsolutePath().normalize();
+        /** 路径相同不代表还是同一子服，取代次并跨越每次网络等待检查。 */
+        void upload(Path runtime, boolean stopped) throws Exception {
+            UUID generation = WorkerProcess.currentRuntimeId();
             Path save = WorkerProcess.currentSaveDirectory();
-            TreeSet<String> candidates = new TreeSet<>();
-            for (String prefix : allowed) {
-                Path start = RuntimeEnvironmentPaths.resolve(root, save, initial.worldPath(), prefix);
-                if (!Files.exists(start)) continue;
-                try (var walk = Files.walk(start)) {
-                    for (Path file : walk.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).toList()) {
-                        candidates.add(RuntimeEnvironmentPaths.manifestPath(root, save, initial.worldPath(), file));
-                    }
-                }
-            }
-            baseline.keySet().stream().filter(path -> EnvironmentUploadStore.allowed(path, allowed)).forEach(candidates::add);
-            for (String path : candidates) {
-                if (!ownsRuntime(runtime) || !connection.isOpen()) return;
-                if (!EnvironmentUploadStore.allowed(path, allowed)
-                        || !EnvironmentRuntimeIdentity.isRuntimePath(path, initial.worldPath())) continue;
-                Path file = RuntimeEnvironmentPaths.resolve(root, save, initial.worldPath(), path);
-                // 只有明确的“不存在”才是删除；权限/磁盘错误不能被 exists=false 吞掉后反传删除。
-                java.nio.file.attribute.BasicFileAttributes attributes = null;
-                try { attributes = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class,
-                        LinkOption.NOFOLLOW_LINKS); }
-                catch (java.nio.file.NoSuchFileException missing) { /* 服务端版本文件在本地被删除。 */ }
-                boolean exists = attributes != null;
-                if (exists && (!attributes.isRegularFile() || attributes.size() > maxBytes)) continue;
-                byte[] bytes = exists ? Files.readAllBytes(file) : null;
-                if (bytes != null && bytes.length > maxBytes) continue;
-                String nextHash = bytes == null ? "" : Sha256.hex(bytes);
-                EnvironmentManifest.Entry base = baseline.get(path);
-                String baseHash = base == null ? "" : base.sha256();
-                if (nextHash.equals(baseHash) || nextHash.equals(blocked.get(path))) continue;
-                JsonObject request = new JsonObject();
-                request.addProperty("path", path);
-                request.addProperty("baseSha256", baseHash);
-                request.addProperty("delete", bytes == null);
-                if (!ownsRuntime(runtime)) return;
-                ControlMessage reply = connection.request(ControlMessage.of(MessageType.ENV_UPLOAD, request, bytes))
-                        .get(20, TimeUnit.SECONDS);
-                String status = JsonUtil.getString(reply.json(), "status", "failed");
-                if (status.equals("applied") || status.equals("unchanged")) {
-                    if (bytes == null) baseline.remove(path);
-                    else baseline.put(path, new EnvironmentManifest.Entry(nextHash, bytes.length));
-                    blocked.remove(path);
-                } else if (status.equals("conflict") || status.equals("forbidden")) {
-                    blocked.put(path, nextHash);
-                    LOGGER.warn("环境配置回传被拒绝，保留本地修改: {} ({})", path, status);
-                    notifyPlayer("环境配置未上传：" + path + "（" + (status.equals("conflict") ? "服务端版本已变化" : "不允许回传") + "）。");
-                }
-            }
+            ControlConnection target = WorkerProcess.uploadConnection();
+            UUID merge = WorkerProcess.retiredMerge();
+            if (generation == null || target == null || !ownsRuntime(runtime)) return;
+            java.util.function.BooleanSupplier sameWorker = () ->
+                    generation.equals(WorkerProcess.currentRuntimeId()) && ownsRuntime(runtime)
+                    && Objects.equals(save, WorkerProcess.currentSaveDirectory());
+            java.util.function.BooleanSupplier canSend = () -> target == WorkerProcess.uploadConnection() && target.isOpen()
+                    && Objects.equals(merge, WorkerProcess.retiredMerge());
+            if (stopped) uploads.flush(target, generation, runtime, save, merge, sameWorker, canSend);
+            else if (merge == null) uploads.poll(target, generation, runtime, save, sameWorker, canSend);
         }
 
         private boolean ownsRuntime(Path runtime) {

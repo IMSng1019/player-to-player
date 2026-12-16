@@ -4,6 +4,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
+import imsng.player_to_player.env.WorldSavedData;
 import imsng.player_to_player.world.WorldIdentity;
 import imsng.player_to_player.world.WorldIdentityMarker;
 import imsng.player_to_player.util.Quarantine;
@@ -22,7 +23,8 @@ public final class MetadataFiles {
     /** 本地计算存档的归属凭证，不写入原版 Data，也不从环境目录继承。 */
     public static final String CACHE_IDENTITY = ".p2p-cache-identity";
     private static final Set<String> LOCAL_ONLY = Set.of("level.dat", "level.dat_old", "session.lock",
-            "playerdata", CACHE_IDENTITY, WorldIdentityMarker.INSTANCE_FILE);
+            "playerdata", CACHE_IDENTITY, WorldIdentityMarker.INSTANCE_FILE,
+            WorldSavedData.INDEX, WorldSavedData.CONFLICTS);
 
     private MetadataFiles() { }
 
@@ -78,6 +80,7 @@ public final class MetadataFiles {
                         }
                     }
                 }
+                WorldSavedData.recordInitial(save);
             }
         }
         // 对扩展字段应用明确声明的启动适配器；玩家与模拟时钟的所有权仍由统一策略守门。

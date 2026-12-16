@@ -18,6 +18,7 @@ import java.util.Locale;
  * 同内容重试视为成功，覆盖提交 ACK 丢失；写入先强制临时文件落盘，再替换目标。
  */
 public final class EnvironmentUploadStore {
+    private static final EnvironmentPathPolicy BUILTIN = EnvironmentPathPolicy.create(List.of());
     private EnvironmentUploadStore() { }
 
     public static synchronized String apply(Path root, List<String> allowedPaths, String path,
@@ -66,7 +67,7 @@ public final class EnvironmentUploadStore {
         for (String segment : path.split("/", -1)) {
             if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) return false;
         }
-        if (!EnvironmentPathPolicy.create(List.of()).includes(path)) return false;
+        if (!BUILTIN.includes(path)) return false;
         String lower = path.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".jar") || lower.endsWith(".class") || lower.endsWith(".exe")
                 || lower.endsWith(".dll") || lower.endsWith(".bat") || lower.endsWith(".cmd")

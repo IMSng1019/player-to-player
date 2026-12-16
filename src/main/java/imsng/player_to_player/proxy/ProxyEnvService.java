@@ -4,7 +4,6 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.config.P2PPaths;
 import imsng.player_to_player.config.ServiceAddress;
-import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.env.EnvSyncClient;
 import imsng.player_to_player.env.EnvSyncServerHandlers;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
@@ -21,8 +20,8 @@ import imsng.player_to_player.util.ThreadPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -32,7 +31,7 @@ import java.util.concurrent.TimeUnit;
  * 工作方式（DESIGN.md 路线图"中转端环境分发"）：
  * <ol>
  *   <li><b>上游同步</b>：按 {@link GlobalConfig#parentServerAddress} 连接上级
- *       服务端控制端口，HELLO（mode=proxy_server）后以<b>全量视图</b>
+ *       服务端控制端口，只读预检后以<b>全量视图</b>
  *       （{@link EnvSyncClient#syncTo} 的 null 目标 —— 中转端要向任意目标端
  *       二次分发，必须持有全量环境）同步到 {@link P2PPaths#proxyEnvDir()}；</li>
  *   <li><b>本地清单</b>：同步完成后扫描缓存目录生成清单（volatile 发布，
@@ -40,7 +39,7 @@ import java.util.concurrent.TimeUnit;
  *       客户端带退避重试）；</li>
  *   <li><b>对外分发</b>：把 {@link EnvSyncServerHandlers} 经
  *       {@link RelayCore#setExtraHandlers} 挂到中转控制端口上 —— 客户端先
- *       RELAY_REGISTER 登记（过未鉴权白名单门）再发 ENV_* 请求，
+ *       ENV_PREFLIGHT 确认指定版本后再发 ENV_FILE_REQUEST，
  *       目标端前缀过滤逻辑与服务端完全同款；</li>
  *   <li><b>定期校验</b>：每 {@link GlobalConfig#proxyEnvResyncMinutes} 分钟
  *       重跑一次同步（EnvSyncClient 本就是"清单→diff→零差异零下载"，
@@ -62,10 +61,12 @@ public final class ProxyEnvService {
     /** 下游分发使用的不可变快照管理器；首次上游同步成功前不启动。 */
     private volatile EnvironmentSnapshotManager snapshots;
     private volatile String worldPath;
+    /** 仅同步线程修改。首次启动后即使首个快照构建失败，也须先关闭监听再重装源目录。 */
+    private boolean managerStarted;
     private volatile java.util.Map<MessageType, imsng.player_to_player.netproto.MessageHandler> environmentHandlers = java.util.Map.of();
 
-    /** 定期重同步任务；stop 时取消。 */
-    private volatile ScheduledFuture<?> resyncTask;
+    private volatile Thread worker;
+    private volatile ControlClient upstream;
 
     private volatile boolean running;
 
@@ -90,6 +91,7 @@ public final class ProxyEnvService {
         // 对外分发面始终读取不可变快照；首次上游同步完成前 current=null，
         // EnvSyncServerHandlers 会明确返回 env_not_ready。
         relay.setExtraHandlers((ControlServer control) -> {
+            control.on(MessageType.ENV_PREFLIGHT, this::handlePreflight);
             for (MessageType type : List.of(MessageType.ENV_MANIFEST_REQUEST, MessageType.ENV_FILE_REQUEST, MessageType.MOD_LIST_REQUEST)) {
                 control.on(type, (connection, request) -> {
                     var handler = environmentHandlers.get(type);
@@ -103,113 +105,138 @@ public final class ProxyEnvService {
             }
         });
 
-        // 上游同步循环：首轮立即，失败退避重试；成功后转定期校验。整条循环在成功前不会
-        // 返回（"直到成功或服务停止"），属长驻阻塞任务 —— 专用线程，不占有界 io 池。
-        ThreadPools.startBlocking("proxy-env-sync", () -> initialSyncLoop(parent));
+        // 一个同步线程串行拉取，完成后才开始计算下一轮的等待时间。整合包下载超过
+        // 重同步周期时不能持续堆积等待同一把锁的线程。
+        worker = ThreadPools.startBlocking("proxy-env-sync", () -> syncLoop(parent));
         return true;
     }
 
-    /** 首次同步循环（io 线程）：直到成功或服务停止。 */
-    private void initialSyncLoop(String parent) {
+    /** 只同意在本地仓库中确实存在的中心快照。没有玩家身份，也不会碰游戏的中转登记表。 */
+    private void handlePreflight(ControlConnection connection, ControlMessage request) {
+        JsonObject reply = new JsonObject();
+        reply.addProperty("version", Protocol.VERSION);
+        String id = JsonUtil.getString(request.json(), "snapshotId", "");
+        var manager = snapshots;
+        boolean available = running && manager != null && connection.peerId() == null
+                && JsonUtil.getInt(request.json(), "version", -1) == Protocol.VERSION
+                && id.length() == 64 && manager.find(id) != null;
+        if (available) {
+            connection.restrictToEnvironment();
+            reply.addProperty("snapshotId", id);
+        }
+        reply.addProperty("accepted", available);
+        connection.send(request.reply(MessageType.ENV_PREFLIGHT, reply, null));
+    }
+
+    private void syncLoop(String parent) {
         while (running) {
-            if (syncFromParent(parent)) {
-                // 定期校验：上游环境更新（服务端重启换清单）自动跟进
-                long minutes = Math.max(1, config.proxyEnvResyncMinutes);
-                // 定期轮次同样走专用线程：syncFromParent 内部 join 的是 io 池上的同步任务
-                // （EnvSyncClient.syncTo），放回 io 池就是"池内任务等池内任务"
-                resyncTask = ThreadPools.scheduler().scheduleWithFixedDelay(
-                        () -> ThreadPools.startBlocking("proxy-env-resync",
-                                () -> syncFromParent(parent)),
-                        minutes, minutes, TimeUnit.MINUTES);
-                return;
-            }
+            boolean ok = syncFromParent(parent);
+            if (!running) break;
             try {
-                Thread.sleep(TimeUnit.SECONDS.toMillis(RETRY_SECONDS));
-            } catch (InterruptedException e) {
+                if (ok) TimeUnit.MINUTES.sleep(Math.max(1, config.proxyEnvResyncMinutes));
+                else TimeUnit.SECONDS.sleep(RETRY_SECONDS);
+            } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                return;
+                break;
             }
         }
     }
 
-    /**
-     * 执行一轮上游同步（io 线程，可阻塞）：连接 → HELLO → 全量 syncTo → 本地扫描发布。
-     * 每轮独立建连、用完即关 —— 中转端与上级服务端之间不保持常驻连接，
-     * 上级重启对中转端无感（下一轮重连即可）。
-     *
-     * @return 是否成功（失败由调用方决定重试节奏）
-     */
-    private synchronized boolean syncFromParent(String parent) {
-        if (!running) {
-            return false;
-        }
+    /** 上游每轮重新握手，先确保登录准入版可用，再缓存在线客户端预取的待发布版。 */
+    private boolean syncFromParent(String parent) {
         var endpoint = ServiceAddress.parse(parent, config.controlPort);
         ControlClient cc = new ControlClient(endpoint.host(), endpoint.port());
-        boolean sourceUpdateBegun = false;
-        boolean publishUpdate = false;
-        EnvironmentSnapshotManager manager = null;
+        upstream = cc;
         try {
-            ControlConnection conn = cc.connect();
-            // v9使用只读预检取得真实worldPath；不能按worldName猜路径，也不必为下载注册玩家身份。
-            JsonObject hello = new JsonObject();
-            hello.addProperty("version", Protocol.VERSION);
-            ControlMessage ack = conn.request(ControlMessage.of(MessageType.ENV_PREFLIGHT, hello))
-                    .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            if (ack.type() != MessageType.ENV_PREFLIGHT || !JsonUtil.getBoolean(ack.json(), "accepted", false)) {
-                LOGGER.warn("上级服务端拒绝握手: {}",
-                        JsonUtil.getString(ack.json(), "reason", "未知原因"));
-                return false;
-            }
-            if (!JsonUtil.getBoolean(ack.json(), "envReady", false)) {
-                LOGGER.info("上级服务端环境清单尚未就绪，稍后重试");
-                return false;
-            }
-            EnvironmentPreflightInfo info = EnvironmentPreflightInfo.fromJson(ack.json());
             if (!running) return false;
-            if (snapshots == null || !info.worldPath().equals(worldPath)) {
+            ControlConnection conn = cc.connect();
+            EnvironmentPreflightInfo admitted = describe(conn, false);
+            if (!running) return false;
+            var manager = snapshots;
+            if (manager == null || !admitted.worldPath().equals(worldPath)) {
                 environmentHandlers = java.util.Map.of();
-                if (snapshots != null) snapshots.stop();
+                if (manager != null) manager.stop();
                 manager = new EnvironmentSnapshotManager(paths.proxyEnvDir(), paths.environmentSnapshotsDir(),
-                        EnvironmentPathPolicy.worldMetadataExclusions(info.worldPath()), config.envSnapshotRetentionMinutes);
+                        EnvironmentPathPolicy.worldMetadataExclusions(admitted.worldPath()), config.envSnapshotRetentionMinutes);
                 snapshots = manager;
-                worldPath = info.worldPath();
+                managerStarted = false;
+                worldPath = admitted.worldPath();
                 java.util.Map<MessageType, imsng.player_to_player.netproto.MessageHandler> handlers = new java.util.HashMap<>();
                 EnvSyncServerHandlers.register(handlers::put, manager, config);
                 environmentHandlers = java.util.Map.copyOf(handlers);
-            } else manager = snapshots;
-            // 全量视图同步（target=null：不过滤，中转端持有整仓）
-            manager.beginSourceUpdate();
-            sourceUpdateBegun = true;
-            new EnvSyncClient(conn, config, info.worldPath()).syncTo(paths.proxyEnvDir(), null, info.snapshotId()).join();
-            // 首轮成功后才启动管理器，避免把空缓存发布成“就绪环境”；后续调用幂等。
-            if (!running) return false;
-            manager.start();
-            if (!running) { manager.stop(); return false; }
-            publishUpdate = true;
-            LOGGER.info("中转端上游环境同步完成，已触发不可变快照发布");
+            }
+            // 两个版本共用一份内容寻址仓库。准入版一旦发布即可固定，后续预取无需
+            // 再把源目录来回切换，旧组运行时长超过保留期也仍能服务新玩家。
+            boolean installed = !manager.pinForAdmission(admitted.snapshotId());
+            if (installed) {
+                mirror(conn, manager, admitted);
+                if (!manager.pinForAdmission(admitted.snapshotId()))
+                    throw new IOException("未找到已同步的准入快照");
+            }
+            EnvironmentPreflightInfo latest = describe(conn, true);
+            if (!admitted.sameServer(latest)) throw new IOException("同步期间上游世界已切换");
+            // 周期校验仍复核磁盘内容，防止仅凭快照记录长期忽略损坏的源目录。
+            if (!installed || !admitted.snapshotId().equals(latest.snapshotId())) mirror(conn, manager, latest);
             return true;
         } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            LOGGER.warn("中转端环境同步失败（{} 秒后重试）: {}", RETRY_SECONDS, e.toString());
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (running) LOGGER.warn("中转端环境同步失败（{} 秒后重试）: {}", RETRY_SECONDS, e.toString());
             return false;
         } finally {
-            if (sourceUpdateBegun) {
-                manager.endSourceUpdate(publishUpdate);
-            }
             cc.close();
+            upstream = null;
         }
     }
 
-    /** 停止服务（幂等）：取消定期任务；清单保留（重启前仍可继续分发旧版本）。 */
+    private static EnvironmentPreflightInfo describe(ControlConnection conn, boolean latest) throws Exception {
+        JsonObject hello = new JsonObject();
+        hello.addProperty("version", Protocol.VERSION);
+        if (latest) hello.addProperty("latestEnvironment", true);
+        ControlMessage ack = conn.request(ControlMessage.of(MessageType.ENV_PREFLIGHT, hello))
+                .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        if (ack.type() != MessageType.ENV_PREFLIGHT || !JsonUtil.getBoolean(ack.json(), "accepted", false))
+            throw new IOException("上级服务端拒绝环境预检");
+        var info = EnvironmentPreflightInfo.fromJson(ack.json());
+        if (!info.ready()) throw new IOException("上级服务端尚未发布环境");
+        return info;
+    }
+
+    /** 必须等异步快照真正发布，才能发起下一次目录替换。首次启动前没有 WatchService，
+     * 直接安装后再启动管理器，避免 start 和 endSourceUpdate 各建一次监听。 */
+    private void mirror(ControlConnection conn, EnvironmentSnapshotManager manager,
+                        EnvironmentPreflightInfo info) throws Exception {
+        if (!running) throw new InterruptedException();
+        boolean started = managerStarted;
+        if (started) manager.beginSourceUpdate();
+        boolean installed = false;
+        try {
+            String hash = new EnvSyncClient(conn, config, info.worldPath())
+                    .syncTo(paths.proxyEnvDir(), null, info.snapshotId()).get();
+            if (!hash.equals(info.snapshotId())) throw new IOException("上游全量环境哈希与快照不匹配");
+            if (!running) throw new InterruptedException();
+            installed = true;
+        } finally {
+            if (started) manager.endSourceUpdate(installed);
+        }
+        if (!started) {
+            manager.start();
+            managerStarted = true;
+            if (!running) { manager.stop(); throw new InterruptedException(); }
+        }
+        var published = manager.publishedAfterUpdates().get(5, TimeUnit.MINUTES);
+        if (published == null || !info.snapshotId().equals(published.snapshotId()))
+            throw new IOException("中转端未能发布上游指定快照");
+        LOGGER.info("中转端上游环境快照已就绪: {}", info.snapshotId());
+    }
+
+    /** 关闭时唤醒周期等待，终止本轮回源；不阻塞游戏停服线程等待网络。 */
     public void stop() {
         running = false;
-        ScheduledFuture<?> task = resyncTask;
-        resyncTask = null;
-        if (task != null) {
-            task.cancel(false);
-        }
+        environmentHandlers = java.util.Map.of();
+        Thread thread = worker;
+        if (thread != null) thread.interrupt();
+        ControlClient cc = upstream;
+        if (cc != null && cc.connection() != null) cc.close();
         EnvironmentSnapshotManager manager = snapshots;
         if (manager != null) manager.stop();
     }

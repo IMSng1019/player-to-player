@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledFuture;
@@ -59,6 +60,15 @@ public final class EnvironmentSnapshotManager {
     private boolean building;
     private boolean maintenanceRunning;
     private int sourceUpdateDepth;
+    /** 配置回传只修改源目录中的个别文件，批次期间保留 WatchService，禁止发布半批内容。 */
+    private boolean writingFiles;
+    /** 防抖窗口在写入中到期时，必须在下一批抢占写权前启动构建。 */
+    private boolean buildDueAfterBatch;
+    /** 同一时刻只有一份静态环境允许新玩家加入。按 ID 保留，周期重建可能替换同 ID 的对象。 */
+    private String admissionSnapshotId;
+    /** 已经开工和等待下一轮开工的读取屏障，按构建合并，不按请求创建后台轮询线程。 */
+    private CompletableFuture<EnvironmentSnapshot> activePublication;
+    private CompletableFuture<EnvironmentSnapshot> nextPublication;
     private ScheduledFuture<?> debounceTask;
     private ScheduledFuture<?> maintenanceTask;
     private WatchService watchService;
@@ -121,6 +131,43 @@ public final class EnvironmentSnapshotManager {
     }
 
     /**
+     * 将允许加入的快照纳入回收保护。选择和过期摘除共用一把锁，保留的是整份清单及其
+     * 引用的所有 Blob。替换时刷新旧版本访问时间，让已经拿到旧票据的在途下载有时间结束。
+     * 未知版本不能撤销现有保护。传 null 只释放保护。
+     */
+    public boolean pinForAdmission(String snapshotId) {
+        synchronized (stateLock) {
+            if (snapshotId != null && !snapshots.containsKey(snapshotId)) return false;
+            if (admissionSnapshotId != null) {
+                EnvironmentSnapshot prior = snapshots.get(admissionSnapshotId);
+                if (prior != null) prior.touch();
+            }
+            admissionSnapshotId = snapshotId;
+            return true;
+        }
+    }
+
+    /**
+     * 换主时等待此前已确认的文件更新进入不可变快照。若更新发生在正在构建的一轮之后，
+     * 必须等下一轮。调用方可给自己的副本设超时，不会取消其他等待者或阻塞 Netty 线程。
+     */
+    public CompletableFuture<EnvironmentSnapshot> publishedAfterUpdates() {
+        synchronized (stateLock) {
+            if (!running) return CompletableFuture.failedFuture(new IOException("环境服务已停止"));
+            if (dirty || writingFiles || (!building && verifyAll)) {
+                // 失败后的首个读取必须重试校验，不能把上一次的磁盘内容当作已确认更新返回。
+                dirty = true;
+                if (nextPublication == null) nextPublication = new CompletableFuture<>();
+                if (!writingFiles && !building && !maintenanceRunning && sourceUpdateDepth == 0
+                        && debounceTask == null) scheduleBuildLocked(debounceMillis);
+                return nextPublication.copy();
+            }
+            if (building) return activePublication.copy();
+            return CompletableFuture.completedFuture(current());
+        }
+    }
+
+    /**
      * 订阅后续发布的不同版本，不补发当前版本；调用方可先订阅再读取 current()。
      * 回调在构建 IO 线程执行，应只排队广播/更新任务；单个监听器异常不影响发布或
      * 其他监听器。关闭订阅后不再接收新一轮发布，已经执行中的回调可能仍会完成。
@@ -168,11 +215,45 @@ public final class EnvironmentSnapshotManager {
             dirty = true;
             changedPaths.addAll(paths);
             verifyAll |= fullVerification;
-            if (building || maintenanceRunning || sourceUpdateDepth > 0) {
+            if (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0) {
                 return;
             }
             // 以首个事件为窗口起点，不因连续新事件无限推迟构建。
             if (debounceTask == null) scheduleBuildLocked(debounceMillis);
+        }
+    }
+
+    /**
+     * 单次客户端配置回传。写入方把真正持久化的清单路径加入传入集合；即使后续文件失败，
+     * 也要在 finally 发布已提交部分。磁盘写入不占状态锁，旧快照仍能正常分块下载。
+     */
+    public void applyFileBatch(Consumer<Set<String>> writer) throws InterruptedException {
+        Set<String> changes = new HashSet<>();
+        synchronized (stateLock) {
+            while (running && (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0)) {
+                stateLock.wait();
+            }
+            if (!running) throw new IllegalStateException("环境服务已停止");
+            writingFiles = true;
+        }
+        try {
+            writer.accept(changes);
+        } finally {
+            synchronized (stateLock) {
+                writingFiles = false;
+                if (running) {
+                    changedPaths.addAll(changes);
+                    dirty |= !changes.isEmpty();
+                    // 以首批为窗口起点，持续回传也不能无限重置防抖计时。
+                    if (buildDueAfterBatch) {
+                        buildDueAfterBatch = false;
+                        beginBuild();
+                    } else if (dirty && debounceTask == null) {
+                        scheduleBuildLocked(debounceMillis);
+                    }
+                }
+                stateLock.notifyAll();
+            }
         }
     }
 
@@ -182,7 +263,7 @@ public final class EnvironmentSnapshotManager {
      */
     public void beginSourceUpdate() throws InterruptedException {
         synchronized (stateLock) {
-            while (running && (building || maintenanceRunning)) {
+            while (running && (building || maintenanceRunning || writingFiles)) {
                 stateLock.wait();
             }
             sourceUpdateDepth++;
@@ -205,6 +286,7 @@ public final class EnvironmentSnapshotManager {
      *                继续提供上一份不可变快照，等待下一次完整同步
      */
     public void endSourceUpdate(boolean publish) {
+        CompletableFuture<EnvironmentSnapshot> abandoned = null;
         synchronized (stateLock) {
             if (sourceUpdateDepth <= 0) {
                 throw new IllegalStateException("endSourceUpdate 调用次数超过 beginSourceUpdate");
@@ -222,20 +304,31 @@ public final class EnvironmentSnapshotManager {
                 verifyAll = true; // 批量替换期间监听已关闭，无法安全定向复用。
                 if (running && publish) {
                     scheduleBuildLocked(0L);
+                } else {
+                    abandoned = nextPublication;
+                    nextPublication = null;
                 }
                 stateLock.notifyAll();
             }
         }
+        if (abandoned != null) abandoned.completeExceptionally(new IOException("环境整批替换未发布"));
     }
 
     /** 停止监听和待执行任务；正在运行的构建结束后会因 running=false 放弃发布。 */
     public void stop() {
         WatchService watcher;
+        CompletableFuture<EnvironmentSnapshot> pending;
+        CompletableFuture<EnvironmentSnapshot> active;
         synchronized (stateLock) {
             if (!running && watchService == null) {
                 return;
             }
             running = false;
+            admissionSnapshotId = null;
+            buildDueAfterBatch = false;
+            pending = nextPublication;
+            active = activePublication;
+            nextPublication = null;
             dirty = false;
             changedPaths.clear();
             if (debounceTask != null) {
@@ -250,6 +343,8 @@ public final class EnvironmentSnapshotManager {
             watchService = null;
             stateLock.notifyAll();
         }
+        if (pending != null) pending.completeExceptionally(new IOException("环境服务已停止"));
+        if (active != null) active.completeExceptionally(new IOException("环境服务已停止"));
         if (watcher != null) {
             try {
                 watcher.close();
@@ -281,21 +376,28 @@ public final class EnvironmentSnapshotManager {
         boolean fullVerification;
         synchronized (stateLock) {
             debounceTask = null;
-            if (!running || building || maintenanceRunning
+            if (running && writingFiles && dirty) buildDueAfterBatch = true;
+            if (!running || building || maintenanceRunning || writingFiles
                     || sourceUpdateDepth > 0 || !dirty) {
                 return;
             }
             dirty = false;
             building = true;
+            activePublication = nextPublication == null ? new CompletableFuture<>() : nextPublication;
+            nextPublication = null;
             changes = Set.copyOf(changedPaths);
             changedPaths.clear();
             fullVerification = verifyAll;
             verifyAll = false;
         }
-        ThreadPools.io().execute(() -> buildOnce(changes, fullVerification));
+        // 客户端上传任务可能在有界 IO 池中等待本轮构建完成，构建不能再排入同一个池。
+        ThreadPools.startBlocking("environment-snapshot", () -> buildOnce(changes, fullVerification));
     }
 
     private void buildOnce(Set<String> changes, boolean fullVerification) {
+        CompletableFuture<EnvironmentSnapshot> publication = activePublication;
+        EnvironmentSnapshot result = null;
+        Exception failure = null;
         try {
             long started = System.nanoTime();
             EnvironmentSnapshot built = store.buildSnapshot(changes, fullVerification);
@@ -303,6 +405,7 @@ public final class EnvironmentSnapshotManager {
                 EnvironmentSnapshot previous = current;
                 snapshots.put(built.snapshotId(), built);
                 current = built;
+                result = built;
                 if (previous == null || !previous.snapshotId().equals(built.snapshotId())) {
                     EnvironmentSnapshotStore.BuildStats stats = store.lastBuildStats();
                     LOGGER.info("环境快照已发布: id={} 文件数={} 复制文件={} 复制字节={} 复用文件={} 耗时={}ms",
@@ -316,6 +419,7 @@ public final class EnvironmentSnapshotManager {
                 }
             }
         } catch (Exception e) {
+            failure = e;
             // 失败时绝不清空 current：已经发布的上一版仍可继续服务正在加入的客户端。
             LOGGER.error("环境快照构建失败，继续保留上一有效版本", e);
             // 已消费的事件不能在失败后丢失；下一次重试/维护扩大校验范围。
@@ -323,11 +427,16 @@ public final class EnvironmentSnapshotManager {
         } finally {
             synchronized (stateLock) {
                 building = false;
+                activePublication = null;
                 stateLock.notifyAll();
                 if (running && dirty) {
                     scheduleBuildLocked(debounceMillis);
                 }
             }
+            // 完成 future 可能同步触发外部回调，必须在状态锁之外且已解除构建门控后执行。
+            if (failure != null) publication.completeExceptionally(failure);
+            else if (result == null) publication.completeExceptionally(new IOException("环境服务已停止"));
+            else publication.complete(result);
         }
     }
 
@@ -338,7 +447,7 @@ public final class EnvironmentSnapshotManager {
             // 校验到期是必须保留的事件：忙碌只推迟执行，不能连续增量构建时永远漏检。
             dirty = true;
             verifyAll = true;
-            if (building || maintenanceRunning || sourceUpdateDepth > 0) {
+            if (building || maintenanceRunning || writingFiles || sourceUpdateDepth > 0) {
                 return;
             }
             maintenanceRunning = true;
@@ -369,7 +478,8 @@ public final class EnvironmentSnapshotManager {
         synchronized (stateLock) {
             EnvironmentSnapshot active = current;
             for (EnvironmentSnapshot snapshot : snapshots.values()) {
-                if (snapshot != active && snapshot.lastAccessMillis() < cutoff) {
+                if (snapshot != active && !snapshot.snapshotId().equals(admissionSnapshotId)
+                        && snapshot.lastAccessMillis() < cutoff) {
                     expired.add(snapshot.snapshotId());
                 }
             }

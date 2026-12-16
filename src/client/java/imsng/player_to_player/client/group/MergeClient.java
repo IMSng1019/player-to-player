@@ -245,7 +245,7 @@ public final class MergeClient {
             // 独立子服不随Minecraft.disconnect停止。先消费编排断开旗标，再明确停掉已
             // 退休的旧写者；整个过程仍保留中心控制连接和预建目标隧道。
             WorldSwitcher.disconnectForSwitch(Minecraft.getInstance()).get();
-            WorkerProcess.stopRetired();
+            WorkerProcess.stopRetired(merge.id);
             NodeContext.get().setGroupId(merge.target);
             NodeContext.get().setClientRole(ClientRole.SECONDARY);
             GroupHost.reset();

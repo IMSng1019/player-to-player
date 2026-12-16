@@ -38,6 +38,50 @@ public final class GroupTable {
     /** 写路径互斥锁。 */
     private final Object lock = new Object();
 
+    /** 仅在已提交合并后给让出方原连接一次有界停服收尾机会，随组表生命周期回收。 */
+    final EnvironmentTails environmentTails = new EnvironmentTails();
+
+    final class EnvironmentTails {
+        private record Tail(GroupInfo group, UUID merge, long opened, Set<String> written) { }
+        private final java.util.Map<imsng.player_to_player.netproto.ControlConnection, Tail> pending =
+                new java.util.WeakHashMap<>();
+
+        void open(imsng.player_to_player.netproto.ControlConnection connection, GroupInfo group, UUID merge) {
+            synchronized (lock) {
+                // mergeGroups 的返回值是通知快照，真正的组实例仍是接管方的原对象。
+                GroupInfo active = groups.get(group.groupId());
+                if (connection == null || active == null || !isFollower(connection.peerId(), active)) return;
+                pending.put(connection, new Tail(active, merge, System.nanoTime(), new java.util.HashSet<>()));
+            }
+        }
+
+        private boolean isFollower(UUID client, GroupInfo group) {
+            return group == groups.get(group.groupId()) && group.groupId().equals(memberToGroup.get(client))
+                    && !client.equals(group.primaryClientId());
+        }
+
+        /** 授权仅属于原连接、合并事务和当前组对象。每条路径最多提交一次，禁止降级后长期写入。 */
+        boolean permit(imsng.player_to_player.netproto.ControlConnection connection, String merge, String path) {
+            synchronized (lock) {
+                Tail tail = pending.get(connection);
+                if (tail == null || !tail.merge().toString().equals(merge)) return false;
+                if (!isFollower(connection.peerId(), tail.group())
+                        || System.nanoTime() - tail.opened() > java.util.concurrent.TimeUnit.MINUTES.toNanos(2)) {
+                    pending.remove(connection);
+                    return false;
+                }
+                return path == null || (tail.written().size() < 4096
+                        && tail.written().add(path.toLowerCase(java.util.Locale.ROOT)));
+            }
+        }
+
+        void finish(imsng.player_to_player.netproto.ControlConnection connection, String merge) {
+            synchronized (lock) {
+                if (permit(connection, merge, null)) pending.remove(connection);
+            }
+        }
+    }
+
     /** 环境准入检查与角色写入共享同一组表事务，避免观察到merge/split的中间空表。 */
     <T> T withMutationLock(java.util.function.Supplier<T> action) {
         synchronized (lock) { return action.get(); }
@@ -272,6 +316,11 @@ public final class GroupTable {
             if (current == null || !current.members().equals(preparedMembers)) return null;
             return splitGroup(groupId, departing, newPrimary);
         }
+    }
+
+    /** 登录预检只需判断是否还有在线组，不要为每次握手拷贝整个主端列表。 */
+    boolean hasGroups() {
+        synchronized (lock) { return !groups.isEmpty(); }
     }
 
     /** 组是否存在。 */

@@ -1,6 +1,7 @@
 package imsng.player_to_player.env;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.config.ServiceAddress;
 import imsng.player_to_player.netproto.Protocol;
 import imsng.player_to_player.util.JsonUtil;
 import java.util.Map;
@@ -9,7 +10,16 @@ import java.util.TreeMap;
 /** 登录查询及只读控制握手共用的环境描述，避免登录端口和控制面各自猜测配置。 */
 public record EnvironmentPreflightInfo(int controlPort, int relayPort, String worldName,
                                        String worldPath, String snapshotId, String runtimeHash,
-                                       Map<String, String> worldProperties, String serverInstanceId) {
+                                       Map<String, String> worldProperties, String serverInstanceId,
+                                       ServiceAddress environmentRelay) {
+    /** 兼容旧端和未指定独立环境中转的服务。relayPort 仍只表示中心本机兼任中转的端口。 */
+    public EnvironmentPreflightInfo(int controlPort, int relayPort, String worldName,
+                                    String worldPath, String snapshotId, String runtimeHash,
+                                    Map<String, String> worldProperties, String serverInstanceId) {
+        this(controlPort, relayPort, worldName, worldPath, snapshotId, runtimeHash, worldProperties,
+                serverInstanceId, null);
+    }
+
     public EnvironmentPreflightInfo(int controlPort, int relayPort, String worldName,
                                     String worldPath, String snapshotId, String runtimeHash,
                                     Map<String, String> worldProperties) {
@@ -20,6 +30,9 @@ public record EnvironmentPreflightInfo(int controlPort, int relayPort, String wo
         if (controlPort < 1 || controlPort > 65535 || relayPort < 0 || relayPort > 65535)
             throw new IllegalArgumentException("预检端口无效");
         worldPath = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath);
+        // 可选端点格式有误时放弃加速，仍可通过中心完成整套校验。
+        if (environmentRelay != null && (environmentRelay.host().isBlank() || environmentRelay.host().length() > 255
+                || environmentRelay.port() < 1 || environmentRelay.port() > 65535)) environmentRelay = null;
         worldProperties = Map.copyOf(worldProperties);
         java.util.UUID.fromString(serverInstanceId);
         if (!snapshotId.isEmpty() && !snapshotId.matches("[0-9a-f]{64}"))
@@ -43,7 +56,14 @@ public record EnvironmentPreflightInfo(int controlPort, int relayPort, String wo
     /** 控制服务经NAT映射后，客户端保存实际连接成功的外部端口供正式会话复用。 */
     public EnvironmentPreflightInfo withControlPort(int actualPort) {
         return new EnvironmentPreflightInfo(actualPort, relayPort, worldName, worldPath,
-                snapshotId, runtimeHash, worldProperties, serverInstanceId);
+                snapshotId, runtimeHash, worldProperties, serverInstanceId, environmentRelay);
+    }
+
+    /** 独立中转与游戏控制端口分别发布，避免把不同主机的端口混在一起。 */
+    public EnvironmentPreflightInfo withEnvironmentRelay(String address, int port) {
+        ServiceAddress relay = address == null || address.isBlank() ? null : ServiceAddress.parse(address, port);
+        return new EnvironmentPreflightInfo(controlPort, relayPort, worldName, worldPath,
+                snapshotId, runtimeHash, worldProperties, serverInstanceId, relay);
     }
 
     public JsonObject toJson() {
@@ -52,6 +72,10 @@ public record EnvironmentPreflightInfo(int controlPort, int relayPort, String wo
         json.addProperty("version", Protocol.VERSION);
         json.addProperty("controlPort", controlPort);
         json.addProperty("relayPort", relayPort);
+        if (environmentRelay != null) {
+            json.addProperty("environmentRelayHost", environmentRelay.host());
+            json.addProperty("environmentRelayPort", environmentRelay.port());
+        }
         json.addProperty("worldName", worldName);
         json.addProperty("worldPath", worldPath);
         json.addProperty("snapshotId", snapshotId);
@@ -77,6 +101,8 @@ public record EnvironmentPreflightInfo(int controlPort, int relayPort, String wo
                 JsonUtil.getInt(json, "relayPort", 0), JsonUtil.getString(json, "worldName", "world"),
                 JsonUtil.getString(json, "worldPath", "world"), JsonUtil.getString(json, "snapshotId", ""),
                 JsonUtil.getString(json, "runtimeHash", ""), properties,
-                JsonUtil.getString(json, "serverInstanceId", ""));
+                JsonUtil.getString(json, "serverInstanceId", ""),
+                new ServiceAddress(JsonUtil.getString(json, "environmentRelayHost", ""),
+                        JsonUtil.getInt(json, "environmentRelayPort", 0)));
     }
 }
