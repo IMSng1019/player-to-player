@@ -29,6 +29,9 @@ public interface ControlConnection {
     /** 对端网络地址（日志与打洞 endpoint 交换用）。 */
     SocketAddress remoteAddress();
 
+    /** 当前控制连接实际选用的本地地址。仅显式允许局域网协商时读取，无本地地址则跳过。 */
+    default SocketAddress localAddress() { return null; }
+
     /**
      * 对端身份（HELLO 握手完成后由握手处理器设置；握手前为 null）。
      * 服务端用它把连接与玩家/组关联起来。

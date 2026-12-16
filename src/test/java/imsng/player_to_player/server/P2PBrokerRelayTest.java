@@ -274,6 +274,96 @@ class P2PBrokerRelayTest {
         }
     }
 
+    @Test
+    void onlyNegotiatedAlternatePortsReachPeersAndLanIsPrivateByDefault(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            for (boolean both : List.of(true, false)) {
+                first.enableCandidates(true);
+                second.enableCandidates(both);
+                String session = first.connect(second);
+                for (var peer : List.of(first, second)) {
+                    var request = peer.prepare(session);
+                    assertEquals(both, request.json().has("extraMapping"));
+                    assertFalse(request.json().has("lan"));
+                    var json = new JsonObject();
+                    json.addProperty("sessionId", session);
+                    json.addProperty("lanIp", "192.168.12.23");
+                    json.addProperty("lanPort", 31001);
+                    json.addProperty("extraPort", peer == first ? 31002 : 31001);
+                    json.add("nat", new NatInfo(NatType.SYMMETRIC, host, 31001, 31001).toJson());
+                    peer.connection.send(request.reply(MessageType.P2P_ENDPOINT_EXCHANGE, json, null));
+                }
+                for (var peer : List.of(first, second)) {
+                    var answer = peer.received.poll(3, TimeUnit.SECONDS);
+                    assertNotNull(answer);
+                    assertEquals(both && peer == second, answer.json().has("extraPort"));
+                    assertFalse(answer.json().has("lanIp") || answer.json().has("lanPort"));
+                    peer.success(session);
+                }
+            }
+        } finally {
+            center.stop();
+        }
+    }
+
+    /** 初次失败后，中转建立必须先完成。重试使用独立编号，两端确认不能创建第二个业务会话。 */
+    @Test
+    void relayUpgradeNeedsBothReadyAndASeparateCoordinatedPunch(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            first.enableSessionEndpoint(true, true);
+            second.enableSessionEndpoint(true, true);
+            String parent = first.connect(second);
+            first.answer(first.prepare(parent), 31001);
+            second.answer(second.prepare(parent), 32001);
+            first.checkEndpoint(parent, 32001);
+            second.checkEndpoint(parent, 31001);
+            first.failure(parent);
+            second.acceptRelay(parent);
+            first.acceptRelay(parent);
+            var left = first.received.poll(7, TimeUnit.SECONDS);
+            assertNotNull(left, "中转就绪后应收到新一轮端点准备请求");
+            var child = left.json().get("sessionId").getAsString();
+            assertNotEquals(parent, child);
+            var right = second.prepare(child);
+            for (var request : List.of(left, right)) {
+                assertEquals(parent, request.json().get("upgradeOf").getAsString());
+                assertTrue(request.json().get("ipv6").getAsBoolean());
+            }
+            first.answer(left, 31002);
+            second.answer(right, 32002);
+            for (var peer : List.of(first, second)) {
+                var exchange = peer.received.poll(3, TimeUnit.SECONDS);
+                assertNotNull(exchange);
+                assertEquals(parent, exchange.json().get("upgradeOf").getAsString());
+                assertEquals(child, exchange.json().get("sessionId").getAsString());
+                assertEquals(peer == first ? 32002 : 31002, exchange.json().get("port").getAsInt());
+                assertFalse(exchange.json().has("relayPreparation"), "升级不得再次建立中转");
+            }
+            assertFalse(first.confirm(parent), "旧轮次迟到的成功不能计入重试");
+            first.success(child);
+            assertTrue(second.confirm(child));
+            assertTrue(first.received.isEmpty() && second.received.isEmpty());
+
+            // 一端不支持时不改变原有的中转下发顺序或发起方回执语义。
+            second.enableSessionEndpoint(true);
+            String mixed = first.connect(second);
+            first.answer(first.prepare(mixed), 31003);
+            second.answer(second.prepare(mixed), 32003);
+            first.checkEndpoint(mixed, 32003);
+            second.checkEndpoint(mixed, 31003);
+            first.failure(mixed);
+            second.acceptRelay(mixed);
+            var legacy = first.received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(legacy);
+            assertFalse(legacy.hasRid());
+            assertFalse(legacy.json().has("relayUpgrade"));
+        } finally {
+            center.stop();
+        }
+    }
+
     private final class Peer implements AutoCloseable {
         final UUID id = UUID.randomUUID();
         final ControlClient client = new ControlClient(host, center.boundPort());
@@ -304,8 +394,23 @@ class P2PBrokerRelayTest {
             enableSessionEndpoint(false);
         }
 
-        void enableSessionEndpoint(boolean ipv6) throws Exception {
+        void enableCandidates(boolean extra) throws Exception {
             var key = new JsonObject();
+            key.addProperty("fingerprint", "a".repeat(64));
+            key.addProperty("sessionEndpoint", true);
+            key.addProperty("lan", true);
+            key.addProperty("extraMapping", extra);
+            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
+        }
+
+        void enableSessionEndpoint(boolean ipv6) throws Exception {
+            enableSessionEndpoint(ipv6, false);
+        }
+
+        void enableSessionEndpoint(boolean ipv6, boolean upgrade) throws Exception {
+            var key = new JsonObject();
+            if (upgrade) key.addProperty("relayUpgrade", true);
             if (ipv6) key.addProperty("ipv6", true);
             key.addProperty("fingerprint", "a".repeat(64));
             key.addProperty("sessionEndpoint", true);
@@ -313,6 +418,18 @@ class P2PBrokerRelayTest {
             key.add("nat", new NatInfo(NatType.SYMMETRIC, host, 30000, 30000).toJson());
             connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
             connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
+        }
+
+        void acceptRelay(String session) throws Exception {
+            var request = received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(request);
+            assertEquals(MessageType.P2P_USE_RELAY, request.type());
+            assertEquals(session, request.json().get("sessionId").getAsString());
+            assertTrue(request.hasRid(), "开启升级后发起方也要确认中转就绪");
+            var ack = new JsonObject();
+            ack.addProperty("sessionId", session);
+            ack.addProperty("ready", true);
+            connection.send(request.reply(MessageType.P2P_USE_RELAY, ack, null));
         }
 
         ControlMessage prepare(String session) throws Exception {
@@ -336,6 +453,7 @@ class P2PBrokerRelayTest {
                 json.addProperty("port6", 32124);
             }
             json.add("sessionId", request.json().get("sessionId"));
+            if (request.json().has("upgradeOf")) json.add("upgradeOf", request.json().get("upgradeOf"));
             json.add("nat", new NatInfo(NatType.SYMMETRIC, port == 0 ? "" : host, port, 32123).toJson());
             connection.send(request.reply(MessageType.P2P_ENDPOINT_EXCHANGE, json, null));
         }

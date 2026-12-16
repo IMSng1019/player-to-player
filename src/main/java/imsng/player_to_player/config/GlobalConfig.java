@@ -61,6 +61,12 @@ public final class GlobalConfig {
     /** 允许按会话探测并交换公网 IPv6。中心或任一客户端关闭时，该撮合只尝试 IPv4。 */
     public boolean p2pIpv6 = true;
 
+    /** 中转已可用时，允许中心安排两次有上限的后台直连探测。任一端关闭即保持原中转。 */
+    public boolean p2pRelayUpgrade = true;
+
+    /** 仅用于受信任的局域网。中心和两端都开启才允许交换控制连接所用的单个私网 IPv4。 */
+    public boolean p2pLan = false;
+
     // ------------------------------------------------------------ 区块与分组
 
     /**

@@ -146,6 +146,7 @@ public final class HolePuncher {
         // 只有本端有可用映射时，对方先发 PUNCH，本端收到后再按实际来源回包。
         var targets = new LinkedHashSet<>(candidates);
         if (!ipv6) targets.removeIf(target -> target.getAddress() instanceof Inet6Address);
+        int maxTargets = targets.size() + 2;
         long nextSendAt = targets.isEmpty() ? TOTAL_TIMEOUT_MILLIS : 0;
         long interval = INITIAL_BACKOFF_MILLIS;
         boolean peerSeen = false;     // 有入站包时暂缓中转，仍需检查回程
@@ -203,8 +204,8 @@ public final class HolePuncher {
                     case "PUNCH" -> {
                         sendTo(socket, ackPacket, source);
                         // 对方 NAT 可能改写源端口，也可能本端只有被动地址。补探实际来源，
-                        // 至多保留两条下发路径和两条观测路径，迟到的包不能覆盖已选线路。
-                        if (initiator && actualPeer == null && targets.size() < 4 && targets.add(source)) {
+                        // 在下发路径之外最多再补两条观测路径，迟到的包不能覆盖已选线路。
+                        if (initiator && actualPeer == null && targets.size() < maxTargets && targets.add(source)) {
                             sendTo(socket, punchPacket, source);
                             nextSendAt = Math.min(nextSendAt, now + INITIAL_BACKOFF_MILLIS);
                         }

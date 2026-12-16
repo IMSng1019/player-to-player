@@ -1,5 +1,8 @@
 package imsng.player_to_player.p2p;
 
+import com.google.gson.JsonObject;
+import imsng.player_to_player.util.JsonUtil;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -54,7 +57,12 @@ public final class P2PKeyGate {
 
     /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
     private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier,
-                       boolean sessionEndpoint, boolean ipv6) { }
+                       boolean sessionEndpoint, boolean ipv6, boolean relayUpgrade,
+                       boolean lan, boolean extraMapping) {
+        Key {
+            fingerprint = KeyFingerprint.normalize(fingerprint);
+        }
+    }
     private final Map<UUID, Key> fingerprints = new ConcurrentHashMap<>();
 
     /** sessionId → 待定撮合。 */
@@ -90,11 +98,27 @@ public final class P2PKeyGate {
 
     public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier,
                           boolean sessionEndpoint, boolean ipv6) {
-        String normalized = KeyFingerprint.normalize(fingerprint);
-        if (clientId == null || normalized == null) {
+        return register(clientId, new Key(fingerprint, relayPreparation, relayBarrier, sessionEndpoint, ipv6,
+                false, false, false));
+    }
+
+    /** 一次性读取可选字段。仅保留布尔值，不持有入站消息或附件，也不继承上一份声明。 */
+    public boolean reportCapabilities(UUID clientId, JsonObject json) {
+        return register(clientId, new Key(JsonUtil.getString(json, "fingerprint", ""),
+                JsonUtil.getBoolean(json, "relayPreparation", false),
+                JsonUtil.getBoolean(json, "relayBarrier", false),
+                JsonUtil.getBoolean(json, "sessionEndpoint", false),
+                JsonUtil.getBoolean(json, "ipv6", false),
+                JsonUtil.getBoolean(json, "relayUpgrade", false),
+                JsonUtil.getBoolean(json, "lan", false),
+                JsonUtil.getBoolean(json, "extraMapping", false)));
+    }
+
+    private boolean register(UUID clientId, Key key) {
+        if (clientId == null || key.fingerprint() == null) {
             return false;
         }
-        fingerprints.put(clientId, new Key(normalized, relayPreparation, relayBarrier, sessionEndpoint, ipv6));
+        fingerprints.put(clientId, key);
         return true;
     }
 
@@ -125,6 +149,21 @@ public final class P2PKeyGate {
     public boolean supportsIpv6(UUID clientId) {
         Key key = fingerprints.get(clientId);
         return key != null && key.sessionEndpoint() && key.ipv6();
+    }
+
+    public boolean supportsUpgrade(UUID id) {
+        Key key = fingerprints.get(id);
+        return key != null && key.sessionEndpoint() && key.relayBarrier() && key.relayUpgrade();
+    }
+
+    public boolean supportsLan(UUID id) {
+        Key key = fingerprints.get(id);
+        return key != null && key.sessionEndpoint() && key.lan();
+    }
+
+    public boolean supportsExtraMapping(UUID id) {
+        Key key = fingerprints.get(id);
+        return key != null && key.sessionEndpoint() && key.extraMapping();
     }
 
     /** 清除某客户端的指纹（新 HELLO / 完全离线时调用）。 */

@@ -209,7 +209,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
                         var oldest = unacked.firstEntry();
                         if (oldest != null) {
                             tailRetries++;
-                            transport.send(oldest.getValue());
+                            transport.resendAfterTimeout(oldest.getValue());
                         }
                         retransmitAt = now + TimeUnit.MILLISECONDS.toNanos(RTO_INITIAL_MILLIS);
                     }
@@ -332,7 +332,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             byte[] frame = unacked.get(seq);
             if (frame != null) {
                 timeoutRetries.incrementAndGet();
-                transport.send(frame);
+                transport.resendAfterTimeout(frame);
             }
         }
         // 单次超时通常只需补包；连续超时才提示。先完成重传并释放窗口锁，再做限频与日志输出。

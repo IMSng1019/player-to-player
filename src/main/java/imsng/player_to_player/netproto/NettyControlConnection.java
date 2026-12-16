@@ -200,6 +200,12 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     }
 
     @Override
+    public SocketAddress localAddress() {
+        Channel ch = channel;
+        return ch != null ? ch.localAddress() : null;
+    }
+
+    @Override
     public UUID peerId() {
         return peerId;
     }

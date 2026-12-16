@@ -8,15 +8,16 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
  * 加密 P2P UDP 通道（DESIGN.md 第 7 节"加密通道"；{@link P2PTransport} 直连实现）。
@@ -64,6 +65,12 @@ public final class P2PChannel implements P2PTransport {
     private static final byte FRAME_DATA = 0;
     /** 明文帧类型：keepalive（解密后直接丢弃，不上抛 receiver）。 */
     private static final byte FRAME_KEEPALIVE = 1;
+    /** 只在协商过升级的子通道内使用，和可靠流的 DATA/ACK/FIN 分层，绝不进业务字节流。 */
+    private static final byte FRAME_PATH_CHECK = 2;
+    private static final byte FRAME_PATH_REPLY = 3;
+    private static final int SMALL_CHECK = 1 + Long.BYTES;
+    private static final int FULL_CHECK = 1 + 5 + ReliableChannel.CHUNK_BYTES;
+    private volatile LongConsumer pathReply;
 
     private final DatagramSocket socket;
     private final InetSocketAddress peer;
@@ -164,6 +171,15 @@ public final class P2PChannel implements P2PTransport {
         return peer;
     }
 
+    void onPathReply(LongConsumer reply) {
+        pathReply = reply;
+    }
+
+    /** 升级前用和满载 DATA 帧相同的密文尺寸验证双向通行，防止只有小握手包能通过。 */
+    void checkPath(long token, boolean full) {
+        sendFrame(ByteBuffer.allocate(full ? FULL_CHECK : SMALL_CHECK).put(FRAME_PATH_CHECK).putLong(token).array());
+    }
+
     // ------------------------------------------------------------ 内部
 
     /** 加密并发送一帧（含帧类型前缀的明文）。 */
@@ -241,6 +257,18 @@ public final class P2PChannel implements P2PTransport {
                 continue;
             }
             byte frameType = plaintext[0];
+            if (frameType == FRAME_PATH_CHECK || frameType == FRAME_PATH_REPLY) {
+                LongConsumer reply = pathReply;
+                if (reply == null || (plaintext.length != SMALL_CHECK && plaintext.length != FULL_CHECK)) continue;
+                if (frameType == FRAME_PATH_CHECK) {
+                    // 已经过来源、GCM 及防重放校验。等长应答，不向任何其他地址转发。
+                    plaintext[0] = FRAME_PATH_REPLY;
+                    sendFrame(plaintext);
+                } else {
+                    reply.accept(ByteBuffer.wrap(plaintext).getLong(1));
+                }
+                continue;
+            }
             if (frameType == FRAME_KEEPALIVE) {
                 continue; // keepalive 只为保活 NAT 映射，不上抛
             }

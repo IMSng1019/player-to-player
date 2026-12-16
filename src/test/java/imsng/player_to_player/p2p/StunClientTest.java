@@ -18,6 +18,25 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /** 仅在本机回答 Binding 请求，测试不需要外部 STUN 服务。 */
 class StunClientTest {
     @Test
+    void optionalSecondMappingIsCollectedFromTheSameSocketAndKeepsTheFirst() throws Exception {
+        var loopback = InetAddress.getLoopbackAddress();
+        try (var client = new DatagramSocket(0, loopback); var a = new DatagramSocket(0, loopback);
+             var b = new DatagramSocket(0, loopback)) {
+            var first = (InetSocketAddress) a.getLocalSocketAddress();
+            var second = (InetSocketAddress) b.getLocalSocketAddress();
+            var query = CompletableFuture.supplyAsync(() -> StunClient.probe(client, List.of(first, second), true, true));
+            var firstRequest = receive(a);
+            var secondRequest = receive(b);
+            assertEquals(firstRequest.getPort(), secondRequest.getPort());
+            reply(a, firstRequest, 31001, 12);
+            reply(b, secondRequest, 32001, 12);
+            var results = query.get(2, TimeUnit.SECONDS);
+            assertEquals(31001, results.get(first).getPort());
+            assertEquals(32001, results.get(second).getPort());
+        }
+    }
+
+    @Test
     void oneSocketCollectsBothFamiliesEvenWhenIpv4RepliesFirst() throws Exception {
         var v4 = InetAddress.getByName("127.0.0.1");
         var v6 = InetAddress.getByName("::1");

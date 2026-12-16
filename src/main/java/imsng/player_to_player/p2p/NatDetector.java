@@ -101,21 +101,30 @@ public final class NatDetector {
      * 必须在稍后执行握手的同一个 socket 上查询。多路连接并存时，首个连接通常
      * 已经独占启动端口，新端口绝不能沿用它的映射。仅同端口查询超时保留旧候选。
      */
-    static PunchEndpoints sessionEndpoints(DatagramSocket socket, NatInfo previous, boolean ipv6) {
+    static PunchEndpoints sessionEndpoints(DatagramSocket socket, NatInfo previous, boolean ipv6,
+                                            boolean extraMapping, InetSocketAddress lan) {
         int port = socket.getLocalPort();
-        NatInfo v4 = previous != null && previous.localPort() == port && previous.hasEndpoint()
-                ? previous : new NatInfo(NatType.UNKNOWN, "", 0, port);
+        NatInfo v4 = null;
+        int alternate = 0;
         InetSocketAddress v6 = null;
-        for (var address : StunClient.probe(socket, servers(ipv6), true).values()) {
+        for (var address : StunClient.probe(socket, servers(ipv6), true, extraMapping).values()) {
             if (address.getAddress() instanceof Inet6Address) {
                 v6 = address;
-            } else {
+            } else if (v4 == null) {
                 var type = previous != null && previous.type() == NatType.SYMMETRIC
                         ? NatType.SYMMETRIC : classify(List.of(address), port);
                 v4 = new NatInfo(type, address.getAddress().getHostAddress(), address.getPort(), port);
+            } else if (extraMapping && alternate == 0 && v4.publicPort() != address.getPort()
+                    && v4.publicIp().equals(address.getAddress().getHostAddress()) && address.getPort() >= 1024) {
+                // 保留最先到达的有效主映射，附带另一个真实观测端口，禁止猜测或遍历端口。
+                alternate = address.getPort();
             }
         }
-        return new PunchEndpoints(v4, v6);
+        if (v4 == null) {
+            v4 = previous != null && previous.localPort() == port && previous.hasEndpoint()
+                    ? previous : new NatInfo(NatType.UNKNOWN, "", 0, port);
+        }
+        return new PunchEndpoints(v4, v6, alternate, lan);
     }
 
     private static List<InetSocketAddress> servers(boolean ipv6) {

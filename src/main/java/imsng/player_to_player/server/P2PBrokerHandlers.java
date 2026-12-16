@@ -94,18 +94,37 @@ public final class P2PBrokerHandlers {
         final ControlConnection first, second;
         final long createdAtMillis = System.currentTimeMillis();
         final JsonObject relayInfo = new JsonObject();
-        final boolean allowIpv6;
+        final GlobalConfig config;
+        /** 仅后台升级有父会话。业务撮合号保持不变，子轮次独立生成密钥派生用的随机 UUID。 */
+        final UUID upgradeOf;
+        final int attempt;
         final java.util.Set<UUID> offers = new java.util.HashSet<>();
         final Map<UUID, ControlMessage> successes = new java.util.HashMap<>();
         volatile boolean relayPreparation;
 
         PunchSession(ControlConnection first, ControlConnection second, GlobalConfig config) {
+            this(first, second, config, null, 0);
+        }
+
+        PunchSession(ControlConnection first, ControlConnection second, GlobalConfig config,
+                     UUID upgradeOf, int attempt) {
             this.first = first;
             this.second = second;
             requester = first.peerId();
             target = second.peerId();
-            allowIpv6 = config.p2pIpv6;
-            HelloHandler.appendRelayInfo(config, relayInfo);
+            this.config = config;
+            this.upgradeOf = upgradeOf;
+            this.attempt = attempt;
+            if (upgradeOf == null) HelloHandler.appendRelayInfo(config, relayInfo);
+        }
+
+        boolean canUpgrade() {
+            return config.p2pRelayUpgrade && KEY_GATE.supportsUpgrade(requester) && KEY_GATE.supportsUpgrade(target);
+        }
+
+        boolean allowLan() {
+            return config.p2pLan && KEY_GATE.supportsLan(requester) && KEY_GATE.supportsLan(target)
+                    && PunchEndpoints.possibleLan(first.remoteAddress(), second.remoteAddress());
         }
 
         boolean active() {
@@ -267,6 +286,13 @@ public final class P2PBrokerHandlers {
             boolean direct = !offer && success;
             confirm(session.first, session.successes.get(session.requester), direct);
             confirm(session.second, session.successes.get(session.target), direct);
+            if (session.upgradeOf != null) {
+                // 仅汇总本次握手。客户端还要验证加密数据能往返，不能把这条记录混入首次直连率。
+                LOGGER.info("[P2P-DIAG] event=broker_upgrade session={} probe={} attempt={} handshake={}",
+                        session.upgradeOf, sessionId, session.attempt, direct);
+                if (!direct) scheduleUpgrade(session.upgradeOf, session);
+                return;
+            }
             if (direct) {
                 // 每个撮合只记录一次，避免把客户端单向握手成功、重复回报当成直连成功。
                 LOGGER.info("[P2P-DIAG] event=broker_direct session={}", sessionId);
@@ -285,15 +311,24 @@ public final class P2PBrokerHandlers {
         }
         var host = useRelay(session.requester, sessionId, session.relayInfo, false);
         var dialer = useRelay(session.target, sessionId, session.relayInfo, true);
+        boolean upgrade = session.canUpgrade();
+        if (upgrade) {
+            host.json().addProperty("relayUpgrade", true);
+            dialer.json().addProperty("relayUpgrade", true);
+        }
         if (KEY_GATE.supportsRelayBarrier(session.target)) {
             // 预备连接只说明 TCP 已建立。接待方完成登记并挂好会话后再让发起方写首帧。
             // 只在当前控制连接上确认，重连后到达的旧 ACK 不能为新会话放行。
             session.second.request(host).whenComplete((reply, failure) -> {
                 if (HelloHandler.connectionOf(session.requester) != session.first || !session.first.isOpen()) return;
-                boolean ready = session.active() && failure == null && reply != null && reply.type() == MessageType.P2P_USE_RELAY
-                        && sessionId.toString().equals(JsonUtil.getString(reply.json(), "sessionId", ""))
-                        && JsonUtil.getBoolean(reply.json(), "ready", false);
-                if (ready) {
+                if (session.active() && failure == null && relayReady(reply, sessionId)) {
+                    if (upgrade) {
+                        // 发起方照常发布传输并开始游戏。只有收到第二份登记回执才排后台重试。
+                        session.first.request(dialer).thenAccept(ack -> {
+                            if (relayReady(ack, sessionId)) scheduleUpgrade(sessionId, session);
+                        });
+                        return;
+                    }
                     session.first.send(dialer);
                 } else {
                     LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_host_unconfirmed", sessionId);
@@ -310,6 +345,35 @@ public final class P2PBrokerHandlers {
         }
         LOGGER.info("[P2P-DIAG] event=broker_relay session={} requester={} target={} early={}",
                 sessionId, session.requester, session.target, offer);
+    }
+
+    private static boolean relayReady(ControlMessage reply, UUID id) {
+        return reply != null && reply.type() == MessageType.P2P_USE_RELAY
+                && id.toString().equals(JsonUtil.getString(reply.json(), "sessionId", ""))
+                && JsonUtil.getBoolean(reply.json(), "ready", false);
+    }
+
+    /**
+     * 中转就绪 3 秒后再做一次完整打洞，握手失败则退避 20 秒补最后一次。
+     * 不按玩家保留长期定时器。任务只认原来的控制连接，重登、撤回能力或指纹丢失都停止。
+     */
+    private static void scheduleUpgrade(UUID parent, PunchSession previous) {
+        if (previous.attempt >= 2 || !previous.canUpgrade()) return;
+        var probe = new PunchSession(previous.first, previous.second, previous.config, parent, previous.attempt + 1);
+        ThreadPools.scheduler().schedule(() -> {
+            if (!probe.active() || !probe.canUpgrade()) return;
+            UUID id = UUID.randomUUID();
+            SESSIONS.put(id, probe);
+            // 即使一端失联且没有后续新撮合，也要及时否决单端成功并清除关联。
+            ThreadPools.scheduler().schedule(() -> {
+                synchronized (probe) {
+                    if (!SESSIONS.remove(id, probe)) return;
+                    confirm(probe.first, probe.successes.get(probe.requester), false);
+                    confirm(probe.second, probe.successes.get(probe.target), false);
+                }
+            }, 10, TimeUnit.SECONDS);
+            deliverExchange(new P2PKeyGate.Pending(id, probe.requester, probe.target, 0), false);
+        }, probe.attempt == 1 ? 3 : 20, TimeUnit.SECONDS);
     }
 
     /** 仅新端在协商直连时带请求号。旧版单向回报不需要新的响应处理器。 */
@@ -354,14 +418,9 @@ public final class P2PBrokerHandlers {
                     clientId, claimed.length());
             return;
         }
-        String rawFingerprint = JsonUtil.getString(message.json(), "fingerprint", "");
-        if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.report(clientId, rawFingerprint,
-                JsonUtil.getBoolean(message.json(), "relayPreparation", false),
-                JsonUtil.getBoolean(message.json(), "relayBarrier", false),
-                JsonUtil.getBoolean(message.json(), "sessionEndpoint", false),
-                JsonUtil.getBoolean(message.json(), "ipv6", false)))) {
+        if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.reportCapabilities(clientId, message.json()))) {
             LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
-                    rawFingerprint.length(), clientId);
+                    JsonUtil.getString(message.json(), "fingerprint", "").length(), clientId);
             return;
         }
         if (message.json().has("nat") && message.json().get("nat").isJsonObject()) {
@@ -452,12 +511,14 @@ public final class P2PBrokerHandlers {
                 && KEY_GATE.supportsSessionEndpoint(session.requester)
                 && KEY_GATE.supportsSessionEndpoint(session.target)) {
             // 中心的控制连接本身可以走 IPv4，双栈探测只在三方都允许的撮合中启用。
-            boolean ipv6 = session.allowIpv6 && KEY_GATE.supportsIpv6(session.requester)
+            boolean ipv6 = session.config.p2pIpv6 && KEY_GATE.supportsIpv6(session.requester)
                     && KEY_GATE.supportsIpv6(session.target);
-            var first = prepareEndpoint(session.first, sessionId, ipv6);
-            var second = prepareEndpoint(session.second, sessionId, ipv6);
+            var first = prepareEndpoint(session.first, session, sessionId, ipv6);
+            var second = prepareEndpoint(session.second, session, sessionId, ipv6);
             first.thenAcceptBoth(second, (a, b) -> {
-                if (SESSIONS.get(sessionId) != session || !session.active()) {
+                if (SESSIONS.get(sessionId) != session || !session.active()
+                        || (session.upgradeOf != null && (a == PunchEndpoints.EMPTY || b == PunchEndpoints.EMPTY
+                        || !session.canUpgrade()))) {
                     SESSIONS.remove(sessionId, session);
                     return;
                 }
@@ -465,6 +526,10 @@ public final class P2PBrokerHandlers {
                 sendExchange(sessionId, session, a, b, requesterFingerprint, targetFingerprint, true);
             });
         } else {
+            if (session.upgradeOf != null) {
+                SESSIONS.remove(sessionId, session);
+                return; // 后台升级绝不降为无指纹的单次通知。
+            }
             sendExchange(sessionId, session, new PunchEndpoints(HelloHandler.natOf(session.requester), null),
                     new PunchEndpoints(HelloHandler.natOf(session.target), null),
                     requesterFingerprint, targetFingerprint, false);
@@ -481,20 +546,37 @@ public final class P2PBrokerHandlers {
      * 复用控制通道的请求号，把响应绑定到指定连接和请求。只保留解码后的短字段，
      * 错误、超时或会话号不匹配都视为没有可用映射，不将旧端口冒充新 socket 的地址。
      */
-    private static CompletableFuture<PunchEndpoints> prepareEndpoint(ControlConnection connection, UUID id, boolean ipv6) {
+    private static CompletableFuture<PunchEndpoints> prepareEndpoint(ControlConnection connection, PunchSession session,
+                                                                     UUID id, boolean ipv6) {
         var json = new JsonObject();
         json.addProperty("sessionId", id.toString());
         json.addProperty("prepareEndpoint", true);
+        boolean lan = session.allowLan();
+        boolean extra = KEY_GATE.supportsExtraMapping(session.requester) && KEY_GATE.supportsExtraMapping(session.target);
+        if (lan) json.addProperty("lan", true);
+        if (extra) json.addProperty("extraMapping", true);
+        if (session.upgradeOf != null) {
+            boolean initiator = connection == session.first;
+            json.addProperty("upgradeOf", session.upgradeOf.toString());
+            json.addProperty("peerClientId", (initiator ? session.target : session.requester).toString());
+            json.addProperty("initiator", initiator);
+        }
         if (ipv6) json.addProperty("ipv6", true);
         return connection.request(ControlMessage.of(MessageType.P2P_ENDPOINT_EXCHANGE, json))
                 .thenApply(reply -> {
                     var body = reply.json();
                     if (reply.type() != MessageType.P2P_ENDPOINT_EXCHANGE
                             || !id.toString().equals(JsonUtil.getString(body, "sessionId", ""))) return PunchEndpoints.EMPTY;
+                    if (session.upgradeOf != null && !session.upgradeOf.toString().equals(
+                            JsonUtil.getString(body, "upgradeOf", ""))) return PunchEndpoints.EMPTY;
                     var nat = body.has("nat") && body.get("nat").isJsonObject()
                             ? NatInfo.fromJson(body.getAsJsonObject("nat")) : NatInfo.UNKNOWN;
-                    return new PunchEndpoints(nat.hasEndpoint() ? nat : NatInfo.UNKNOWN,
-                            ipv6 ? PunchEndpoints.readIpv6(body) : null);
+                    // STUN 失败也要保留当前 socket 的本地端口供局域网校验，不能转发未经校验的公网字段。
+                    if (PunchEndpoints.mappedIpv4(nat.publicIp(), nat.publicPort(), connection.remoteAddress()) == null) {
+                        nat = new NatInfo(NatInfo.UNKNOWN.type(), "", 0, nat.localPort());
+                    }
+                    return new PunchEndpoints(nat, ipv6 ? PunchEndpoints.readIpv6(body) : null,
+                            extra ? JsonUtil.getInt(body, "extraPort", 0) : 0, lan ? PunchEndpoints.readLan(body) : null);
                 })
                 .exceptionally(failure -> PunchEndpoints.EMPTY)
                 .completeOnTimeout(PunchEndpoints.EMPTY, ENDPOINT_WAIT_MILLIS, TimeUnit.MILLISECONDS);
@@ -507,19 +589,27 @@ public final class P2PBrokerHandlers {
         if (prepared) {
             first.json().addProperty("sessionEndpoint", true);
             second.json().addProperty("sessionEndpoint", true);
+            if (session.upgradeOf != null) {
+                first.json().addProperty("upgradeOf", session.upgradeOf.toString());
+                second.json().addProperty("upgradeOf", session.upgradeOf.toString());
+            }
             if (a.ipv6() != null || b.ipv6() != null) {
                 first.json().addProperty("ipv6", true);
                 second.json().addProperty("ipv6", true);
-                b.appendIpv6(first.json());
-                a.appendIpv6(second.json());
             }
+            boolean lan = session.allowLan() && PunchEndpoints.samePrivateNetwork(a.lan(), b.lan());
+            b.appendCandidates(first.json(), lan);
+            a.appendCandidates(second.json(), lan);
+            boolean firstMapped = a.ipv4().hasEndpoint() || a.ipv6() != null || lan;
+            boolean secondMapped = b.ipv4().hasEndpoint() || b.ipv6() != null || lan;
             // 一方缺少公网地址时，另一方可能有公网 IP 或允许外部先发包。
             // 双方都无映射则各自快失败，无需在两个被动 socket 上空等。
-            if (a.available() && !b.available()) first.json().addProperty("passive", true);
-            if (b.available() && !a.available()) second.json().addProperty("passive", true);
-            LOGGER.info("[P2P-DIAG] event=broker_endpoints session={} mapped={} ipv6={}", id,
-                    (a.available() ? 1 : 0) + (b.available() ? 1 : 0),
-                    (a.ipv6() != null ? 1 : 0) + (b.ipv6() != null ? 1 : 0));
+            if (firstMapped && !secondMapped) first.json().addProperty("passive", true);
+            if (secondMapped && !firstMapped) second.json().addProperty("passive", true);
+            LOGGER.info("[P2P-DIAG] event=broker_endpoints session={} mapped={} ipv6={} lan={} extra={} upgrade={}", id,
+                    (firstMapped ? 1 : 0) + (secondMapped ? 1 : 0),
+                    (a.ipv6() != null ? 1 : 0) + (b.ipv6() != null ? 1 : 0), lan,
+                    (a.extraPort() != 0 ? 1 : 0) + (b.extraPort() != 0 ? 1 : 0), session.upgradeOf != null);
         }
         session.first.send(first);
         session.second.send(second);

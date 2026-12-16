@@ -27,6 +27,9 @@ public interface P2PTransport {
      */
     void send(byte[] data);
 
+    /** 可靠层已等到确认超时。具备备用路径的传输可改走备用，普通直连仍按原方式重传。 */
+    default void resendAfterTimeout(byte[] data) { send(data); }
+
     /**
      * 设置接收回调（收到对端一块完整载荷时触发；解密/解包后的原文）。
      * 后设置的回调覆盖先前的；传 null 表示丢弃入站数据。

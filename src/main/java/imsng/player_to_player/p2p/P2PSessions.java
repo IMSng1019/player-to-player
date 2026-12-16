@@ -12,7 +12,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.DatagramSocket;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.security.GeneralSecurityException;
@@ -79,17 +78,23 @@ public final class P2PSessions {
     /** 取消的撮合号短期保留，迟到打洞/中转结果不得复活资源。 */
     private static final Map<String, Long> CANCELLED = new ConcurrentHashMap<>();
     /** 中心已选择中转或会话被取消时，立即唤醒阻塞在 UDP receive 中的打洞任务。 */
-    private static final Map<String, DatagramSocket> PUNCHES = new ConcurrentHashMap<>();
+    private static final Map<String, Reservation> PUNCHES = new ConcurrentHashMap<>();
     /** 只在类锁下操作。中心合并两端应答之前，端口必须保持占用且不能有第二个接收者。 */
     private static final Map<String, Reservation> RESERVED = new java.util.HashMap<>();
     private static final int MAX_RESERVED = 32;
+    /** 后台握手也会阻塞收包，最多占用两个 IO 工作者，优先保障新玩家及合并。 */
+    private static final int MAX_BACKGROUND = 2;
 
     private static final class Reservation {
         final DatagramSocket socket;
+        final RelayUpgrade upgrade;
         boolean ready;
+        boolean lan;
+        boolean extra;
 
-        Reservation(DatagramSocket socket) {
+        Reservation(DatagramSocket socket, RelayUpgrade upgrade) {
             this.socket = socket;
+            this.upgrade = upgrade;
         }
     }
     /** 已收到中心决定但尚未连通中转时，同一撮合号的排队 UDP 任务不得再启动。 */
@@ -326,6 +331,25 @@ public final class P2PSessions {
 
     // ------------------------------------------------------------ 消息处理
 
+    private static boolean upgradeEnabled() {
+        var config = NodeContext.get().config();
+        return config == null || config.p2pRelayUpgrade;
+    }
+
+    private static boolean lanEnabled() {
+        var config = NodeContext.get().config();
+        return config != null && config.p2pLan;
+    }
+
+    /** 准备与最终交换都必须命中同一个仍活着的中转实例。旧世界、错角色或已关会话不能升级。 */
+    private static RelayUpgrade upgradeOf(JsonObject json) {
+        if (!upgradeEnabled()) return null;
+        String parent = JsonUtil.getString(json, "upgradeOf", "");
+        if (!(SESSIONS.get(parent) instanceof RelayClient relay) || !json.has("initiator")) return null;
+        return relay.upgradeFor(parseUuid(JsonUtil.getString(json, "peerClientId", "")),
+                JsonUtil.getBoolean(json, "initiator", false));
+    }
+
     /** 只在 IO 线程运行。类锁只保护占位、交接和清理，绝不跨 STUN 收包持锁。 */
     private static void prepareEndpoint(ControlConnection server, ControlMessage request, String id, long generation) {
         var reply = new JsonObject();
@@ -337,7 +361,18 @@ public final class P2PSessions {
                 if (generation != GENERATION.get() || !server.isOpen() || CANCELLED.containsKey(id)
                         || RESERVED.containsKey(id) || RESERVED.size() >= MAX_RESERVED || PUNCHES.containsKey(id)
                         || RELAY_CONNECTING.contains(id) || SESSIONS.containsKey(id)) return;
-                reservation = new Reservation(obtainSocket(previous));
+                RelayUpgrade upgrade = null;
+                if (request.json().has("upgradeOf")) {
+                    upgrade = upgradeOf(request.json());
+                    if (upgrade == null || RESERVED.values().stream().filter(r -> r.upgrade != null).count()
+                            + PUNCHES.values().stream().filter(r -> r.upgrade != null).count() >= MAX_BACKGROUND) return;
+                }
+                // 后台重试要刷新映射，不能抢占尚未供首轮使用的探测 socket。
+                reservation = new Reservation(upgrade == null ? obtainSocket(previous) : new DatagramSocket(0), upgrade);
+                if (upgrade != null && !upgrade.reserve(id, reservation.socket)) {
+                    reservation.socket.close();
+                    return;
+                }
                 RESERVED.put(id, reservation);
             }
             // 对端离线或中心未下发最终地址也能回收。按实例删除，不能关掉已交付的通道。
@@ -347,12 +382,22 @@ public final class P2PSessions {
                 }
             }, 5, TimeUnit.SECONDS);
             boolean ipv6 = NatDetector.ipv6Enabled() && JsonUtil.getBoolean(request.json(), "ipv6", false);
-            var endpoints = NatDetector.sessionEndpoints(reservation.socket, previous, ipv6);
+            var lan = lanEnabled() && JsonUtil.getBoolean(request.json(), "lan", false)
+                    ? PunchEndpoints.localCandidate(server.localAddress(), reservation.socket.getLocalPort()) : null;
+            boolean extra = JsonUtil.getBoolean(request.json(), "extraMapping", false);
+            // 普通单映射网络保持首包时延。只有启动探测发现多映射或已经走中转才多收同轮响应。
+            boolean collect = extra && (reservation.upgrade != null
+                    || (previous != null && previous.type() == NatType.SYMMETRIC));
+            var endpoints = NatDetector.sessionEndpoints(reservation.socket,
+                    reservation.upgrade == null ? previous : null, ipv6, collect, lan);
             synchronized (P2PSessions.class) {
-                if (RESERVED.get(id) != reservation) return;
+                if (RESERVED.get(id) != reservation || reservation.socket.isClosed()) return;
                 reservation.ready = true;
+                reservation.lan = lan != null;
+                reservation.extra = extra;
+                if (reservation.upgrade != null) reply.add("upgradeOf", request.json().get("upgradeOf"));
                 reply.add("nat", endpoints.ipv4().toJson());
-                endpoints.appendIpv6(reply);
+                endpoints.appendCandidates(reply, reservation.lan);
             }
             LOGGER.info("[P2P-DIAG] event=endpoint_prepared session={} mapped={} port_changed={} ipv6={}",
                     parseUuid(id), endpoints.available(), previous != null && previous.localPort() != endpoints.ipv4().localPort(),
@@ -396,11 +441,14 @@ public final class P2PSessions {
             return;
         }
         boolean prepared = JsonUtil.getBoolean(json, "sessionEndpoint", false);
+        if (json.has("upgradeOf") && !prepared) return;
         boolean passive = prepared && JsonUtil.getBoolean(json, "passive", false);
         boolean ipv6 = prepared && NatDetector.ipv6Enabled() && JsonUtil.getBoolean(json, "ipv6", false);
         InetSocketAddress peer6 = ipv6 ? PunchEndpoints.readIpv6(json) : null;
-        boolean hasIpv4 = NatInfo.validIpv4(peerIp, peerPort);
-        if (!passive && !hasIpv4 && peer6 == null) {
+        InetSocketAddress lan = prepared && lanEnabled() ? PunchEndpoints.readLan(json) : null;
+        boolean hasLan = lan != null && PunchEndpoints.samePrivateNetwork(serverConn.localAddress(), lan);
+        InetSocketAddress peer4 = PunchEndpoints.mappedIpv4(peerIp, peerPort, serverConn.remoteAddress());
+        if (!passive && peer4 == null && peer6 == null && !hasLan) {
             releaseReservation(sessionId);
             LOGGER.warn("[P2P-DIAG] event=punch_skipped session={} peer={} reason=invalid_endpoint",
                     parseUuid(sessionId), peerClientId);
@@ -442,15 +490,12 @@ public final class P2PSessions {
 
         // 打洞是阻塞流程（最长约 5 秒），转入 IO 线程执行
         final NatType peerNatFinal = peerNat;
-        boolean coordinated = peerClientId != null && JsonUtil.getBoolean(json, "relayPreparation", false);
+        boolean coordinated = !json.has("upgradeOf") && peerClientId != null
+                && JsonUtil.getBoolean(json, "relayPreparation", false);
         long started = System.nanoTime();
         ThreadPools.io().execute(() -> {
-            DatagramSocket socket = null;
+            Reservation active = null;
             try {
-                // 两个候选复用之前查询所用的 socket，一路失败不会串行等待另一路超时。
-                List<InetSocketAddress> candidates = new ArrayList<>(2);
-                if (!passive && peer6 != null) candidates.add(peer6);
-                if (!passive && hasIpv4) candidates.add(new InetSocketAddress(InetAddress.getByName(peerIp), peerPort));
                 synchronized (P2PSessions.class) {
                     if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
                             || PUNCHES.containsKey(sessionId) || SESSIONS.containsKey(sessionId)
@@ -458,20 +503,37 @@ public final class P2PSessions {
                     if (prepared) {
                         Reservation reservation = RESERVED.remove(sessionId);
                         // 新端绝不在最后一刻另开随机端口。超时或仍在探测中的 socket 直接交给中转兜底。
-                        if (reservation == null || !reservation.ready) {
+                        if (reservation == null || !reservation.ready || reservation.socket.isClosed()
+                                || (reservation.upgrade != null) != json.has("upgradeOf")
+                                || (reservation.upgrade != null && reservation.upgrade != upgradeOf(json))) {
                             if (reservation != null) reservation.socket.close();
                             throw new SocketException("本轮 UDP 端口未就绪");
                         }
-                        socket = reservation.socket;
+                        active = reservation;
                     } else {
-                        socket = obtainSocket(localNat);
+                        if (RESERVED.containsKey(sessionId)) return;
+                        active = new Reservation(obtainSocket(localNat), null);
                     }
-                    PUNCHES.put(sessionId, socket);
+                    PUNCHES.put(sessionId, active);
+                }
+                // 只使用本次准备协商过的地址类型。所有候选共用同一个端口、接收线程和时限。
+                List<InetSocketAddress> candidates = new ArrayList<>(4);
+                if (!passive) {
+                    if (active.lan && hasLan) candidates.add(lan);
+                    if (peer6 != null) candidates.add(peer6);
+                    if (peer4 != null) {
+                        candidates.add(peer4);
+                        int extra = JsonUtil.getInt(json, "extraPort", 0);
+                        if (active.extra && extra >= 1024 && extra <= 65535 && extra != peerPort) {
+                            candidates.add(new InetSocketAddress(peer4.getAddress(), extra));
+                        }
+                    }
+                    if (candidates.isEmpty()) throw new SocketException("无协商过的有效候选");
                 }
                 AtomicBoolean peerSeen = new AtomicBoolean();
-                if (coordinated) prepareRelay(serverConn, sessionId, peerClientId, peerSeen, socket);
+                if (coordinated) prepareRelay(serverConn, sessionId, peerClientId, peerSeen, active);
                 // 复用本会话密钥对：保证 KEY 包里发出的公钥与已上报给服务端的指纹同源
-                P2PChannel channel = HolePuncher.punchCandidates(socket, candidates, ipv6, sessionId, initiator,
+                P2PChannel channel = HolePuncher.punchCandidates(active.socket, candidates, ipv6, sessionId, initiator,
                         sessionKeyPair(), peerFingerprint, () -> peerSeen.set(true));
                 if (prepared || coordinated) {
                     // 单侧拿到公钥时，对侧可能尚未收到最后一个 KEY。新版即使禁用中转
@@ -486,9 +548,9 @@ public final class P2PSessions {
                     reportResult(serverConn, sessionId, true);
                 }
             } catch (Exception e) {
-                if (socket != null) {
-                    socket.close();
-                    if (!PUNCHES.remove(sessionId, socket)) return;
+                if (active != null) {
+                    active.socket.close();
+                    if (!PUNCHES.remove(sessionId, active)) return;
                 }
                 if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)) return;
                 // 打洞超时/密钥协商失败等：失败属打洞常态（对端 NAT 严格），info 级即可
@@ -502,16 +564,22 @@ public final class P2PSessions {
 
     private static void stopPunch(String id) {
         releaseReservation(id);
-        DatagramSocket socket = PUNCHES.remove(id);
-        if (socket != null) socket.close();
+        Reservation punch = PUNCHES.remove(id);
+        if (punch != null) punch.socket.close();
     }
 
     /** 与 closeAll 串行发布，监听器则在锁外通知。 */
     private static void finishPunch(String id, UUID peer, P2PChannel channel,
                                     boolean initiator, long generation, boolean direct) {
         synchronized (P2PSessions.class) {
-            if (generation != GENERATION.get() || PUNCHES.remove(id) == null || !direct || !channel.isOpen()) {
+            Reservation punch = generation == GENERATION.get() ? PUNCHES.remove(id) : null;
+            if (punch == null || !direct || !channel.isOpen()) {
                 channel.close();
+                return;
+            }
+            if (punch.upgrade != null) {
+                // 子会话不进 SESSIONS、不触发新登录，直接交还给原本持有可靠流的中转实例。
+                punch.upgrade.attach(punch.socket, channel);
                 return;
             }
             if (peer != null) RECENT_RELAY.remove(peer);
@@ -523,15 +591,15 @@ public final class P2PSessions {
     /** 直连先独享一个重发窗口。预备任务不占用打洞 IO 线程，失败仍走完整 5 秒探测。
      * 新对端等四次探测（约 0/200/600/1400ms）；近期转过中转的等三次。 */
     private static void prepareRelay(ControlConnection server, String id, UUID peer,
-                                     AtomicBoolean peerSeen, DatagramSocket socket) {
+                                     AtomicBoolean peerSeen, Reservation punch) {
         long now = System.nanoTime();
         RECENT_RELAY.entrySet().removeIf(entry -> now - entry.getValue() > RECENT_NANOS);
         long delay = RECENT_RELAY.containsKey(peer) ? 750 : 1_600;
         ThreadPools.scheduler().schedule(() -> {
-            if (PUNCHES.get(id) != socket || peerSeen.get() || !server.isOpen()) return;
+            if (PUNCHES.get(id) != punch || peerSeen.get() || !server.isOpen()) return;
             var prepared = RelayConnector.prepare();
             ThreadPools.scheduler().schedule(() -> prepared.thenAccept(connection -> {
-                if (!connection.isOpen() || !server.isOpen() || peerSeen.get() || PUNCHES.get(id) != socket) return;
+                if (!connection.isOpen() || !server.isOpen() || peerSeen.get() || PUNCHES.get(id) != punch) return;
                 ControlMessage offer = result(id, false);
                 offer.json().addProperty("relayPrepared", true);
                 server.send(offer);
@@ -591,7 +659,7 @@ public final class P2PSessions {
         CompletableFuture<ControlConnection> ready;
         synchronized (P2PSessions.class) {
             if (generation != GENERATION.get() || CANCELLED.containsKey(sessionId)
-                    || SESSIONS.get(sessionId) instanceof RelayClient || !RELAY_CONNECTING.add(sessionId)) return;
+                    || SESSIONS.containsKey(sessionId) || !RELAY_CONNECTING.add(sessionId)) return;
             stopPunch(sessionId);
             if (!relayAddress.isEmpty() && relayPort > 0 && relayPort <= 0xFFFF) {
                 RelayConnector.configure(relayAddress, relayPort);
@@ -607,7 +675,8 @@ public final class P2PSessions {
                     throw new IllegalStateException("中转登记期间会话已结束");
                 }
                 UUID selfId = NodeContext.get().clientId();
-                transport = new RelayClient(relayConn, selfId, peerClientId, sessionId);
+                transport = new RelayClient(relayConn, selfId, peerClientId, sessionId, initiator,
+                        upgradeEnabled() && JsonUtil.getBoolean(json, "relayUpgrade", false));
                 RECENT_RELAY.put(peerClientId, System.nanoTime());
                 put(sessionId, transport);
             }
@@ -689,6 +758,9 @@ public final class P2PSessions {
         json.addProperty("relayPreparation", true);
         json.addProperty("relayBarrier", true);
         json.addProperty("sessionEndpoint", true);
+        if (upgradeEnabled()) json.addProperty("relayUpgrade", true);
+        if (lanEnabled()) json.addProperty("lan", true);
+        json.addProperty("extraMapping", true);
         if (NatDetector.ipv6Enabled()) json.addProperty("ipv6", true);
         NatInfo nat = NodeContext.get().natInfo();
         if (nat != null && nat.publicPort() > 0) json.add("nat", nat.toJson());

@@ -84,6 +84,12 @@ public final class StunClient {
      */
     static Map<InetSocketAddress, InetSocketAddress> probe(DatagramSocket socket,
             List<InetSocketAddress> servers, boolean firstOnly) {
+        return probe(socket, servers, firstOnly, false);
+    }
+
+    /** 仅在需要备用端口时多收同一轮 IPv4 响应，不增加服务器或重发次数，仍共用 120ms 窗口。 */
+    static Map<InetSocketAddress, InetSocketAddress> probe(DatagramSocket socket,
+            List<InetSocketAddress> servers, boolean firstOnly, boolean extraMapping) {
         Map<InetSocketAddress, InetSocketAddress> replies = new LinkedHashMap<>();
         Map<InetSocketAddress, byte[]> pending = new LinkedHashMap<>();
         for (var server : servers) {
@@ -134,11 +140,12 @@ public final class StunClient {
                     var mapped = parseResponse(Arrays.copyOf(recv.getData(), recv.getLength()), id);
                     if (mapped.isEmpty() || !sameFamily(source, mapped.get())) continue;
                     replies.put(source, mapped.get());
+                    pending.remove(source);
                     if (firstOnly) {
-                        pending.keySet().removeIf(server -> sameFamily(server, source));
+                        if (!extraMapping || source.getAddress() instanceof Inet6Address) {
+                            pending.keySet().removeIf(server -> sameFamily(server, source));
+                        }
                         budget = Math.min(budget, System.nanoTime() - start + OTHER_FAMILY_NANOS);
-                    } else {
-                        pending.remove(source);
                     }
                 }
                 if (System.nanoTime() - start >= budget || round * window >= budget) break;
