@@ -22,6 +22,11 @@ import java.util.function.BooleanSupplier;
  */
 final class MergeCheckpointBuffer {
     private static final long MAX_BYTES = 256L * 1024 * 1024;
+    private static final int MAX_DRAFT_BYTES = 32 * 1024 * 1024;
+    // 预存仅是有界候选，未经过冻结后的完整验证时禁止写入授权表、正式列表或 WAL。
+    private record Draft(String digest, byte[] content, BooleanSupplier grant) { }
+    private final Map<ChunkKey, Draft> drafts = new HashMap<>();
+    private int draftBytes;
     private final UUID id;
     private final UUID source;
     private final Set<UUID> members;
@@ -38,7 +43,13 @@ final class MergeCheckpointBuffer {
         this.members = Set.copyOf(members);
     }
 
-    synchronized boolean offer(JsonObject body, byte[] fragment, ChunkRegistry registry, ChunkDataHandlers data) {
+    boolean offer(JsonObject body, byte[] fragment, ChunkRegistry registry, ChunkDataHandlers data) {
+        String kind = JsonUtil.getString(body, "kind", "");
+        if ("reference".equals(kind)) return reference(body, fragment);
+        return assemble(body, fragment, registry, data);
+    }
+
+    private synchronized boolean assemble(JsonObject body, byte[] fragment, ChunkRegistry registry, ChunkDataHandlers data) {
         if (sealed) return false;
         String kind = JsonUtil.getString(body, "kind", "");
         String key = JsonUtil.getString(body, "key", "");
@@ -48,9 +59,21 @@ final class MergeCheckpointBuffer {
         if (size <= 0 || size > ExitPayloadProtocol.MAX_ASSEMBLED_BYTES || key.length() > 1024) return false;
         ChunkKey chunk = null;
         UUID player = null;
-        if ("chunk".equals(kind)) {
+        if ("draft".equals(kind)) {
+            if (part != 0 || fragment.length != size || size > ExitPayloadProtocol.FRAGMENT_BYTES
+                    || drafts.size() >= 8192 || draftBytes + size > MAX_DRAFT_BYTES
+                    || bytes + draftBytes + size > MAX_BYTES || !Sha256.hex(fragment).equals(digest)) return false;
+            chunk = ChunkKey.parse(key);
+            if (!chunk.asString().equals(key) || grants.containsKey(chunk) || drafts.containsKey(chunk)) return false;
+            var grant = registry.claimAuthority(chunk, source);
+            if (!grant.getAsBoolean()) return false;
+            drafts.put(chunk, new Draft(digest, fragment.clone(), grant));
+            draftBytes += size;
+            return true;
+        } else if ("chunk".equals(kind)) {
             chunk = ChunkKey.parse(key);
             if (size > ChunkDelta.MAX_PAYLOAD_BYTES || !key.equals(chunk.asString())) return false;
+            removeDraft(chunk);
             BooleanSupplier grant = grants.get(chunk);
             if (grant == null) {
                 grant = registry.claimAuthority(chunk, source);
@@ -66,7 +89,7 @@ final class MergeCheckpointBuffer {
             byte[] old = players.get(player);
             if (old != null) return Sha256.hex(old).equals(digest);
         } else return false;
-        if (bytes + size > MAX_BYTES) return false;
+        if (!canInclude(size)) return false;
         var result = assembler.offer(new ExitPayloadAssembler.Key(id, kind, key), part,
                 ExitPayloadProtocol.fragmentCount(size), size, digest, fragment);
         if (!result.complete()) return result.accepted();
@@ -80,6 +103,58 @@ final class MergeCheckpointBuffer {
         return true;
     }
 
+    private Draft removeDraft(ChunkKey key) {
+        Draft draft = drafts.remove(key);
+        if (draft != null) draftBytes -= draft.content().length;
+        return draft;
+    }
+
+    /** 冻结数据优先。接近总配额时清空未用预存，发送端会逐条退回原分片路径。 */
+    private boolean canInclude(int size) {
+        if (bytes + size > MAX_BYTES) return false;
+        if (bytes + size + draftBytes > MAX_BYTES) {
+            drafts.clear();
+            draftBytes = 0;
+        }
+        return true;
+    }
+
+    private boolean reference(JsonObject body, byte[] fragment) {
+        String name = JsonUtil.getString(body, "key", "");
+        int size = JsonUtil.getInt(body, "totalBytes", -1);
+        String digest = JsonUtil.getString(body, "sha256", "");
+        if (fragment.length != 0 || name.length() > 1024 || size <= 0 || size > ChunkDelta.MAX_PAYLOAD_BYTES)
+            return false;
+        ChunkKey key = ChunkKey.parse(name);
+        if (!key.asString().equals(name)) return false;
+        Draft draft;
+        synchronized (this) {
+            if (sealed || grants.containsKey(key)) return false;
+            draft = removeDraft(key);
+        }
+        if (draft == null || !draft.grant().getAsBoolean()
+                || !draft.digest().equals(JsonUtil.getString(body, "basis", ""))) return false;
+        // 重建时不占用整个检查点的锁。压缩结果必须与源端最终字节完全一致，任何
+        // NBT 顺序差异、时间差异或内容差异均退回全量帧，不允许仅按区块坐标复用。
+        byte[] full;
+        try {
+            Long stamp = body.has("lastUpdate") ? body.get("lastUpdate").getAsLong() : null;
+            full = ChunkDataHandlers.restoreCheckpointClock(key, draft.content(), stamp);
+        } catch (java.io.IOException | IllegalArgumentException invalid) {
+            return false;
+        }
+        if (full == null || full.length != size || !Sha256.hex(full).equals(digest)) return false;
+        var delta = new ChunkDelta(key, 0, full, digest);
+        synchronized (this) {
+            if (sealed || grants.containsKey(key) || !draft.grant().getAsBoolean() || !canInclude(size))
+                return false;
+            grants.put(key, draft.grant());
+            chunks.put(key, delta);
+            bytes += size;
+            return true;
+        }
+    }
+
     /** A 报 switched 后拒绝再增补快照，锁外不会再有未确认的解压任务。 */
     synchronized ExitCommitPayload seal(int expectedChunks) {
         if (sealed || expectedChunks != chunks.size() || grants.size() != chunks.size()
@@ -87,6 +162,8 @@ final class MergeCheckpointBuffer {
             throw new IllegalStateException("冻结检查点中的玩家或区块清单不完整");
         }
         sealed = true;
+        drafts.clear();
+        draftBytes = 0;
         return new ExitCommitPayload(new ExitManifest(id, source, source, members, chunks.keySet()),
                 players, List.copyOf(chunks.values()));
     }

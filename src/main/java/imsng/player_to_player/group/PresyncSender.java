@@ -70,6 +70,7 @@ public final class PresyncSender {
 
     private final PresyncChannel channel;
     private final SnapshotSource source;
+    private final boolean early;
     private final String label;
     /** 进度回调（阶段名；MergeClient 转成 MERGE_PROGRESS 上报服务端）。 */
     private final Consumer<String> progress;
@@ -97,6 +98,7 @@ public final class PresyncSender {
                   String label, Consumer<String> progress) {
         this.channel = channel;
         this.source = source;
+        this.early = !source.boundarySync() && source.earlyCheckpoints();
         this.label = label;
         this.progress = progress;
     }
@@ -142,6 +144,10 @@ public final class PresyncSender {
         // 边界同步使用新事务和空的初始快照。接收方冻结后才读流并确认快照标记，
         // 此后只发送本轮冻结的完整最终态，不引用上一笔缓存，也不再追赶运动中的增量。
         boolean boundary = source.boundarySync();
+        PresyncCheckpoint checkpoint = new PresyncCheckpoint(label, frame -> {
+            if (!channel.isOpen()) return CompletableFuture.failedFuture(new IOException("预同步已中止"));
+            return source.requestCheckpoint(frame);
+        });
         if (!boundary) PresyncTaps.add(tap);
         boolean frozen = false;
         try {
@@ -169,7 +175,7 @@ public final class PresyncSender {
                 snapshotTiming.batches++;
                 snapshotTiming.queueNanos += batch.queueNanos();
                 snapshotTiming.captureNanos += batch.captureNanos();
-                writeBatch(out, batch.values(), snapshotTiming, null);
+                writeBatch(out, batch.values(), snapshotTiming, early ? checkpoint : null, true);
             }
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_SNAPSHOT_DONE);
             timing.mark("snapshot_sent");
@@ -182,6 +188,7 @@ public final class PresyncSender {
                     snapshotTiming.compressNanos / 1_000_000, snapshotTiming.writeNanos / 1_000_000);
             long snapshotAckStart = System.nanoTime();
             awaitAck(in, PresyncProtocol.TYPE_ACK_SNAPSHOT);
+            if (early) checkpoint.finish(); // 在冻结前完成暂存，等待期间主端仍继续模拟并记录增量。
             progress.accept("snapshot_done");
             timing.mark("snapshot_ack");
             LOGGER.info("预同步 {} 快照完成: 实发 {} 个区块，ack_wait_ms={}，进入增量追赶",
@@ -217,10 +224,6 @@ public final class PresyncSender {
             CompletableFuture.runAsync(source::validateFrozen, source.executor())
                     .get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             source.pauseUploads().get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            PresyncCheckpoint checkpoint = new PresyncCheckpoint(label, frame -> {
-                if (!channel.isOpen()) return CompletableFuture.failedFuture(new IOException("预同步已中止"));
-                return source.requestCheckpoint(frame);
-            });
             // 不能调用 saveAllChunks(true)：它等待 holder.chunkToSave，其中含等待
             // 他组归属的加载链；只有 COMMIT 才能解开该链，COMMIT 又在尾部之后。
             // 先发送旧存盘事件，再重采集内存最终态，避免旧 NBT 覆盖未保存修改。
@@ -238,6 +241,8 @@ public final class PresyncSender {
             sendPlayerData(out, checkpoint);
             // B 能看到 TAIL_DONE 时，中心已收齐全部最终快照，A 的普通上行仍保持暂停。
             int checkpointChunks = checkpoint.finish();
+            if (early) LOGGER.info("[P2P-DIAG] event=checkpoint_reuse tx={} chunks={} reused={}",
+                    label, checkpointChunks, checkpoint.reused());
             timing.mark("checkpoint_staged");
             PresyncProtocol.writeMarker(out, PresyncProtocol.TYPE_TAIL_DONE);
             Proof proof = new Proof(Sha256.toHex(digest.digest()), checkpointChunks);
@@ -290,7 +295,7 @@ public final class PresyncSender {
             timing.batches++;
             timing.queueNanos += batch.queueNanos();
             timing.captureNanos += batch.captureNanos();
-            writeBatch(out, batch.values(), timing, checkpoint);
+            writeBatch(out, batch.values(), timing, checkpoint, false);
         }
     }
 
@@ -331,40 +336,46 @@ public final class PresyncSender {
      * P2P 端按内容与时间拆开发送。只在发送线程按抓取顺序登记摘要、暂存并写流。
      */
     private void writeBatch(DataOutputStream out, java.util.List<Map.Entry<ChunkKey, CompoundTag>> values,
-                            SnapshotTiming timing, PresyncCheckpoint checkpoint) throws Exception {
+                            SnapshotTiming timing, PresyncCheckpoint checkpoint, boolean initial) throws Exception {
         // 同一批最多保留十六份双路压缩结果，失败后未派发的区块不继续占用计算池。
         for (int i = 0; i < values.size(); i += COMPRESSION_BATCH_CHUNKS) {
             var tasks = new java.util.ArrayList<CompletableFuture<EncodedChunk>>();
             for (int j = i; j < Math.min(i + COMPRESSION_BATCH_CHUNKS, values.size()); j++) {
                 var entry = values.get(j);
                 tasks.add(CompletableFuture.supplyAsync(() -> encode(entry.getKey(), entry.getValue(),
-                        checkpoint != null), imsng.player_to_player.util.ThreadPools.compute()));
+                        !initial), imsng.player_to_player.util.ThreadPools.compute()));
             }
             for (var task : tasks) {
                 long started = System.nanoTime();
                 EncodedChunk chunk = task.get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
                 timing.compressNanos += System.nanoTime() - started;
-                if (checkpoint != null) checkpoint.stageChunk(chunk.key(), chunk.checkpoint());
+                if (!initial) checkpoint.stageChunk(chunk.key(), chunk.checkpoint(),
+                        chunk.identity().digest(), chunk.identity().lastUpdate());
+                else if (checkpoint != null) checkpoint.preview(chunk.key(), chunk.content(), chunk.identity().digest());
                 writeEncoded(out, chunk, timing);
             }
         }
     }
 
-    private static EncodedChunk encode(ChunkKey key, CompoundTag tag, boolean checkpoint) {
+    private EncodedChunk encode(ChunkKey key, CompoundTag tag, boolean checkpoint) {
         Long stamp = null;
-        CompoundTag content = tag;
+        CompoundTag content = early ? CheckpointNbt.ordered(tag) : tag;
         if (tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
             // 原版每次序列化都会重写 LastUpdate。只拆这个字段，计划刻、方块实体等
             // 其余任何字段的变化仍按整块发送。浅复制根节点避免修改存盘线程共享的标签。
             stamp = tag.getLong("LastUpdate");
-            content = new CompoundTag();
-            for (String field : tag.getAllKeys()) {
-                if (!field.equals("LastUpdate")) content.put(field, tag.get(field));
+            if (early) content.remove("LastUpdate");
+            else {
+                content = new CompoundTag();
+                for (String field : tag.getAllKeys()) {
+                    if (!field.equals("LastUpdate")) content.put(field, tag.get(field));
+                }
             }
         }
         byte[] gzip = ChunkUploadService.compress(content);
         if (gzip == null) throw new IllegalStateException("预同步 NBT 压缩失败: " + key);
-        byte[] full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(tag);
+        if (early && checkpoint && stamp != null) content.putLong("LastUpdate", stamp);
+        byte[] full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(early ? content : tag);
         return new EncodedChunk(key, full, gzip, new SentChunk(Sha256.hex(gzip), stamp));
     }
 
@@ -438,6 +449,7 @@ public final class PresyncSender {
     /** 仅 executor/claimedChunks 与冻结标志可跨线程，捕获方法只在所属主线程调用。 */
     interface SnapshotSource {
         default boolean boundarySync() { return false; }
+        default boolean earlyCheckpoints() { return false; }
         Executor executor();
         Set<ChunkKey> claimedChunks();
         CompoundTag captureChunk(ChunkKey key);
@@ -451,13 +463,17 @@ public final class PresyncSender {
     private record MinecraftSnapshotSource(MinecraftServer server, ChunkClaimClient claims,
                                            String transferId, boolean boundarySync)
             implements SnapshotSource {
+        public boolean earlyCheckpoints() {
+            return imsng.player_to_player.core.NodeContext.get().config().prestageMergeCheckpoints;
+        }
         public Executor executor() { return GroupControlTasks.executor(server); }
         public CompletableFuture<Void> pauseUploads() {
             return GroupRuntime.pauseUploadsForTransfer(server, claims);
         }
         public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
             var conn = GroupRuntime.conn();
-            if (conn == null || !conn.isOpen() || !GroupRuntime.isTickFrozen()
+            boolean draft = "draft".equals(imsng.player_to_player.util.JsonUtil.getString(frame.json(), "kind", ""));
+            if (conn == null || !conn.isOpen() || (!GroupRuntime.isTickFrozen() && !(earlyCheckpoints() && draft))
                     || GroupRuntime.server() != server || GroupRuntime.claims() != claims)
                 return CompletableFuture.failedFuture(new IOException("合并检查点已失去原计算实例"));
             return conn.request(frame);

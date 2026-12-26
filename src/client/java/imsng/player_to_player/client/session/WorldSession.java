@@ -639,7 +639,8 @@ public final class WorldSession {
                 if (myGeneration != generation || !isCurrentConnection(conn)) return;
                 automaticRecovery = ctx.config().automaticPrimaryRecovery
                         && JsonUtil.getBoolean(ackJson, "automaticPrimaryRecovery", false);
-                WorkerProcess.registerForwarders(cc, conn, automaticRecovery);
+                WorkerProcess.registerForwarders(cc, conn, automaticRecovery, ctx.config().prestageMergeCheckpoints
+                        && JsonUtil.getBoolean(ackJson, "prestageMergeCheckpoints", false));
             }
             // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
             // 只处理正式会话；退出专用连接的重连由退出事务自己负责。

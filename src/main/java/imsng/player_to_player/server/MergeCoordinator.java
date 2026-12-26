@@ -485,7 +485,10 @@ public final class MergeCoordinator {
             boolean accepted = false;
             try {
                 MergeCheckpointBuffer buffer = session.checkpoint;
-                accepted = buffer != null && session.state == State.PRESYNCING
+                String kind = JsonUtil.getString(msg.json(), "kind", "");
+                boolean preview = "draft".equals(kind) || "reference".equals(kind);
+                accepted = (!preview || config.prestageMergeCheckpoints)
+                        && buffer != null && session.state == State.PRESYNCING
                         && session.participantsCurrent()
                         && buffer.offer(msg.json(), msg.binary(), registry, chunkData)
                         && session.state == State.PRESYNCING && session.participantsCurrent();

@@ -196,6 +196,51 @@ class PresyncSenderTest {
     }
 
     @Test
+    void earlyCheckpointsReferenceOnlyTheUnchangedContentAndRetryARejectedReference() throws Exception {
+        TestWorld world = new TestWorld();
+        world.early = true;
+        for (int i = 0; i < 160; ++i) {
+            var key = new ChunkKey("minecraft:overworld", i, 0);
+            var before = tag(key, 1);
+            before.putLong("LastUpdate", 100);
+            before.putByteArray("payload", new byte[2048]);
+            before.put("nested", reorderedSections(false));
+            world.chunks.put(key, before);
+        }
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            var proof = new PresyncSender(pair.a, world, "early-test", phase -> {
+                if (!"snapshot_done".equals(phase)) return;
+                world.chunks.replaceAll((key, old) -> {
+                    CompoundTag changed = old.copy();
+                    changed.putLong("LastUpdate", 101);
+                    changed.put("nested", reorderedSections(true));
+                    if (key.x() % 4 == 0) changed.putInt("revision", 2);
+                    return changed;
+                });
+            }).run();
+            assertEquals(160, proof.checkpointChunks());
+            assertEquals(160, world.drafts.size());
+            assertEquals(120, world.references);
+            assertEquals(42, world.checkpoints.size(), "40 个变化区块、1 个回退区块、1 名玩家");
+            var receiver = received.get(10, TimeUnit.SECONDS);
+            receiver.commit(Set.copyOf(world.chunks.keySet()), proof.tailDigest());
+            world.chunks.forEach((key, value) -> assertEquals(value, PresyncStore.take(key)));
+        }
+    }
+
+    // 同哈希键在复合标签中插入顺序不同，列表内部的内容仍完全相同。
+    private static ListTag reorderedSections(boolean reverse) {
+        var section = new CompoundTag();
+        section.putInt(reverse ? "Aa" : "BB", 1);
+        section.putInt(reverse ? "BB" : "Aa", 1);
+        section.putLong("LastUpdate", 99L); // 只能剥离区块根节点的时钟。
+        var list = new ListTag();
+        list.add(section);
+        return list;
+    }
+
+    @Test
     void parallelTailKeepsFullCheckpointAndExactPlayerVisibleStateAcrossBatches() throws Exception {
         TestWorld world = new TestWorld();
         // 跨越捕获批次、并行编码批次和回执窗口，混合纯时间变化和真实内容变化。
@@ -322,6 +367,85 @@ class PresyncSenderTest {
         });
     }
 
+    @Test
+    void replayThroughRealCheckpointBuffer() throws Exception {
+        String folder = System.getProperty("p2p.merge.replay");
+        Map<ChunkKey, CompoundTag> initial = new LinkedHashMap<>();
+        if (folder == null) {
+            for (int i = 0; i < 24; ++i) {
+                var key = new ChunkKey("minecraft:overworld", i, 0);
+                var tag = tag(key, i);
+                tag.put("sections", reorderedSections(false));
+                tag.putLong("LastUpdate", 100);
+                initial.put(key, tag);
+            }
+        } else readRegionSample(Path.of(folder), initial);
+        assertTrue(initial.size() > 2);
+        int rounds = folder == null ? 1 : 6;
+        for (int nanos : new int[]{0, 400}) {
+            for (int round = 0; round < rounds; ++round) {
+                for (boolean early : new boolean[]{false, true}) replay(initial, early, nanos);
+            }
+        }
+    }
+
+    private void replay(Map<ChunkKey, CompoundTag> initial, boolean early, int nanos) throws Exception {
+        TestWorld world = new TestWorld();
+        world.chunks.putAll(initial);
+        world.early = early;
+        UUID tx = UUID.randomUUID();
+        try (var center = new imsng.player_to_player.server.MergeReplayCenter(
+                UUID.fromString(world.playerId), tx, initial.keySet(), nanos);
+             Pair pair = new Pair()) {
+            world.center = center;
+            var received = receive(pair, world);
+            long start = System.nanoTime();
+            var proof = new PresyncSender(pair.a, world, tx.toString(), phase -> {
+                if (!"snapshot_done".equals(phase)) return;
+                int index = 0;
+                for (var entry : world.chunks.entrySet()) {
+                    CompoundTag updated = entry.getValue().copy();
+                    updated.putLong("LastUpdate", updated.getLong("LastUpdate") + 10);
+                    if (index++ % 3 == 0) updated.putLong("InhabitedTime", updated.getLong("InhabitedTime") + 43);
+                    entry.setValue(updated);
+                }
+            }).run();
+            long finish = System.nanoTime();
+            received.get(10, TimeUnit.SECONDS).commit(initial.keySet(), proof.tailDigest());
+            world.chunks.forEach((key, value) -> assertEquals(value, PresyncStore.take(key)));
+            center.verify(world.chunks, early, (finish - start) / 1_000_000, (finish - world.freezeAt) / 1_000_000);
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    /** 只读标准压缩的 FULL 地形，最多 660 列，不接触玩家数据或启动该目录中的模组。 */
+    private static void readRegionSample(Path folder, Map<ChunkKey, CompoundTag> output) throws Exception {
+        try (var files = Files.list(folder)) {
+            for (Path path : files.filter(p -> p.toString().endsWith(".mca")).sorted().toList()) {
+                try (var input = new java.io.RandomAccessFile(path.toFile(), "r")) {
+                    for (int i = 0; i < 1024; i++) {
+                        input.seek(i * 4L);
+                        int sector = input.readInt() >>> 8;
+                        if (sector < 2) continue;
+                        input.seek(sector * 4096L);
+                        int bytes = input.readInt() - 1;
+                        if (input.readUnsignedByte() != 2 || bytes <= 0 || bytes > 2 * 1024 * 1024) continue;
+                        byte[] compressed = new byte[bytes];
+                        input.readFully(compressed);
+                        try (var nbt = new java.io.DataInputStream(new java.util.zip.InflaterInputStream(
+                                new java.io.ByteArrayInputStream(compressed)))) {
+                            var tag = net.minecraft.nbt.NbtIo.read(nbt, net.minecraft.nbt.NbtAccounter.create(64L << 20));
+                            if (!tag.getString("Status").endsWith("full")) continue;
+                            output.put(new ChunkKey("minecraft:overworld", tag.getInt("xPos"), tag.getInt("zPos")), tag);
+                            if (output.size() >= 660) return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static CompoundTag tag(ChunkKey key, int revision) {
         CompoundTag tag = new CompoundTag();
         tag.putInt("xPos", key.x());
@@ -340,6 +464,12 @@ class PresyncSenderTest {
         boolean failFrozenCapture;
         CompoundTag player;
         boolean boundary;
+        boolean early;
+        imsng.player_to_player.server.MergeReplayCenter center;
+        long freezeAt;
+        final Map<String, byte[]> drafts = new LinkedHashMap<>();
+        int references;
+        public boolean earlyCheckpoints() { return early; }
         int captures;
         public boolean boundarySync() { return boundary; }
         public CompletableFuture<Void> pauseUploads() {
@@ -348,11 +478,26 @@ class PresyncSenderTest {
             return CompletableFuture.completedFuture(null);
         }
         public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
-            assertTrue(paused && frozen);
+            if (center != null) return center.request(frame);
             assertEquals(MessageType.MERGE_CHECKPOINT, frame.type());
-            checkpoints.put(frame.json().get("key").getAsString(), frame.binary());
+            String key = frame.json().get("key").getAsString();
+            String kind = frame.json().get("kind").getAsString();
+            boolean reject = rejectCheckpoint;
+            if ("draft".equals(kind)) {
+                assertFalse(frozen || paused);
+                drafts.put(key, frame.binary());
+            } else {
+                assertTrue(paused && frozen);
+                if ("reference".equals(kind)) {
+                    assertEquals(0, frame.binary().length);
+                    assertEquals(101, frame.json().get("lastUpdate").getAsLong());
+                    assertEquals(imsng.player_to_player.util.Sha256.hex(drafts.get(key)),
+                            frame.json().get("basis").getAsString());
+                    reject = ++references == 1;
+                } else checkpoints.put(key, frame.binary());
+            }
             JsonObject ack = new JsonObject();
-            ack.addProperty("accepted", !rejectCheckpoint);
+            ack.addProperty("accepted", !reject);
             return CompletableFuture.completedFuture(ControlMessage.of(MessageType.MERGE_CHECKPOINT, ack));
         }
         public Executor executor() { return Runnable::run; }
@@ -379,7 +524,10 @@ class PresyncSenderTest {
             tag.put("Pos", pos);
             return tag;
         }
-        public void setFrozen(boolean value) { frozen = value; }
+        public void setFrozen(boolean value) {
+            frozen = value;
+            if (frozen) freezeAt = System.nanoTime();
+        }
     }
 
     private static final class Pair implements AutoCloseable {

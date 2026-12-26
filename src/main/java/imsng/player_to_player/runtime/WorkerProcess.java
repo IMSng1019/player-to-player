@@ -45,6 +45,7 @@ public final class WorkerProcess {
     private static volatile JsonObject permissions;
     private static volatile ControlConnection registeredRemote;
     private static volatile ControlConnection recoveryRemote;
+    private static volatile ControlConnection earlyCheckpointRemote;
     private static volatile StandbyMirror standby;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
@@ -107,9 +108,15 @@ public final class WorkerProcess {
     }
 
     public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover) {
+        registerForwarders(client, remote, recover, false);
+    }
+
+    public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover,
+                                          boolean earlyCheckpoints) {
         synchronized (MEMBER_LOCK) {
             registeredRemote = remote;
             recoveryRemote = recover ? remote : null;
+            earlyCheckpointRemote = earlyCheckpoints ? remote : null;
             if (standby != null) standby.close();
             standby = recover ? createMirror(remote) : null;
             permissions = null;
@@ -123,6 +130,7 @@ public final class WorkerProcess {
                 if (connection == remote && registeredRemote == remote) {
                     registeredRemote = null;
                     recoveryRemote = null;
+                    earlyCheckpointRemote = null;
                     if (standby != null) standby.close();
                     standby = null;
                     permissions = null;
@@ -419,6 +427,7 @@ public final class WorkerProcess {
             spec.addProperty("worldIdentity", identity); spec.addProperty("claimRetrySeconds", NodeContext.get().config().chunkClaimRetrySeconds);
             spec.addProperty("commandRoutingSupported", true);
             spec.addProperty("automaticPrimaryRecovery", recoveryRemote == remote);
+            spec.addProperty("prestageMergeCheckpoints", earlyCheckpointRemote == remote);
             spec.addProperty("runtimeHash", runtimeHash);
             spec.addProperty("manifestHash", effective.globalHash());
             spec.add("primaryManifest", effective.toJson());

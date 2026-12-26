@@ -186,6 +186,7 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("commandRouting", 1);
         ack.addProperty("liveCompute", true);
         ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
+        ack.addProperty("prestageMergeCheckpoints", config.prestageMergeCheckpoints);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
 
         // 重连的客户端可能带着空权限名单：按其所在组强制重推一次（未入组则等待角色指派）

@@ -82,6 +82,7 @@ public final class WorkerBootstrap {
             context.setConfig(GlobalConfig.loadOrCreate(paths.globalConfig(), NodeMode.CLIENT));
             // 只对该计算进程生效。预热目录里旧的本机配置不能覆盖中心本次协商结果。
             context.config().automaticPrimaryRecovery = JsonUtil.getBoolean(spec, "automaticPrimaryRecovery", false);
+            context.config().prestageMergeCheckpoints = JsonUtil.getBoolean(spec, "prestageMergeCheckpoints", false);
             context.setMode(NodeMode.CLIENT);
             context.setClientId(UUID.fromString(spec.get("clientId").getAsString()));
             context.setGroupId(UUID.fromString(spec.get("groupId").getAsString()));

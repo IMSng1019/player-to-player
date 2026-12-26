@@ -110,6 +110,7 @@
   "minFreeMemoryBytes": 536870912,
   "primaryScoreMarginPercent": 15,
   "automaticPrimaryRecovery": true,
+  "prestageMergeCheckpoints": true,
   "standbyCacheMiB": 32,
   "standbyUploadKiBPerSecond": 256,
   "workerPrewarmMinFreeBytes": 4294967296,
@@ -138,6 +139,7 @@
 - `serverActsAsRelay`：服务端是否兼任中转端。
 - `controlPort` / `relayPort`：控制面和中转面端口，均独立于 Minecraft 原版端口。客户端侧的这两个值只在收不到服务端端口同步时作为回退。
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
+- `prestageMergeCheckpoints` 默认开启，在普通合并冻结前向中心暂存候选区块。带宽受限时可减少冻结阶段的上行，代价是额外的准备流量。见[冻结尾部对照测试](docs/verification/2026-12-26-merge-prestage.md)。
 - `automaticPrimaryRecovery` 默认开启。主端异常失联后，中心服在组成员、玩家文件和落点都能确认时组织接管，使用最近已确认的存档。未上传的修改可能丢失。见[自动接管条件与测试](docs/verification/2026-12-26-primary-recovery.md)。
 - `standbyCacheMiB` 是本机作为备用副端接收的区块缓存容量，默认 32 MiB，设为 0 关闭接收。`standbyUploadKiBPerSecond` 是作为主端给备用副端的发送限速，默认 256 KiB/s，设为 0 关闭发送。该链路可走中转，会消耗额外带宽，详见[只读备用副本](docs/verification/2026-12-26-primary-recovery.md#只读备用副本)。
 - `primaryScoreMarginPercent` 控制玩家加入在线组时主动换主需要的额外优势，默认 15%，设为 0 恢复原有决胜规则。现任未满足内存门槛时优先考虑能达标者。必须选出主端的合并、分离和正常退出不使用这个优势门槛。

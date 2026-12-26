@@ -673,6 +673,17 @@ public final class ChunkDataHandlers {
         }
     }
 
+    /** 预存内容只允许缺少根 LastUpdate。恢复时走与完整上传相同的解压、坐标、版本和附属列校验。 */
+    static byte[] restoreCheckpointClock(ChunkKey key, byte[] content, Long stamp) throws IOException {
+        var tag = decodeValidatedChunk(key, content, ExitPayloadProtocol.FRAGMENT_BYTES);
+        if (tag == null) return null;
+        if (stamp == null) return content;
+        if (tag.contains("LastUpdate")) return null;
+        tag = imsng.player_to_player.group.CheckpointNbt.ordered(tag);
+        tag.putLong("LastUpdate", stamp);
+        return imsng.player_to_player.group.ChunkUploadService.compress(tag);
+    }
+
     /** 断主接管只从已写入、可解码且到达 FULL 的目标列启动，缺失数据不能凭种子猜测。 */
     static boolean isRecoveryAnchor(DurableChunkJournal.Entry entry) throws IOException {
         var tag = decodeValidatedChunk(entry.key(), entry.payload(), ChunkDelta.MAX_PAYLOAD_BYTES);

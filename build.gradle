@@ -41,6 +41,10 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	// 仅读取显式指定的临时世界 region 目录，未指定时回放使用合成区块。
+	if (providers.gradleProperty('p2pMergeReplay').isPresent()) {
+		systemProperty 'p2p.merge.replay', file(providers.gradleProperty('p2pMergeReplay').get()).absolutePath
+	}
 }
 
 // Gradle/Loom仍使用自身JDK；显式选择验收JDK以验证目标Java17及其真实计算子进程。

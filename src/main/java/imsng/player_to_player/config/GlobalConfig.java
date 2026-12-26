@@ -109,6 +109,8 @@ public final class GlobalConfig {
 
     /** 当前组所有在线副端均有已确认的落点和玩家存档时，允许中心服在主端异常掉线后组织重连。 */
     public boolean automaticPrimaryRecovery = true;
+    /** 将合并时的候选区块提前暂存到中心，冻结后只传真正变化的内容与时间戳。 */
+    public boolean prestageMergeCheckpoints = true;
 
     /** 本机作为副端可用于已确认区块副本的内存上限。0 禁用本机接收。 */
     public int standbyCacheMiB = 32;
