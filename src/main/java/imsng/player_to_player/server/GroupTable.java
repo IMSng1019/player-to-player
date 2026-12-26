@@ -40,8 +40,15 @@ public final class GroupTable {
     // 同一个 UUID 经并组、再分离后可以重新成为同名组的主端，甚至沿用原 TCP 连接。
     // 以“这一次成员归属”持有上行顺序表。成员离组即撤销写权，旧 IO 任务只持有旧对象，
     // 不能把旧序号带进新任期。未换组的接管方及其成员则必须保持原序号。
-    private record Membership(UUID group, PlayerUploadOrder uploads) {
-        Membership(UUID group) { this(group, new PlayerUploadOrder()); }
+    private record Membership(UUID group, PlayerUploadOrder uploads) { }
+    private final java.util.function.LongSupplier durableEpoch;
+
+    public GroupTable() { this(() -> 0); }
+
+    GroupTable(java.util.function.LongSupplier durableEpoch) { this.durableEpoch = durableEpoch; }
+
+    private Membership newMembership(UUID group) {
+        return new Membership(group, new PlayerUploadOrder(durableEpoch.getAsLong()));
     }
     private final Map<UUID, Membership> memberToGroup = new ConcurrentHashMap<>();
 
@@ -147,7 +154,7 @@ public final class GroupTable {
                     ConcurrentHashMap.newKeySet());
             info.members().add(primaryClientId);
             groups.put(primaryClientId, info);
-            memberToGroup.put(primaryClientId, new Membership(primaryClientId));
+            memberToGroup.put(primaryClientId, newMembership(primaryClientId));
             LOGGER.info("组已创建: groupId={} (主客户端)", primaryClientId);
             return info;
         }
@@ -171,7 +178,7 @@ public final class GroupTable {
                 return false;
             }
             info.members().add(clientId);
-            memberToGroup.put(clientId, new Membership(groupId));
+            memberToGroup.put(clientId, newMembership(groupId));
             LOGGER.info("副客户端 {} 加入组 {}", clientId, groupId);
             return true;
         }
@@ -303,7 +310,7 @@ public final class GroupTable {
             else groups.put(newPrimary, merged);
             for (UUID member : merged.members()) {
                 if (continuing == null || !newPrimary.equals(groupOf(member))) {
-                    memberToGroup.put(member, new Membership(newPrimary));
+                    memberToGroup.put(member, newMembership(newPrimary));
                 }
             }
             LOGGER.info("组已合并: {} + {} → {} (主客户端 {}, {} 名成员)",
@@ -366,11 +373,31 @@ public final class GroupTable {
             fresh.members().addAll(departing);
             groups.put(newPrimary, fresh);
             for (UUID member : departing) {
-                memberToGroup.put(member, new Membership(newPrimary));
+                memberToGroup.put(member, newMembership(newPrimary));
             }
             LOGGER.info("组已分离: {} 名成员离开组 {} 组成新组 {}（主客户端 {}）",
                     departing.size(), groupId, newPrimary, newPrimary);
             return fresh;
+        }
+    }
+
+    /**
+     * 非正常断主只有中心可发布接任。上层已持有注册表锁，在组表锁内复核原组和
+     * 每个成员控制连接。先完成耐久撤销，后建立空占用的新组，失效的旧申请不可复活。
+     */
+    public boolean replaceLostPrimary(UUID source, UUID successor, Set<UUID> remaining,
+                                      BooleanSupplier confirmed, Runnable revoke) {
+        synchronized (lock) {
+            GroupInfo current = groups.get(source);
+            if (current == null || !source.equals(current.primaryClientId()) || remaining.contains(source)
+                    || !remaining.contains(successor) || groups.containsKey(successor)
+                    || current.members().size() != remaining.size() + 1
+                    || !current.members().containsAll(remaining) || !confirmed.getAsBoolean()) return false;
+            revoke.run();
+            // 所有 splitGroup 前置条件均在本锁内完成验证，期间不会另有加退组插入。
+            splitGroup(source, remaining, successor);
+            removeClientLocked(source);
+            return true;
         }
     }
 

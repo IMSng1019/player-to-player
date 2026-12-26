@@ -315,7 +315,12 @@ class SplitMonitorProcessSmokeTest {
         var manifest = EnvironmentScanner.scan(environment, java.util.List.of());
         Path folder = root.resolve("session");
         Files.createDirectories(folder);
+        boolean checkRecovery = realChunks && completeSplit && scenario.scene() == Scene.NORMAL
+                && !scenario.holdBoundaryClaim();
+        var hooks = new ControlClient(java.net.InetAddress.getLoopbackAddress().getHostAddress(), 1);
         try {
+            // 与实际渲染父进程走同一条预热/采样配置通路。测试不连接任何外部服务器。
+            if (checkRecovery) WorkerProcess.registerForwarders(hooks, remote, true);
             WorkerProcess.start(folder, environment, "world", folder.resolve("data"), "world", metadata.worldId(),
                     context.groupId(), remote, Map.of("eula", "true", "view-distance", Integer.toString(scenario.viewDistance()),
                             "simulation-distance", Integer.toString(scenario.simulationDistance())),
@@ -352,6 +357,20 @@ class SplitMonitorProcessSmokeTest {
                 fullReadiness = JsonUtil.parseObject(Files.readString(fullReady));
             }
             JsonObject request = prepared.get(scenario.holdBoundaryClaim() ? 15 : scenario.observationSeconds(), TimeUnit.SECONDS);
+            if (checkRecovery) {
+                assertNotNull(WorkerProcess.sample(), "必须收到真实计算服的 Tick 与待确认区块采样");
+                assertEquals(2, playerData.size());
+                for (byte[] data : playerData.values()) {
+                    var player = imsng.player_to_player.group.PlayerStateNbt.decodeValidated(data);
+                    var anchor = imsng.player_to_player.group.PlayerStateNbt.anchor(player);
+                    byte[] payload = chunkData.get(anchor);
+                    assertNotNull(payload, "旧组分离前，成员脚下必须已有中心恢复快照 " + anchor);
+                    var tag = net.minecraft.nbt.NbtIo.readCompressed(new java.io.ByteArrayInputStream(payload),
+                            net.minecraft.nbt.NbtAccounter.create(64L << 20));
+                    assertTrue(tag.getString("Status").endsWith("full"), "恢复快照必须是完整区块");
+                    assertTrue(tag.contains(imsng.player_to_player.group.ChunkState.KEY));
+                }
+            }
             // prepare 发生在十秒距离判定之后，至少应有一帧完整诊断，不能靠跳过采集消除竞态。
             var captured = JsonUtil.parseObject(Files.readString(root.resolve("before-prepare-runtime.json")));
             assertTrue(captured.has("trackedClaims"), "分离准备前的运行状态采集不完整");
@@ -494,6 +513,7 @@ class SplitMonitorProcessSmokeTest {
             throw new AssertionError("距离分离探针失败，目录=" + root + "\n"
                     + output.substring(Math.max(0, output.length() - 18000)) + "\n运行状态：" + state, failure);
         } finally {
+            hooks.close();
             if (heldClaim.get() != null && !heldClaim.get().isDone()) heldClaim.get().complete(heldReply.get());
             if (!collisions.isEmpty() && WorkerProcess.isRunning())
                 WorkerProcess.retireAfterTransfer(context.groupId()).get(15, TimeUnit.SECONDS);

@@ -185,6 +185,7 @@ public final class HelloHandler implements MessageHandler {
         // 否则保持老行为（本地执行 + 失败才上送）—— 混版本时双向都有安全网
         ack.addProperty("commandRouting", 1);
         ack.addProperty("liveCompute", true);
+        ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
 
         // 重连的客户端可能带着空权限名单：按其所在组强制重推一次（未入组则等待角色指派）

@@ -139,7 +139,8 @@ public final class ClientBootstrap {
         //    JOIN 在客户端主线程触发，WorldSession 内部立刻转交 io 线程，
         //    保证不阻塞渲染。
         // ---------------------------------------------------------------
-        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> WorldSession.onJoin(client));
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
+                WorldSession.onJoin(client, handler.getConnection()));
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
                 WorldSession.onLeave(client, handler.getConnection()));
 

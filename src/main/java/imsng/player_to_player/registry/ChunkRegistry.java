@@ -614,6 +614,34 @@ public final class ChunkRegistry {
     }
 
     /**
+     * 已确认掉线且其余成员同意从中心恢复。沿用注册表 -> 组表锁序，避免旧组解冻、
+     * 旧重连凭证与新主发放并存。这里没有旧主的最终包，不能伪造正常退出或给接管
+     * 进程预授一片它没有加载的地形，新主仍须从权威存档逐列申请。
+     */
+    public boolean recoverDisconnectedGroup(UUID source, UUID successor, Set<UUID> remaining,
+                                            GroupTable groups, BooleanSupplier confirmed) {
+        synchronized (persistLock) {
+            synchronized (claimLock) {
+                if (!exitFrozenGroups.contains(source) || isExitFrozen(successor)
+                        || !claimsOf(successor).isEmpty() || splitReservations.values().stream()
+                        .anyMatch(reservation -> source.equals(reservation.source()))) return false;
+                boolean committed = groups.replaceLostPrimary(source, successor, remaining, confirmed, () -> {
+                    // 单条日志同时删除占用、释放回执和断连凭证，刷写失败保留冻结重试。
+                    journal.appendRemoveGroup(source);
+                    claims.entrySet().removeIf(entry -> source.equals(entry.getValue().groupId()));
+                    removeReceiptsForGroupLocked(source);
+                    removeRecoveryLocked(source);
+                    markDirtyLocked();
+                });
+                if (!committed) return false;
+                exitFrozenGroups.remove(source);
+            }
+        }
+        notifyOwnershipChanged(source);
+        return true;
+    }
+
+    /**
      * 仅在重放退出事务后、开放网络前调用。原进程的组表已经消失，未被事务冻结的
      * 普通占用按断连释放。旧组成员没有持久化证据，只保留原有的单主完整清单恢复资格。
      * 按组写 WAL 后再删占用，失败的组不附加冻结标记，下轮启动重试不会误跳过它。

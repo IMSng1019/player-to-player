@@ -49,7 +49,8 @@ final class RuntimeReporter {
                 boolean secondary = role == ClientRole.SECONDARY;
                 var load = new RuntimeLoad(worker == null ? -1 : worker.tickMicros(),
                         worker == null ? 0 : worker.pendingChunks(), rttMillis, paths.direct(), paths.relayed(),
-                        secondary && WorkerProcess.hasPrewarm(connection), group, secondary,
+                        secondary && WorkerProcess.hasPrewarm(connection), group,
+                        secondary && WorldSession.recoveryReady(connection, group),
                         worker != null && worker.frozen(), 0, 0);
                 JsonObject json = score.toJson();
                 json.addProperty("clientId", player.toString());

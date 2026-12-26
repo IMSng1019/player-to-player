@@ -70,6 +70,7 @@ public final class ClientExitCoordinator {
 
     /** 暂停菜单必须在 ClientLevel.disconnect() 之前拦截。 */
     public static boolean interceptPauseDisconnect(PauseScreen pauseScreen) {
+        WorldSession.manualLeave();
         if (BYPASS_PAUSE_DISCONNECT.getAndSet(false)) {
             return false;
         }
@@ -87,6 +88,7 @@ public final class ClientExitCoordinator {
 
     /** @return true 表示 Mixin 必须取消本次原版 stop。 */
     public static boolean interceptStop(Minecraft minecraft) {
+        WorldSession.manualLeave();
         if (BYPASS_STOP.getAndSet(false)) {
             return false;
         }

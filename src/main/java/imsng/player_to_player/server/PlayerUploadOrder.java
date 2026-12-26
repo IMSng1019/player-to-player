@@ -13,12 +13,25 @@ import java.util.function.BooleanSupplier;
  * 的所有排队任务释放引用后，这份去重状态可回收；新控制连接拥有独立序号空间。</p>
  */
 final class PlayerUploadOrder {
+    // 中心分配给本次成员归属的日志起点。相同 UUID 的旧主留下的历史地形不能充当新落点。
+    final long joinedEpoch;
+
+    PlayerUploadOrder() { this(0); }
+    PlayerUploadOrder(long joinedEpoch) { this.joinedEpoch = joinedEpoch; }
+
     private static final class Confirmed {
         long sequence;
         String digest;
     }
 
     private final Map<Object, Map<UUID, Confirmed>> connections = new WeakHashMap<>();
+    // 每份顺序表只随一个玩家的本次组归属存活。异常接管须确认磁盘上的玩家文件
+    // 确实来自本次任期；老存档文件存在或 PLAYER_POS_UPDATE 到达均不足以证明这一点。
+    private volatile String lastDurableDigest;
+
+    boolean confirmed(String digest) {
+        return digest != null && digest.equals(lastDurableDigest);
+    }
 
     /** 生产调用必须已经持有PlayerDataFileStore的玩家写锁，避免不同主客户端并发替换文件。 */
     boolean write(Object connection, UUID playerId, long sequence, String digest,
@@ -38,6 +51,7 @@ final class PlayerUploadOrder {
             if (!writer.getAsBoolean()) return false; // 写盘失败不消耗序号，允许同帧可靠重试。
             latest.sequence = sequence;
             latest.digest = digest;
+            lastDurableDigest = digest;
             return true;
         }
     }

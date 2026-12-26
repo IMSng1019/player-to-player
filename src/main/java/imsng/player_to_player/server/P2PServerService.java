@@ -172,7 +172,7 @@ public final class P2PServerService {
         registry.startAutoPersist(); // 定期落盘（scheduler 驱动，崩溃最多丢一个周期）
         PlayerTable players = new PlayerTable();
         ComputeTable computes = new ComputeTable();
-        GroupTable groups = new GroupTable();
+        GroupTable groups = new GroupTable(durableJournal::durableEpoch);
         OwnershipChangeBroadcaster ownershipBroadcaster = new OwnershipChangeBroadcaster(groups);
         registry.setOwnershipChangeListener(ownershipBroadcaster::changed);
 
@@ -414,7 +414,10 @@ public final class P2PServerService {
                 paths.registryDir(), java.util.UUID.fromString(worldMarker.instanceId));
 
         // e. 断连等待不得占住 Netty 事件循环。完成旧 BEGIN 后才判断是否需要普通释放。
-        var cleanupQueue = new DisconnectCleanupQueue(registry, groups, disconnectCleanups, chunkData::flushAll);
+        var recovery = new PrimaryRecovery(config, groups, computes, players, registry, durableJournal,
+                server.getWorldPath(LevelResource.PLAYER_DATA_DIR), permissions::pushAll, merges::queueFollowers,
+                () -> running && controlServer == control);
+        var cleanupQueue = new DisconnectCleanupQueue(registry, groups, disconnectCleanups, chunkData::flushAll, recovery);
         control.onDisconnect(conn -> {
             UUID peerId = conn.peerId();
             if (peerId == null) return;

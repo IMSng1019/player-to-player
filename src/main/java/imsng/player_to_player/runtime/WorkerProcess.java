@@ -44,6 +44,7 @@ public final class WorkerProcess {
     private static volatile java.util.function.BiConsumer<ControlConnection, String> metadataRestartListener;
     private static volatile JsonObject permissions;
     private static volatile ControlConnection registeredRemote;
+    private static volatile ControlConnection recoveryRemote;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
     private static final Object MEMBER_LOCK = new Object();
@@ -101,8 +102,13 @@ public final class WorkerProcess {
 
     /** 必须在首次 ROLE_REQUEST 前注册，权限提前到达时也缓存并在子服就绪前重放。 */
     public static void registerForwarders(ControlClient client, ControlConnection remote) {
+        registerForwarders(client, remote, false);
+    }
+
+    public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover) {
         synchronized (MEMBER_LOCK) {
             registeredRemote = remote;
+            recoveryRemote = recover ? remote : null;
             permissions = null;
             members = Map.of();
             PlayerDirectory.SESSION.reset();
@@ -113,6 +119,7 @@ public final class WorkerProcess {
             synchronized (MEMBER_LOCK) {
                 if (connection == remote && registeredRemote == remote) {
                     registeredRemote = null;
+                    recoveryRemote = null;
                     permissions = null;
                     members = Map.of();
                     PlayerDirectory.SESSION.reset();
@@ -380,6 +387,7 @@ public final class WorkerProcess {
             spec.addProperty("playerName", NodeContext.get().playerName()); spec.addProperty("groupId", group.toString());
             spec.addProperty("worldIdentity", identity); spec.addProperty("claimRetrySeconds", NodeContext.get().config().chunkClaimRetrySeconds);
             spec.addProperty("commandRoutingSupported", true);
+            spec.addProperty("automaticPrimaryRecovery", recoveryRemote == remote);
             spec.addProperty("runtimeHash", runtimeHash);
             spec.addProperty("manifestHash", effective.globalHash());
             spec.add("primaryManifest", effective.toJson());

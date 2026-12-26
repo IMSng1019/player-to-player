@@ -109,6 +109,7 @@
   "chunkJournalSegmentMiB": 64,
   "minFreeMemoryBytes": 536870912,
   "primaryScoreMarginPercent": 15,
+  "automaticPrimaryRecovery": true,
   "workerPrewarmMinFreeBytes": 4294967296,
   "geekbenchLookupEnabled": true,
   "nonEnvironmentPaths": [],
@@ -135,6 +136,7 @@
 - `serverActsAsRelay`：服务端是否兼任中转端。
 - `controlPort` / `relayPort`：控制面和中转面端口，均独立于 Minecraft 原版端口。客户端侧的这两个值只在收不到服务端端口同步时作为回退。
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
+- `automaticPrimaryRecovery` 默认开启。主端异常失联后，中心服在组成员、玩家文件和落点都能确认时组织接管，使用最近已确认的存档。未上传的修改可能丢失。见[自动接管条件与测试](docs/verification/2026-12-26-primary-recovery.md)。
 - `primaryScoreMarginPercent` 控制玩家加入在线组时主动换主需要的额外优势，默认 15%，设为 0 恢复原有决胜规则。现任未满足内存门槛时优先考虑能达标者。必须选出主端的合并、分离和正常退出不使用这个优势门槛。
 - 登录时采集可用物理内存，进入组世界后约每 5 秒刷新一次。计算服平均 Tick 超过 40 ms、控制往返超过 60 ms、待确认区块超过 16 个时按超额扣分，三项分别最多扣基础分的 30%、15%、10%。动态报告超过 20 秒视为失效。数据由客户端报告，仅用于调度和诊断。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。

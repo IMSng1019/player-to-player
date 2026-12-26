@@ -22,22 +22,29 @@ import java.util.concurrent.TimeUnit;
 final class DisconnectCleanupQueue implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/server");
     private static final Runnable NO_CLEANUP = () -> { };
-    private record Job(UUID peer, Set<UUID> members, CompletableFuture<Void> done) { }
+    private record Job(UUID peer, Set<UUID> members, CompletableFuture<Void> done, PrimaryRecovery.Plan plan) { }
 
     private final ChunkRegistry registry;
     private final GroupTable groups;
     private final DisconnectCleanupBarrier barriers;
     private final Runnable flush;
+    private final PrimaryRecovery recovery;
     private final ScheduledExecutorService worker = Executors.newScheduledThreadPool(
             1, ThreadPools.namedFactory("p2p-disconnect"));
     private final List<Job> waiting = new ArrayList<>();
 
     DisconnectCleanupQueue(ChunkRegistry registry, GroupTable groups,
                            DisconnectCleanupBarrier barriers, Runnable flush) {
+        this(registry, groups, barriers, flush, null);
+    }
+
+    DisconnectCleanupQueue(ChunkRegistry registry, GroupTable groups,
+                           DisconnectCleanupBarrier barriers, Runnable flush, PrimaryRecovery recovery) {
         this.registry = registry;
         this.groups = groups;
         this.barriers = barriers;
         this.flush = flush;
+        this.recovery = recovery;
     }
 
     /**
@@ -57,9 +64,23 @@ final class DisconnectCleanupQueue implements AutoCloseable {
         // 注册表锁必须在组表锁之外获取，与 merge/split 提交的锁顺序一致。
         registry.freezeForDisconnect(peer);
         Set<UUID> members = groups.membersOf(peer);
-        Job job = new Job(peer, members.contains(peer) ? members : Set.of(peer), new CompletableFuture<>());
+        Job job = new Job(peer, members.contains(peer) ? members : Set.of(peer), new CompletableFuture<>(), null);
         barriers.publish(peer, job.done());
-        return () -> enqueue(job);
+        return () -> {
+            if (recovery == null || job.members().size() < 2) {
+                enqueue(job);
+                return;
+            }
+            try {
+                recovery.prepare(peer, job.members()).whenComplete((plan, error) -> {
+                    if (error != null) LOGGER.warn("断主准备失败，保留正常断连恢复流程", error);
+                    enqueue(plan == null ? job : new Job(peer, job.members(), job.done(), plan));
+                });
+            } catch (RuntimeException failed) {
+                LOGGER.warn("无法投递断主准备，改走正常断连恢复流程", failed);
+                enqueue(job);
+            }
+        };
     }
 
     private synchronized void enqueue(Job job) {
@@ -87,6 +108,10 @@ final class DisconnectCleanupQueue implements AutoCloseable {
         }
         for (Job job : batch) {
             try {
+                if (job.plan() != null && recovery.commit(job.plan())) {
+                    job.done().complete(null);
+                    continue;
+                }
                 int released = registry.releaseAllDurably(job.peer(), job.members(), groups);
                 job.done().complete(null);
                 LOGGER.info("客户端断开清理完成: {}，耐久释放 {} 个区块", job.peer(), released);

@@ -107,6 +107,9 @@ public final class GlobalConfig {
     /** 仅加入已运行组时生效。新玩家综合分需要高出此百分比才主动换主，0 恢复旧比较。 */
     public int primaryScoreMarginPercent = 15;
 
+    /** 当前组所有在线副端均有已确认的落点和玩家存档时，允许中心服在主端异常掉线后组织重连。 */
+    public boolean automaticPrimaryRecovery = true;
+
     /** 是否启用 Geekbench 非官方 API 查询单核算力（失败自动降级为本地跑分）。 */
     public boolean geekbenchLookupEnabled = true;
 

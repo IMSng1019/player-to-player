@@ -664,7 +664,15 @@ public final class ChunkDataHandlers {
         }
     }
 
-    private CompoundTag decodeValidatedChunk(ChunkKey key, byte[] gzipNbt,
+    /** 断主接管只从已写入、可解码且到达 FULL 的目标列启动，缺失数据不能凭种子猜测。 */
+    static boolean isRecoveryAnchor(DurableChunkJournal.Entry entry) throws IOException {
+        var tag = decodeValidatedChunk(entry.key(), entry.payload(), ChunkDelta.MAX_PAYLOAD_BYTES);
+        if (tag == null || !tag.contains(ChunkState.KEY)) return false;
+        String status = tag.getString("Status");
+        return "minecraft:full".equals(status) || "full".equals(status);
+    }
+
+    private static CompoundTag decodeValidatedChunk(ChunkKey key, byte[] gzipNbt,
                                               int maxCompressedBytes)
             throws IOException {
         if (gzipNbt == null || gzipNbt.length == 0

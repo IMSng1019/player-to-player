@@ -82,6 +82,9 @@ public final class WorldSession {
     /** 当前活跃会话的控制客户端；null = 无会话。读写均在 {@link #SESSION_LOCK} 内。 */
     private static volatile ControlClient controlClient;
     private static volatile RuntimeReporter reporter;
+    private static volatile boolean automaticRecovery;
+    private static final imsng.player_to_player.group.SecondaryRecoveryWindow<ControlConnection> RECOVERY =
+            new imsng.player_to_player.group.SecondaryRecoveryWindow<>(System::nanoTime);
 
     /** 退出事务断线重连所需的物理服会话身份；均在 SESSION_LOCK 内读写。 */
     private static String sessionHost;
@@ -136,7 +139,9 @@ public final class WorldSession {
             id = UUID.fromString(JsonUtil.getString(message.json(), "splitId", ""));
             source = UUID.fromString(JsonUtil.getString(message.json(), "groupId", ""));
         } catch (IllegalArgumentException invalid) { return; }
-        boolean primaryExit = "primary_exit".equals(JsonUtil.getString(message.json(), "reason", ""));
+        String reason = JsonUtil.getString(message.json(), "reason", "");
+        boolean primaryLost = "primary_lost".equals(reason);
+        boolean primaryExit = primaryLost || "primary_exit".equals(reason);
         boolean reloadSource = JsonUtil.getBoolean(message.json(), "reloadSource", false);
         Minecraft client = Minecraft.getInstance();
         client.execute(() -> {
@@ -148,13 +153,20 @@ public final class WorldSession {
                     // ConnectScreen 的半登录连接由原版界面管理，level=null 时切走界面
                     // 不会取消它；先拒绝本轮，让 EXIT_BEGIN 重试等待登录完成。已完成的
                     // 普通分离等待也没有 level，但允许同源退出接替；同一退出重试幂等 ACK。
-                    if (context.clientRole() == ClientRole.SECONDARY && source.equals(context.groupId())
-                            && (client.level != null || HANDOFF_PREPARATION.isPrepared())) {
+                    // 突发断线时旧游戏通道可能先于控制通知关闭。只接受本次成功 JOIN 的
+                    // 原组，不能让旧服的迟到消息从主菜单或另一个登录界面拉回玩家。
+                    boolean sameWait = id.equals(pendingSplit) && HANDOFF_PREPARATION.isPrepared();
+                    boolean canPrepare = primaryLost
+                            ? sameWait || (pendingSplit == null && recoveryReady(conn, source)
+                                && (client.level != null || RECOVERY.waiting() && !leftDisconnectScreen(client)))
+                            : client.level != null || HANDOFF_PREPARATION.isPrepared();
+                    if (context.clientRole() == ClientRole.SECONDARY && source.equals(context.groupId()) && canPrepare) {
                         accepted = HANDOFF_PREPARATION.prepare(id, source, () -> {
+                            RECOVERY.clear();
                             pendingSplit = id;
                             pendingSourceReload = null;
                             pendingSplitDeadline = System.currentTimeMillis() + 180_000;
-                            SwitchTelemetry.begin("primary_exit", id.toString());
+                            SwitchTelemetry.begin(reason, id.toString());
                             // 必须先在切换作用域内断开旧游戏连接，保留中心控制会话；
                             // ACK 之后旧主才可停服，不能让普通 DISCONNECT 抢先拆掉本会话。
                             WorldSwitcher.disconnectForSwitchNow(client);
@@ -192,6 +204,7 @@ public final class WorldSession {
                     || (context.clientRole() != ClientRole.SECONDARY && !sourcePrimary)
                     || !source.equals(context.groupId()) || id.equals(pendingSplit)) return;
             HANDOFF_PREPARATION.prepareSplit(id, source, () -> {
+                RECOVERY.clear();
                 pendingSplit = id;
                 pendingSourceReload = sourcePrimary ? id : null;
                 pendingSplitDeadline = System.currentTimeMillis() + 180_000;
@@ -205,10 +218,25 @@ public final class WorldSession {
         });
     }
 
+    static boolean recoveryReady(ControlConnection conn, UUID group) {
+        return automaticRecovery && isCurrentConnection(conn) && RECOVERY.eligible(conn, group);
+    }
+
+    /** 暂停菜单的退出和关闭窗口都属于用户意图，不能在主端随后崩溃时擅自重连。 */
+    static void manualLeave() { RECOVERY.clear(); }
+
+    private static boolean leftDisconnectScreen(Minecraft client) {
+        return client.screen instanceof net.minecraft.client.gui.screens.TitleScreen
+                || client.screen instanceof net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen
+                || client.screen instanceof net.minecraft.client.gui.screens.ConnectScreen;
+    }
+
     /** 即使控制连接或服务端通知丢失，等待界面也有明确失败终点。 */
     static void tickPendingSplit(Minecraft client) {
+        ControlConnection expired = RECOVERY.dismiss(leftDisconnectScreen(client));
+        if (expired != null) teardownSession(expired);
         RuntimeReporter current = reporter;
-        if (current != null && pendingSplit == null && client.level != null
+        if (current != null && pendingSplit == null && (client.level != null || RECOVERY.waiting())
                 && !ClientExitCoordinator.isActive()) current.tick();
         if (pendingSplit != null && System.currentTimeMillis() > pendingSplitDeadline) {
             LOGGER.warn("[P2P-DIAG] event=handoff_timeout tx={} group={}", pendingSplit, NodeContext.get().groupId());
@@ -304,7 +332,11 @@ public final class WorldSession {
     }
 
     /** 加入世界（客户端主线程回调；立即转后台）。 */
-    public static void onJoin(Minecraft client) {
+    public static void onJoin(Minecraft client, net.minecraft.network.Connection game) {
+        // 其他模组也可能不经主菜单直接切服，旧的候选窗口在任何下一次 JOIN 时都应关闭。
+        ControlConnection abandoned = RECOVERY.dismiss(true);
+        if (abandoned != null) teardownSession(abandoned);
+        RECOVERY.clear();
         // 单人/本地联机世界没有 P2P 服务端可连，直接忽略。
         // 注意主客户端自己的本地组世界也命中 isLocalServer —— 正确：它的会话
         // 早在加入物理服务端时就建立了，切换期间被切换旗标保住，无需重建。
@@ -335,7 +367,10 @@ public final class WorldSession {
             }
             if (context.clientRole() == ClientRole.SECONDARY) {
                 ControlClient active = controlClient;
-                if (active != null) prewarmSecondary(active.connection(), context);
+                if (active != null) {
+                    if (automaticRecovery) RECOVERY.joined(active.connection(), game, group);
+                    prewarmSecondary(active.connection(), context);
+                }
             }
             LOGGER.info("[P2P-DIAG] event=group_joined generation={} tx={} client={} group={} role={}",
                     generation, transaction, context.clientId(), group, context.clientRole());
@@ -398,6 +433,12 @@ public final class WorldSession {
             LOGGER.info("独立计算进程仍在运行，延迟拆除 P2P 会话");
             return;
         }
+        if (pendingSplit == null && NodeContext.get().clientRole() == ClientRole.SECONDARY
+                && RECOVERY.lost(connection)) {
+            LOGGER.info("[P2P-DIAG] event=secondary_wait_center generation={} group={}",
+                    generation, NodeContext.get().groupId());
+            return;
+        }
         teardownSession();
     }
 
@@ -415,6 +456,8 @@ public final class WorldSession {
             if (expected != null && (controlClient == null || controlClient.connection() != expected)) return;
             SwitchTelemetry.finish("session_closed");
             reporter = null;
+            automaticRecovery = false;
+            RECOVERY.clear();
             EnvironmentLiveUpdates.stop();
             WorkerProcess.closeSession();
             clearPendingTransition();
@@ -592,7 +635,12 @@ public final class WorldSession {
             // 区块拒绝触发面（服务端可能在角色指派后的任意时刻下发合并计划）
             MergeClient.register(cc, conn);
             // 世界逻辑消息由实际运行独立服务端的 worker 消费，渲染进程仅持有中心会话。
-            WorkerProcess.registerForwarders(cc, conn);
+            synchronized (SESSION_LOCK) {
+                if (myGeneration != generation || !isCurrentConnection(conn)) return;
+                automaticRecovery = ctx.config().automaticPrimaryRecovery
+                        && JsonUtil.getBoolean(ackJson, "automaticPrimaryRecovery", false);
+                WorkerProcess.registerForwarders(cc, conn, automaticRecovery);
+            }
             // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
             // 只处理正式会话；退出专用连接的重连由退出事务自己负责。
             cc.onDisconnect(closed -> {

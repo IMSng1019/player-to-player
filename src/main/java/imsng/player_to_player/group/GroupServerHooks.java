@@ -50,6 +50,7 @@ public final class GroupServerHooks {
 
     /** END_SERVER_TICK 计数器（仅服务器主线程读写）。 */
     private static int tickCounter;
+    private static RecoveryAnchorSampler recovery = new RecoveryAnchorSampler();
 
     private GroupServerHooks() {
     }
@@ -68,6 +69,7 @@ public final class GroupServerHooks {
         // 最终区块状态丢失上行；完全停止后再解除并通知会话层做延迟拆除
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             SplitMonitor.reset(); // 分离计时状态不得跨世界残留
+            recovery = new RecoveryAnchorSampler();
             PearlHandoff.reset(); // 珍珠探测/交接在途状态同理（Phase 4）
             PortalPreloader.reset(); // 传送门预检限速表同理（Phase 4）
             GroupRuntime.detach(server);
@@ -223,6 +225,7 @@ public final class GroupServerHooks {
         }
         ++tickCounter;
         if (tickCounter % SPLIT_CHECK_INTERVAL_TICKS == 0 || SplitMonitor.draining()) SplitMonitor.tick(server);
+        if (NodeContext.get().config().automaticPrimaryRecovery) recovery.tick(server, tickCounter);
         if (tickCounter % POS_REPORT_INTERVAL_TICKS != 0) {
             return;
         }

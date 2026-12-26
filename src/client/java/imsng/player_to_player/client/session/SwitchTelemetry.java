@@ -25,6 +25,7 @@ public final class SwitchTelemetry {
         displayStatus = switch (reason) {
             case "split" -> "正在等待原组保存并卸载交接区域";
             case "primary_exit" -> "主客户端正在退出，等待保存后接管组世界";
+            case "primary_lost" -> "主客户端已离线，正在从最近确认的存档恢复";
             default -> "正在连接服务端";
         };
     }
@@ -67,11 +68,11 @@ public final class SwitchTelemetry {
     public static void tick(Minecraft client) {
         // 合并确认可能同步回调网络和会话清理，不能持有计时器锁。
         imsng.player_to_player.client.group.MergeClient.tickRedirect(client);
+        WorldSession.tickPendingSplit(client);
         tickDisplay(client);
     }
 
     private static synchronized void tickDisplay(Minecraft client) {
-        WorldSession.tickPendingSplit(client);
         if (active == null) return;
         // 原版在登录/配置阶段掉线时可能根本没有 PLAY 的断开回调。
         // 每次切换只记一次界面状态，不采集服务端返回的任意断线文本，也不干预界面处理。
