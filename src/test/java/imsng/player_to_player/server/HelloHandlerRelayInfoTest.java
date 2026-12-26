@@ -13,6 +13,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * 仍必须报告实际绑定的中转端口；外部中转与"不兼任中转"不得被端口同步值覆盖。
  */
 class HelloHandlerRelayInfoTest {
+    @Test void controlPortTracksOnlyTheActivePublication() {
+        PortSyncServer.clear();
+        org.junit.jupiter.api.Assertions.assertEquals(0, PortSyncServer.publishedControlPort());
+        PortSyncServer.publish(41923, 0);
+        org.junit.jupiter.api.Assertions.assertEquals(41923, PortSyncServer.publishedControlPort());
+        PortSyncServer.clear();
+        org.junit.jupiter.api.Assertions.assertEquals(0, PortSyncServer.publishedControlPort());
+    }
+
 
     @AfterEach
     void clearPublishedPorts() {

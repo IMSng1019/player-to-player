@@ -124,6 +124,12 @@ public final class PortSyncServer {
         return ports != null ? ports.relayPort() : 0;
     }
 
+    /** 本次真实绑定的控制端口。监听前或清场后返回 0，避免预分配再释放端口引起竞态。 */
+    public static int publishedControlPort() {
+        Ports ports = published;
+        return ports != null ? ports.controlPort() : 0;
+    }
+
     /** 端口快照。 */
     public record Ports(int controlPort, int relayPort) {
     }

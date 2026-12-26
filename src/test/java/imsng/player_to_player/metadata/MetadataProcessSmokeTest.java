@@ -51,7 +51,6 @@ class MetadataProcessSmokeTest {
         development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
                 RuntimeLaunchCommand.DevelopmentSpec.class);
         Path fixture = createObserverFixture();
-        int controlPort = freePort();
         Path centerRoot = root.resolve("idle-center");
         Files.createDirectories(centerRoot.resolve("mods"));
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
@@ -61,7 +60,7 @@ class MetadataProcessSmokeTest {
         Files.createDirectories(centerRoot.resolve("player-to-player"));
         GlobalConfig config = new GlobalConfig();
         config.mode = "server";
-        config.controlPort = controlPort;
+        config.controlPort = 0;
         config.serverActsAsRelay = false;
         config.geekbenchLookupEnabled = false;
         config.nonEnvironmentPaths.addAll(List.of("metadata-smoke-status.json", "metadata-smoke-status.tmp",
@@ -101,6 +100,7 @@ class MetadataProcessSmokeTest {
             center.getOutputStream().flush();
             waitUntil("控制台查询包含无人强加载区块", Duration.ofSeconds(10),
                     () -> tail(log).contains("[57, -43]"));
+            int controlPort = boundControlPort(centerRoot);
             EnvironmentPreflightInfo environment = preflight(controlPort);
             try (WorkerNode joining = new WorkerNode("returning", controlPort, environment, fixture)) {
                 // 建立正式控制会话并请求角色，确认无需游戏客户端也能完成中心交回。
@@ -167,7 +167,6 @@ class MetadataProcessSmokeTest {
         development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
                 RuntimeLaunchCommand.DevelopmentSpec.class);
         Path fixture = createObserverFixture();
-        int controlPort = freePort();
         Path centerRoot = root.resolve("center");
         Files.createDirectories(centerRoot.resolve("mods"));
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
@@ -177,7 +176,7 @@ class MetadataProcessSmokeTest {
                 + "\nonline-mode=false\nview-distance=2\nsimulation-distance=2\nmax-tick-time=-1\nlevel-seed=817024\n");
         Files.createDirectories(centerRoot.resolve("player-to-player"));
         GlobalConfig config = new GlobalConfig();
-        config.mode = "server"; config.controlPort = controlPort; config.serverActsAsRelay = false;
+        config.mode = "server"; config.controlPort = 0; config.serverActsAsRelay = false;
         config.geekbenchLookupEnabled = false;
         config.nonEnvironmentPaths.add("metadata-smoke-status.json");
         config.nonEnvironmentPaths.add("metadata-smoke-status.tmp");
@@ -193,6 +192,7 @@ class MetadataProcessSmokeTest {
                 if (!center.isAlive()) throw new IllegalStateException("中心服务端提前退出: " + center.exitValue());
                 return Files.isRegularFile(centerRoot.resolve("metadata-smoke-status.json"));
             });
+            int controlPort = boundControlPort(centerRoot);
             EnvironmentPreflightInfo environment = preflight(controlPort);
             first = new WorkerNode("first", controlPort, environment, fixture);
             second = new WorkerNode("second", controlPort, environment, fixture);
@@ -1071,6 +1071,7 @@ class MetadataProcessSmokeTest {
                                     json.addProperty("itemTicks", idleItem == null ? 0 : idleItem.tickCount);
                                 }
                                 json.addProperty("sample", samples / 5);
+                                json.addProperty("controlPort", imsng.player_to_player.server.PortSyncServer.publishedControlPort());
                                 json.addProperty("frozen", imsng.player_to_player.group.GroupRuntime.isTickFrozen());
                                 json.addProperty("dayTime", server.overworld().getDayTime());
                                 json.addProperty("gameTime", server.overworld().getGameTime());
@@ -1186,8 +1187,12 @@ class MetadataProcessSmokeTest {
     private static void assertAccepted(ControlMessage message) {
         assertTrue(message.type() != MessageType.ERROR && JsonUtil.getBoolean(message.json(), "accepted", false), message.json().toString());
     }
-    private static int freePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) { return socket.getLocalPort(); }
+    /** 先绑定再读取真实端口。旧的“探测后释放”在密集回环联测中会与游戏监听器或其他测试抢占。 */
+    private static int boundControlPort(Path center) throws IOException {
+        var status = JsonUtil.readFile(center.resolve("metadata-smoke-status.json"), JsonObject.class);
+        int port = JsonUtil.getInt(status, "controlPort", 0);
+        if (port < 1 || port > 65535) throw new IOException("中心尚未发布实际控制端口");
+        return port;
     }
     private static Path javaExecutable() { return Path.of(System.getProperty("java.home"), "bin", System.getProperty("os.name").contains("Windows") ? "java.exe" : "java"); }
     private static void waitUntil(String description, Duration timeout, BooleanSupplier condition) throws Exception {
