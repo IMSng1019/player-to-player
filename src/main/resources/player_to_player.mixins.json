@@ -41,6 +41,8 @@
 		"MetadataDragonAccess",
 		"MetadataLevelSaveMixin",
 		"MetadataCommandMixin",
+		"PlayerAdvancementsMixin",
+		"PlayerStatsMixin",
 		"PlayerListMixin",
 		"ServerChunkCacheMainThreadExecutorMixin",
 		"ServerLevelMixin",

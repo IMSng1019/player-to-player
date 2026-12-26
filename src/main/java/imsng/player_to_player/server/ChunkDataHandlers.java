@@ -83,6 +83,7 @@ public final class ChunkDataHandlers {
     private final ChunkRegistry registry;
     private final ChunkWriteCoordinator writes = new ChunkWriteCoordinator();
     private final java.util.Set<ChunkKey> tickWrites = new java.util.HashSet<>();
+    private final java.util.Set<UUID> tickPlayers = new java.util.HashSet<>();
     private final Object tickDrain = new Object();
     private boolean tickScheduled;
     private final ChunkUploadQueue uploadQueue = new ChunkUploadQueue(ThreadPools.io());
@@ -619,10 +620,13 @@ public final class ChunkDataHandlers {
         });
     }
 
+    boolean canDeferProfiles() { return server != null && durableJournal != null; }
+
     /** 网络确认以 WAL 为准。两秒内反复更新同一列只保留坐标，落盘时再读当前最新值。 */
     void materializeTick(imsng.player_to_player.group.TickFrame frame) {
         if (server == null || durableJournal == null) return;
         synchronized (tickWrites) {
+            tickPlayers.addAll(frame.playerIds());
             for (var column : frame.columns()) tickWrites.add(column.key());
             if (tickScheduled) return;
             tickScheduled = true;
@@ -633,13 +637,24 @@ public final class ChunkDataHandlers {
         }
     }
 
-    private void drainTickWrites() {
+    void drainTickWrites() {
         synchronized (tickDrain) {
             java.util.List<ChunkKey> pending;
+            java.util.List<UUID> profiles;
             synchronized (tickWrites) {
-                if (tickWrites.isEmpty()) return;
+                if (tickWrites.isEmpty() && tickPlayers.isEmpty()) return;
                 pending = java.util.List.copyOf(tickWrites);
+                profiles = java.util.List.copyOf(tickPlayers);
                 tickWrites.clear();
+                tickPlayers.clear();
+            }
+            if (!profiles.isEmpty()) {
+                var directory = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR);
+                for (var player : profiles) {
+                    if (!PlayerDataFileStore.refreshProgress(directory, player)) {
+                        synchronized (tickWrites) { tickPlayers.add(player); }
+                    }
+                }
             }
             for (var key : pending) {
                 try {

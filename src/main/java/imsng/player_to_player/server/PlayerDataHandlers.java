@@ -135,8 +135,7 @@ public final class PlayerDataHandlers {
             ServerPlayer online = server.getPlayerList().getPlayer(playerId);
             if (online != null) {
                 try {
-                    byte[] gzip = PlayerStateNbt.encode(
-                            online.saveWithoutId(new CompoundTag()));
+                    byte[] gzip = captureOnline(online);
                     sendPlayerData(conn, msg, playerId, gzip, "在线快照");
                 } catch (Exception e) {
                     sendReadError(conn, msg, playerId, e);
@@ -160,8 +159,7 @@ public final class PlayerDataHandlers {
                     server.execute(() -> {
                         try {
                             ServerPlayer online = server.getPlayerList().getPlayer(playerId);
-                            byte[] initial = online == null ? null : PlayerStateNbt.encode(
-                                    online.saveWithoutId(new CompoundTag()));
+                            byte[] initial = online == null ? null : captureOnline(online);
                             ThreadPools.io().execute(() -> {
                                 if (initial != null && Files.notExists(file) && !PlayerDataFileStore.pending(file)) {
                                     sendPlayerData(conn, request, playerId, initial, "初次加入");
@@ -181,10 +179,23 @@ public final class PlayerDataHandlers {
                 conn.send(request.reply(MessageType.PLAYER_DATA, out, null));
                 return;
             }
-            sendPlayerData(conn, request, playerId, Files.readAllBytes(file), "磁盘兜底");
+            byte[] encoded = Files.readAllBytes(file);
+            var saved = PlayerStateNbt.decodeValidated(encoded);
+            if (!saved.contains(imsng.player_to_player.group.PlayerProgress.KEY)) {
+                // 迁移旧世界时只读取本玩家的原版附属文件，不能从某位旧主的环境缓存猜测。
+                imsng.player_to_player.group.PlayerProgress.importLegacy(file.getParent().getParent(), playerId, saved);
+                encoded = PlayerStateNbt.encode(saved);
+            }
+            sendPlayerData(conn, request, playerId, encoded, "磁盘兜底");
         } catch (Exception e) {
             sendReadError(conn, request, playerId, e);
         }
+    }
+
+    private static byte[] captureOnline(ServerPlayer player) throws java.io.IOException {
+        var tag = player.saveWithoutId(new CompoundTag());
+        imsng.player_to_player.group.PlayerProgress.capture(player, tag);
+        return PlayerStateNbt.encode(tag);
     }
 
     private void sendPlayerData(ControlConnection conn, ControlMessage request,

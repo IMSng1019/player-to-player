@@ -58,6 +58,7 @@ public final class PlayerStateFiles {
                 NbtIo.writeCompressed(levelOld, levelOldTmp);
             }
 
+            PlayerProgress.install(saveDir, playerId, playerState);
             replace(playerTmp, playerFile);
             replace(levelTmp, levelFile);
             if (levelOld != null) {

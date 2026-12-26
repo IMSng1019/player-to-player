@@ -75,6 +75,7 @@ public final class P2PServerService {
     /** 区块归属变化的批量提示；关闭时清空尚未发送的旧世界事件。 */
     private static volatile OwnershipChangeBroadcaster ownershipChanges;
     private static volatile DurableChunkJournal durableChunkJournal;
+    private static volatile ChunkDataHandlers tickMaterializer;
     private static volatile PlayerTable playerTable;
     private static volatile ComputeTable computeTable;
     private static volatile GroupTable groupTable;
@@ -488,6 +489,7 @@ public final class P2PServerService {
         pearlHandlers = pearls;
         ownershipChanges = ownershipBroadcaster;
         durableChunkJournal = durableJournal;
+        tickMaterializer = chunkData;
         durableJournal.startMaintenance(config.chunkJournalSegmentMiB * 1024L * 1024L);
         playerTable = players;
         computeTable = computes;
@@ -610,6 +612,10 @@ public final class P2PServerService {
             registry.setOwnershipChangeListener(null);
             registry.shutdown(); // 停自动落盘并做最终 persist
         }
+        // 网络入口和断线清理都已结束，仍处于 SERVER_STOPPING，可安全排空最后一批原版视图。
+        ChunkDataHandlers materializer = tickMaterializer;
+        tickMaterializer = null;
+        if (materializer != null) materializer.drainTickWrites();
         DurableChunkJournal durable = durableChunkJournal;
         durableChunkJournal = null;
         if (durable != null) {

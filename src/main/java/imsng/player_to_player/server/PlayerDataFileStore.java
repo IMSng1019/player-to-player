@@ -45,16 +45,47 @@ public final class PlayerDataFileStore {
     }
 
     static boolean writeCheckpoint(Path dir, UUID id, byte[] bytes, UUID transaction) {
+        return writeCheckpoint(dir, id, bytes, transaction, true);
+    }
+
+    static boolean writeCheckpoint(Path dir, UUID id, byte[] bytes, UUID transaction, boolean exportJson) {
         return withPlayerWriteLock(id, () -> transaction.equals(RESERVED.get(
                 dir.resolve(id + ".dat").toAbsolutePath().normalize()))
-                && writeLocked(dir, id, bytes));
+                && writeLocked(dir, id, bytes, exportJson));
+    }
+
+    /**
+     * 原版统计和进度的后台物化只排玩家号。在与写入相同的条带锁下重新读取权威文件，
+     * 防止刚刚接管的新主已提交，而旧主排队的物化任务又把进度恢复到更早的版本。
+     */
+    public static boolean refreshProgress(Path dir, UUID id) {
+        return withPlayerWriteLock(id, () -> {
+            Path file = dir.resolve(id + ".dat");
+            if (pending(file)) return false;
+            try {
+                if (Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true;
+                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || Files.size(file) > PlayerStateNbt.MAX_PLAYER_NBT_BYTES)
+                    throw new java.io.IOException("玩家文件无效或过大");
+                try (var input = Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] raw = input.readNBytes((int) PlayerStateNbt.MAX_PLAYER_NBT_BYTES + 1);
+                    if (raw.length > PlayerStateNbt.MAX_PLAYER_NBT_BYTES) return false;
+                    var tag = PlayerStateNbt.decodeValidated(raw);
+                    imsng.player_to_player.group.PlayerProgress.install(dir.getParent(), id, tag);
+                }
+                return true;
+            } catch (Exception error) {
+                LOGGER.warn("原版进度文件尚未刷新，保留完整玩家快照 {}", id, error);
+                return false;
+            }
+        });
     }
 
     private PlayerDataFileStore() {
     }
 
     /**
-     * 验证 gzip 玩家 NBT 后写入 {@code <playerId>.dat}。任何失败都保持现有文件不变。
+     * 校验通过才替换玩家文件。若附属 JSON 刷新失败，保留完整 NBT，调用方必须处理失败结果。
      */
     public static boolean write(Path dataDir, UUID playerId, byte[] gzipNbt) {
         return writeIfAllowed(dataDir, playerId, gzipNbt, () -> true);
@@ -86,18 +117,20 @@ public final class PlayerDataFileStore {
             if (pending(dataDir.resolve(playerId + ".dat")) || allowed == null || !allowed.getAsBoolean()) {
                 return false;
             }
-            return writeLocked(dataDir, playerId, gzipNbt);
+            return writeLocked(dataDir, playerId, gzipNbt, true);
         }
     }
 
-    private static boolean writeLocked(Path dataDir, UUID playerId, byte[] gzipNbt) {
+    private static boolean writeLocked(Path dataDir, UUID playerId, byte[] gzipNbt, boolean exportJson) {
         Path tmp = dataDir.resolve(playerId + ".dat.p2p-tmp");
         Path target = dataDir.resolve(playerId + ".dat");
         try {
             // 必须先完成解压限额及玩家字段校验；失败时不能触碰已有玩家存档。
             // 上传内容本身已是原版玩家文件使用的 gzip NBT，校验通过后直接复用原字节，
             // 避免每秒把同一份玩家状态重新压缩。以下锁、刷盘与替换顺序仍为原有耐久屏障。
-            PlayerStateNbt.decodeValidated(gzipNbt);
+            var validated = PlayerStateNbt.decodeValidated(gzipNbt);
+            if (validated.contains(imsng.player_to_player.group.PlayerProgress.KEY))
+                PlayerStateNbt.verifyIdentity(validated, playerId);
             Files.createDirectories(dataDir);
             Files.deleteIfExists(tmp);
             Files.write(tmp, gzipNbt);
@@ -109,6 +142,8 @@ public final class PlayerDataFileStore {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
             force(target);
+            // 玩家文件始终包含两份原始内容，断电时可以依靠同一条 WAL 重新生成原版视图。
+            if (exportJson) imsng.player_to_player.group.PlayerProgress.install(dataDir.getParent(), playerId, validated);
             return true;
         } catch (Exception e) {
             LOGGER.warn("玩家数据校验或写回失败: {}", playerId, e);

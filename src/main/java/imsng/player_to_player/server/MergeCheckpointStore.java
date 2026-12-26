@@ -82,7 +82,9 @@ public final class MergeCheckpointStore {
             if (!retry && !journal.checkpointPending(id)) release(id, players);
             throw failure;
         }
-        publish(id, players);
+        // 逐刻只强制持久化一份完整玩家文件，原版的两份 JSON 与区块在后台按键合并。
+        // 冷启动恢复、即时接管和普通合并仍同步安装，始终从已确认的同一份文件读取。
+        publish(id, players, chunks == null || !chunks.canDeferProfiles());
         if (chunks != null) chunks.materializeTick(frame);
         return result.durableEpoch();
     }
@@ -100,8 +102,12 @@ public final class MergeCheckpointStore {
     }
 
     private void publish(UUID id, Map<UUID, byte[]> players) {
+        publish(id, players, true);
+    }
+
+    private void publish(UUID id, Map<UUID, byte[]> players, boolean exportJson) {
         players.forEach((player, bytes) -> {
-            if (!PlayerDataFileStore.writeCheckpoint(directory, player, bytes, id)) {
+            if (!PlayerDataFileStore.writeCheckpoint(directory, player, bytes, id, exportJson)) {
                 throw new IllegalStateException("玩家检查点尚未写入，禁止放行合并 " + player);
             }
         });

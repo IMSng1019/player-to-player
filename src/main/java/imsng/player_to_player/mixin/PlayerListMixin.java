@@ -38,6 +38,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListMixin {
+    // 物理服用于原版准入的临时实体可能晚于计算服被移除。若已载入完整的权威快照，
+    // 原版离开时不得把旧背包、旧统计和旧进度覆盖回中心。首登和未接管的服务器仍走原版。
+    @org.spongepowered.asm.mixin.Unique
+    private final java.util.Set<ServerPlayer> player_to_player$lobbyPlayers =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    @Inject(method = "save", at = @At("HEAD"), cancellable = true)
+    private void player_to_player$protectProfile(ServerPlayer player, CallbackInfo ci) {
+        if (player_to_player$lobbyPlayers.contains(player)) ci.cancel();
+    }
+
 
     /**
      * 保留 PlayerList 中的连接和身份，跳过旧坐标的实体追踪与视距票。此时原维度的区块
@@ -63,6 +74,10 @@ public abstract class PlayerListMixin {
     private void player_to_player$restoreVehicleTime(ServerPlayer player, CallbackInfoReturnable<CompoundTag> cir) {
         if (GroupRuntime.isManagedLevel(player.serverLevel())) {
             ChunkTimestamps.shiftVehicle(cir.getReturnValue(), -MetadataClient.centerTimeOffset());
+        } else if (imsng.player_to_player.metadata.MetadataService.isAuthorityActive(player.server)
+                && cir.getReturnValue() != null && cir.getReturnValue().contains(
+                        imsng.player_to_player.group.PlayerProgress.KEY, net.minecraft.nbt.Tag.TAG_COMPOUND)) {
+            player_to_player$lobbyPlayers.add(player);
         }
     }
 

@@ -68,6 +68,7 @@ final class WorkerPlayerRestore {
             synchronized (this) {
                 // 账号可能已离组、重新入组或由本轮 COMMIT 安装。迟到回复不能替换其新存档。
                 if (installed.get(player) != token) throw new IOException("玩家恢复请求已失效");
+                imsng.player_to_player.group.PlayerProgress.install(dir.getParent(), player, tag);
                 Files.move(tmp, dir.resolve(player + ".dat"),
                         StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             }

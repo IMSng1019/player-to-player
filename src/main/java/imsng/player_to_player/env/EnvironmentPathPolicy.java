@@ -19,7 +19,7 @@ public final class EnvironmentPathPolicy {
     /**
      * 已有专门同步通道的世界状态。玩家位置/背包通过玩家数据耐久通道上传；
      * level.dat 通过版本化元数据通道同步，均不应推动共享环境版本。
-     * stats、advancements 尚无独立完整持久化路径，不能仅为降负载在这里排除。
+     * stats、advancements 下的玩家 UUID 文件随玩家状态传输，同名目录中的其他模组资源仍可同步。
      */
     private static final List<String> WORLD_STATE_PATHS = List.of(
             "level.dat", "level.dat_old", "session.lock", "playerdata", "dimensions",
@@ -103,8 +103,22 @@ public final class EnvironmentPathPolicy {
         return false;
     }
 
+    private static final java.util.regex.Pattern PLAYER_PROFILE = java.util.regex.Pattern.compile(
+            "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.json");
+    private final java.util.Set<String> profileDirectories;
+
     private EnvironmentPathPolicy(List<String> exclusions) {
         this.exclusions = Collections.unmodifiableList(exclusions);
+        var directories = new java.util.HashSet<String>();
+        for (var path : exclusions) {
+            if (!path.equals("playerdata") && !path.endsWith("/playerdata")) continue;
+            String world = path.substring(0, path.length() - "playerdata".length());
+            // 管理员单独排除 custom/playerdata 时，不能把同级 custom/stats 错认成世界目录。
+            if (!exclusions.contains(world + "level.dat") || !exclusions.contains(world + "session.lock")) continue;
+            directories.add(world + "stats");
+            directories.add(world + "advancements");
+        }
+        profileDirectories = java.util.Set.copyOf(directories);
     }
 
     /**
@@ -167,6 +181,9 @@ public final class EnvironmentPathPolicy {
         }
         // 音量、语言和按键属于每位玩家自己的设置，不能被打包下发或推动环境版本。
         if (ClientLocalSettings.isLocalPath(lower) || privatePath(lower)) return false;
+        int slash = lower.lastIndexOf('/');
+        if (slash > 0 && lower.endsWith(".json") && profileDirectories.contains(lower.substring(0, slash))
+                && PLAYER_PROFILE.matcher(lower.substring(slash + 1)).matches()) return false;
         for (String exclusion : exclusions) {
             if (lower.equals(exclusion) || lower.startsWith(exclusion + "/")) {
                 return false;

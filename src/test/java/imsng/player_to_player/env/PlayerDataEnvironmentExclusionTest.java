@@ -47,6 +47,14 @@ class PlayerDataEnvironmentExclusionTest {
         assertFalse(policy.includes("saves/actual-world/playerdata/player.dat"));
         assertTrue(policy.includes("saves/actual-world/serverconfig/config.json"));
         assertTrue(policy.includes("saves/actual-world/stats/player.json"));
+        String id = java.util.UUID.randomUUID().toString();
+        assertFalse(policy.includes("saves/actual-world/stats/" + id + ".json"));
+        assertFalse(policy.includes("SAVES/ACTUAL-WORLD/advancements/" + id + ".JSON"));
+        assertFalse(policy.includes("world/advancements/" + id + ".json"));
+        assertTrue(policy.includes("saves/other/stats/" + id + ".json"));
+        assertTrue(policy.includes("config/examples/advancements/" + id + ".json"));
+        var extra = EnvironmentPathPolicy.create(java.util.List.of("custom/playerdata"));
+        assertTrue(extra.includes("custom/stats/" + id + ".json"), "非世界目录的同名排除项不能改变同级资源");
         assertFalse(policy.includes("saves/actual-world/dimensions/example/moon/region/r.0.0.mca"));
         assertFalse(policy.includes("saves/actual-world/dimensions/example/caves/inner/poi/r.0.0.mca"));
         assertTrue(policy.includes("saves/actual-world/datapacks/example/data/example/dimension/moon.json"));

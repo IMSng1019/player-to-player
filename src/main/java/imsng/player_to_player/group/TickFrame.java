@@ -62,6 +62,8 @@ public final class TickFrame {
     public boolean baseline() { return previous.isEmpty(); }
     public List<Column> columns() { return columns; }
     public Map<UUID, byte[]> players() { return copyPlayers(players); }
+    /** players 为不可变映射。只排后台物化时不再复制每位玩家的完整压缩载荷。 */
+    public java.util.Set<UUID> playerIds() { return players.keySet(); }
 
     private static Map<UUID, byte[]> copyPlayers(Map<UUID, byte[]> source) {
         Map<UUID, byte[]> copy = new HashMap<>();

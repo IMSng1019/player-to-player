@@ -132,6 +132,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
     @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
     private void player_to_player$saveVehicleTime(CompoundTag player, CallbackInfo ci) {
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
+            imsng.player_to_player.group.PlayerProgress.capture((ServerPlayer) (Object) this, player);
             player_to_player$pendingItems.save(player);
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
             if (player_to_player$respawnRequested) player.putBoolean(PlayerStateNbt.RESPAWN_REQUESTED, true);
@@ -193,6 +194,12 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
                                                          GameProfile profile,
                                                          ClientInformation clientInformation,
                                                          CallbackInfo ci) {
+        // 中心上次可能在玩家日志已确认、原版 JSON 尚未刷新时断电。必须早于构造器内的
+        // getPlayerStats/getPlayerAdvancements 恢复两份视图，避免重复授予进度或显示旧统计。
+        if (profile != null && imsng.player_to_player.metadata.MetadataService.isAuthorityActive(server)) {
+            imsng.player_to_player.server.PlayerDataFileStore.refreshProgress(
+                    server.getWorldPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR), profile.getId());
+        }
         if (profile == null || !GroupRuntime.isManagedLevel(level)) {
             return;
         }

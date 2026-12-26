@@ -81,6 +81,7 @@ public final class PlayerStateNbt {
             throw new IOException("玩家 NBT 解压或解析失败", e);
         }
         validate(tag);
+        PlayerProgress.validate(tag);
         return tag;
     }
 
