@@ -255,6 +255,13 @@ public final class WorkerProcess {
     }
     public static boolean isRunning() { return current != null; }
 
+    /** 只供改写本机玩家文件或存档元数据前等待。副端接入远程游戏无需访问本地旧世界。 */
+    public static synchronized CompletableFuture<Void> directoryReady() {
+        if (current != null)
+            return CompletableFuture.failedFuture(new IOException("运行中的本地世界不能改写"));
+        return cooling.copy();
+    }
+
     /** 仅发布当前仍在服务的子进程近况，不将上一轮任期的测量带入下一次晋升。 */
     public record Sample(int tickMicros, int pendingChunks, boolean frozen, long receivedNanos, List<ChunkKey> writes) { }
 
@@ -290,7 +297,8 @@ public final class WorkerProcess {
 
     private static synchronized void cancelPrewarm(ControlConnection remote) {
         if (parked == null || (remote != null && parked.remote != remote)) return;
-        cooling = parked.cancel();
+        // 取消预热不可替换上一代仍在回收的 JVM 屏障，尤其不能吞掉一次清理失败。
+        cooling = CompletableFuture.allOf(cooling, parked.cancel());
         parked = null;
     }
     public static boolean isStarting() {
@@ -930,8 +938,10 @@ public final class WorkerProcess {
                 session.rpc.request("stop", null).thenCompose(ignored -> session.stopped)).get();
         if (current != session || session.closing) throw new IllegalStateException("退休等待期间会话已结束");
         session.retiredMerge = java.util.Objects.requireNonNull(merge);
+        long start = System.nanoTime();
         flushStopped(session).get();
-        dispose(session);
+        LOGGER.info("[P2P-DIAG] event=retired_environment_done elapsed_ms={}", (System.nanoTime() - start) / 1_000_000);
+        dispose(session, merge);
     }
     public static void closeSession() {
         cancelPrewarm(null);
@@ -960,7 +970,9 @@ public final class WorkerProcess {
             finally { dispose(session); }
         });
     }
-    private static void dispose(Session session) {
+    private static void dispose(Session session) { dispose(session, null); }
+
+    private static void dispose(Session session, UUID retiredMerge) {
         if (!session.disposing.compareAndSet(false, true)) { session.closed.join(); return; }
         synchronized (session) { session.closing = true; }
         try {
@@ -971,7 +983,34 @@ public final class WorkerProcess {
                 try { session.rpc.request("dispose", null).get(5, TimeUnit.SECONDS); }
                 catch (Exception error) { LOGGER.debug("子服释放确认未到达，将等待进程实际退出", error); }
             }
-            session.listener.stop(); session.rpc.disconnected(); session.streamExecutor.shutdownNow();
+            session.listener.stop();
+            session.rpc.disconnected();
+            session.streamExecutor.shutdownNow();
+            if (retiredMerge != null && retiredMerge.equals(session.retiredMerge)) {
+                // 此处已经过中心 COMMIT、组员排空、原版 SERVER_STOPPED、旧画面清空、
+                // 环境尾部和 IPC 关闭。渲染端可以接入远程主机，目录锁仍随实际旧进程存活。
+                synchronized (WorkerProcess.class) {
+                    if (current != session) throw new IllegalStateException("旧计算实例已经被替换");
+                    cooling = session.retirement.directoryFence(retiredMerge, cooling, session.closed);
+                    current = null;
+                }
+                try {
+                    ThreadPools.startBlocking("retired-reclaim", () -> releaseProcess(session));
+                    return;
+                } catch (RuntimeException rejected) {
+                    LOGGER.warn("无法创建退休清理线程，改在本次交接线程等候旧进程退出", rejected);
+                }
+            }
+            releaseProcess(session);
+        } catch (Throwable failure) {
+            session.closed.completeExceptionally(failure);
+            LOGGER.error("计算进程停止失败，保留运行目录占用", failure);
+        }
+    }
+
+    private static void releaseProcess(Session session) {
+        long start = System.nanoTime();
+        try {
             Process process = session.process;
             if (process != null && process.isAlive()) {
                 if (!process.waitFor(10, TimeUnit.SECONDS)) {
@@ -988,9 +1027,10 @@ public final class WorkerProcess {
             // 只有操作系统确认旧JVM退出后才能允许下次安装/启动，Windows JAR锁和世界锁
             // 都属于进程生命周期，SERVER_STOPPED 或 RPC 断开本身不足以证明资源已释放。
             try { Files.deleteIfExists(session.sessionFile); } catch (IOException error) { LOGGER.warn("移除子进程会话文件失败", error); }
-            if (session.lease != null) {
-                try { session.lease.close(); } catch (IOException failure) { LOGGER.warn("释放计算进程目录锁失败", failure); }
-            }
+            // 删除进程标记或释放目录锁失败也属于清理失败。不能通知下一次安装已经安全。
+            if (session.lease != null) session.lease.close();
+            if (session.retiredMerge != null)
+                LOGGER.info("[P2P-DIAG] event=retired_cleanup_done elapsed_ms={}", (System.nanoTime() - start) / 1_000_000);
             logReplicaUsage(session, "closed");
             synchronized (WorkerProcess.class) { if (current == session) current = null; }
             session.closed.complete(null);

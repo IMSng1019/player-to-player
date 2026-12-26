@@ -78,7 +78,16 @@ public final class LocalWorldLauncher {
         Path envWorldDir = environment.resolve(worldPath).normalize();
         if (!envWorldDir.startsWith(environment.normalize())) throw new IOException("世界路径越过环境目录");
 
-        if (WorkerProcess.isRunning()) throw new IOException("旧计算进程尚未退出，禁止改写运行存档元数据");
+        // 远程接入可与旧计算 JVM 最后退出并行。本地重进、重新升主都必须等进程归还目录。
+        try {
+            WorkerProcess.directoryReady().get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("等待旧计算进程退出时被中断", interrupted);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+            throw new IOException("旧计算进程尚未安全释放，禁止改写运行存档元数据", failure);
+        }
+        if (WorkerProcess.isRunning()) throw new IOException("有其他计算进程已接管存档");
         String identity;
         MetadataLineage lineage;
         try {

@@ -712,6 +712,7 @@ public final class MergeCoordinator {
             abort(session, "冻结尾部摘要不一致或检查点不可用");
             return;
         }
+        long commitStarted = System.nanoTime();
         MergeDecision decision = session.plan.commit(session.sourceDigest);
         ExitCommitPayload checkpoint;
         try {
@@ -732,10 +733,16 @@ public final class MergeCoordinator {
         JsonArray inheritedChunks = new JsonArray();
         JsonArray inheritedClaims = new JsonArray();
         Set<UUID> detached = new HashSet<>();
+        // 捕获的是同一次同步提交的边界。锁内不写诊断日志，完成后再一次性输出，
+        // 将排队与校验、存档强制落盘、归属发布和广播区分开，避免误判成 P2P 传输耗时。
+        class CommitTimes { long acquired, saveStart, saveEnd; }
+        var cost = new CommitTimes();
+        long beforeLocks = System.nanoTime();
         java.util.function.Supplier<GroupTable.GroupInfo> publish = () -> registry.finishMerge(
                 decision, groups, preparedSource,
                 group -> groupUnavailable.test(group) || !session.participantsCurrent(),
                 (members, moving) -> {
+                    cost.acquired = System.nanoTime();
                     JsonArray memberArray = new JsonArray();
                     for (UUID member : members) memberArray.add(member.toString());
                     commit.add("members", memberArray);
@@ -757,7 +764,9 @@ public final class MergeCoordinator {
                     }
                     // 一次完整的源世界存盘先于归属切换。此后即使注册表写入失败，
                     // 也只是原主多了一份有效存盘，不会让接管方抢到写权。
+                    cost.saveStart = System.nanoTime();
                     detached.addAll(saveCheckpoint.apply(checkpoint));
+                    cost.saveEnd = System.nanoTime();
                 });
         GroupTable.GroupInfo merged;
         try {
@@ -771,6 +780,7 @@ public final class MergeCoordinator {
             abort(session, "组成员已变化或组正在退出、分离，原组继续运行");
             return;
         }
+        long registered = System.nanoTime();
         session.state = State.COMMITTED;
         // 旧主需要在收到 COMMIT、排空玩家后才能停服。绑定计划中的连接，重登不能沿用。
         groups.environmentTails.open(session.participants.get(session.oldPrimary), merged, session.mergeId);
@@ -799,6 +809,11 @@ public final class MergeCoordinator {
                 c.send(ControlMessage.of(MessageType.MERGE_COMMIT, message));
             }
         }
+        LOGGER.info("[P2P-DIAG] event=merge_commit_cost tx={} seal_ms={} wait_ms={} validate_ms={} "
+                        + "checkpoint_ms={} ownership_ms={} send_ms={}", session.mergeId,
+                (beforeLocks - commitStarted) / 1_000_000, (cost.acquired - beforeLocks) / 1_000_000,
+                (cost.saveStart - cost.acquired) / 1_000_000, (cost.saveEnd - cost.saveStart) / 1_000_000,
+                (registered - cost.saveEnd) / 1_000_000, (System.nanoTime() - registered) / 1_000_000);
         LOGGER.info("[P2P-DIAG] event=merge_committed tx={} group={} members={} chunks={} "
                         + "claims_only={} waiting_followers={} total_ms={} 合并已提交 累计={}",
                 session.mergeId, merged.groupId(), merged.members().size(),

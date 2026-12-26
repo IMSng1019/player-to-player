@@ -31,6 +31,41 @@ class RetirementFenceTest {
         }
     }
 
+    @Test void playerCanRejoinAfterRealStopButOldDirectoryStaysLockedUntilProcessExit() {
+        var fence = new RetirementFence();
+        var tx = UUID.randomUUID();
+        var oldProcess = new CompletableFuture<Void>();
+        var earlierCleanup = new CompletableFuture<Void>();
+        var stopped = new CompletableFuture<Void>();
+        var rendered = new CompletableFuture<Void>();
+        fence.confirm(tx);
+        var handover = fence.stop(tx, () -> rendered, () -> stopped);
+        assertThrows(IllegalStateException.class, () -> fence.directoryFence(tx, earlierCleanup, oldProcess));
+        rendered.complete(null);
+        assertThrows(IllegalStateException.class, () -> fence.directoryFence(tx, earlierCleanup, oldProcess));
+        stopped.complete(null);
+        assertTrue(handover.isDone());
+        assertThrows(IllegalStateException.class, () -> fence.directoryFence(UUID.randomUUID(), earlierCleanup, oldProcess));
+        var gate = fence.directoryFence(tx, earlierCleanup, oldProcess);
+        assertFalse(gate.isDone());
+        assertFalse(oldProcess.isDone());
+        earlierCleanup.complete(null);
+        assertFalse(gate.isDone(), "旧进程退出前不能开放安装目录");
+        oldProcess.complete(null);
+        assertDoesNotThrow(gate::join);
+    }
+
+    @Test void failureToReclaimTheProcessNeverAllowsNewWorldWrites() {
+        var fence = new RetirementFence();
+        var tx = UUID.randomUUID();
+        fence.confirm(tx);
+        fence.stop(tx, () -> CompletableFuture.completedFuture(null), () -> CompletableFuture.completedFuture(null));
+        var oldProcess = new CompletableFuture<Void>();
+        var gate = fence.directoryFence(tx, CompletableFuture.completedFuture(null), oldProcess);
+        oldProcess.completeExceptionally(new IllegalStateException("旧进程仍然存活"));
+        assertTrue(gate.isCompletedExceptionally());
+    }
+
     @Test void rendererFailureStillStopsRetiredWriterWithoutReportingSuccessfulHandover() {
         var fence = new RetirementFence();
         var tx = UUID.randomUUID();
@@ -40,5 +75,7 @@ class RetirementFenceTest {
         assertFalse(result.isDone());
         stop.complete(null);
         assertTrue(result.isCompletedExceptionally());
+        assertThrows(IllegalStateException.class, () -> fence.directoryFence(tx,
+                CompletableFuture.completedFuture(null), CompletableFuture.completedFuture(null)));
     }
 }

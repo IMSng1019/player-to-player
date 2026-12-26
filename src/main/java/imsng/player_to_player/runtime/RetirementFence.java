@@ -36,6 +36,18 @@ final class RetirementFence {
         return result;
     }
 
+    /**
+     * 正式停服和旧渲染器清场以后，用户接入另一台主机无需等待本机 JVM 销毁。
+     * 本地目录仍受两项资源屏障保护，任一清理失败都不能被后续预热覆盖。
+     */
+    synchronized CompletableFuture<Void> directoryFence(UUID transaction, CompletableFuture<Void> previous,
+                                                        CompletableFuture<Void> processClosed) {
+        if (!Objects.equals(confirmed, transaction) || completion == null || !completion.isDone()
+                || completion.isCompletedExceptionally())
+            throw new IllegalStateException("本次交接尚未完成渲染清理与原版停服");
+        return CompletableFuture.allOf(previous, processClosed);
+    }
+
     private static CompletableFuture<Void> start(Supplier<CompletableFuture<Void>> operation) {
         try { return Objects.requireNonNull(operation.get()); }
         catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }

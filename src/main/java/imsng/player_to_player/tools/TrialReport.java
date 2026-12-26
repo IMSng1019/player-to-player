@@ -186,7 +186,13 @@ public final class TrialReport {
                 }
                 case "tick_confirmed" -> sample("sampled_tick_ack_ms", number(data, "elapsed_ms"));
                 case "worker_ready" -> sample("worker_ready_ms", number(data, "elapsed_ms"));
+                case "retired_environment_done" -> sample("retired_environment_ms", number(data, "elapsed_ms"));
+                case "retired_cleanup_done" -> sample("retired_cleanup_ms", number(data, "elapsed_ms"));
                 case "merge_committed" -> sample("merge_center_ms", number(data, "total_ms"));
+                case "merge_commit_cost" -> {
+                    for (String phase : List.of("seal", "wait", "validate", "checkpoint", "ownership", "send"))
+                        sample("merge_" + phase + "_ms", number(data, phase + "_ms"));
+                }
                 case "split_committed" -> sample("split_center_ms", number(data, "total_ms"));
             }
         }

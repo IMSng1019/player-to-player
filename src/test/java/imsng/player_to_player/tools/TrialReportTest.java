@@ -27,6 +27,7 @@ class TrialReportTest {
                 [main/INFO]: [P2P-DIAG] event=timing workflow=merge id=y phase=playable total_ms=2100
                 [main/INFO]: [P2P-DIAG] event=secret_uncounted cause=private-message
                 [main/INFO]: [P2P-DIAG] event=punch_ready verified=true
+                [main/INFO]: [P2P-DIAG] event=merge_commit_cost tx=private wait_ms=21 checkpoint_ms=57 ownership_ms=4
                 [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=199
                 """);
         Path second = Files.writeString(root.resolve("another.log"), """
@@ -43,6 +44,9 @@ class TrialReportTest {
         assertTrue(report.contains("incomplete_retirement=1"), report);
         assertTrue(report.contains("merge_aborted=1"), report);
         assertTrue(report.contains("punch_ready=1"), report);
+        assertTrue(report.contains("merge_wait_ms n=1 p50=21"), report);
+        assertTrue(report.contains("merge_checkpoint_ms n=1 p50=57"), report);
+        assertTrue(report.contains("merge_ownership_ms n=1 p50=4"), report);
         assertTrue(report.contains("ended_worker_commits=700"), report);
         assertTrue(report.contains("ended_worker_deferred=49"), report);
         for (String sensitive : new String[]{"PrivatePlayer", "secret", "private", "another", "verification-text", "世界"})
