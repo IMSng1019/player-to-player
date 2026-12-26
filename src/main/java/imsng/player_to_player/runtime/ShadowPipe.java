@@ -37,7 +37,7 @@ final class ShadowPipe implements AutoCloseable {
     private DataInputStream input;
     private volatile boolean open, closed;
 
-    record Progress(long sequence, int chunks, long bytes) { }
+    record Progress(long sequence, int chunks, long bytes, UUID instance) { }
 
     /** 本对象只给一个预热进程使用。父进程从不在激活路径等待网络确认。 */
     void start(OutputStream child, long capacity) throws IOException {
@@ -94,7 +94,8 @@ final class ShadowPipe implements AutoCloseable {
             output.write(wire);
             output.flush();
             long seq = input.readLong();
-            return seq == 0 ? null : new Progress(seq, input.readInt(), input.readLong());
+            return seq == 0 ? null : new Progress(seq, input.readInt(), input.readLong(),
+                    new UUID(input.readLong(), input.readLong()));
         } catch (IOException lost) {
             close();
             throw lost;
@@ -125,7 +126,7 @@ final class ShadowPipe implements AutoCloseable {
                         source, next.sequence(), next.size(), next.bytes());
             lease = grant;
             mirror = next;
-            return new Progress(next.sequence(), next.size(), next.bytes());
+            return new Progress(next.sequence(), next.size(), next.bytes(), next.instance());
         }
 
         TickFrame.Mirror freeze() {
@@ -173,6 +174,8 @@ final class ShadowPipe implements AutoCloseable {
                     if (result != null) {
                         output.writeInt(result.chunks());
                         output.writeLong(result.bytes());
+                        output.writeLong(result.instance().getMostSignificantBits());
+                        output.writeLong(result.instance().getLeastSignificantBits());
                     }
                     output.flush();
                 }

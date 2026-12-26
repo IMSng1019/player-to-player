@@ -68,6 +68,22 @@ final class StandbyElection {
         });
     }
 
+    /** 只读监控也要复核许可、申请双方任期和负载样本是否仍然有效。 */
+    RuntimeLoad.ReplicaPoint progress(UUID group) {
+        return groups.withMutationLock(() -> {
+            synchronized (grants) {
+                var grant = grants.get(group);
+                if (grant == null || System.nanoTime() - grant.updated() > TimeUnit.SECONDS.toNanos(20)
+                        || groups.playerUploads(group, group) != grant.source()
+                        || groups.playerUploads(group, grant.member()) != grant.target()
+                        || !eligible(group, grant.member())) return null;
+                var load = computes.loadOf(grant.member());
+                var report = load == null ? null : load.replicaPoint();
+                return report != null && grant.id().equals(report.lease()) ? report : null;
+            }
+        });
+    }
+
     private boolean eligible(UUID group, UUID id) {
         RuntimeLoad load = computes.loadOf(id);
         var score = computes.get(id);

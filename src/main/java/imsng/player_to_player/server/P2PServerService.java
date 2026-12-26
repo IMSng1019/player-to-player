@@ -412,7 +412,8 @@ public final class P2PServerService {
         // 指令/聊天路由（Phase 4）：COMMAND_RELAY 由服务端唯一裁定（真实权限 + 形状规则 +
         // 区块归属预检），再分组广播执行；CHAT_RELAY 全网分发。
         CommandChatHandlers.register(control, server, groups, players, registry, permissions);
-        MonitorService.register(control, server, groups, players, registry, computes, durableJournal, merges);
+        MonitorService.register(control, server, groups, players, registry, computes, durableJournal, merges,
+                id -> config.durableTickCommits ? tickFrames.progress(id, standby.progress(id)) : null);
         // 末影珍珠交接路由（Phase 4）：PEARL_HANDOFF 转发目标组 / PEARL_LANDED 回程抛出者组
         PearlHandlers pearls = PearlHandlers.register(control, groups, registry,
                 paths.registryDir(), java.util.UUID.fromString(worldMarker.instanceId));

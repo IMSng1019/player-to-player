@@ -25,6 +25,32 @@ class StandbyElectionTest {
     }
 
     @Test
+    void progressIsVisibleOnlyForTheCurrentElectedPeerAndLease() {
+        groups.createGroup(host);
+        groups.addSecondary(host, fast);
+        var candidate = update(fast, host, 1500);
+        var assigned = election.plan(host, update(host, host, 1800));
+        var lease = UUID.fromString(assigned.get("lease").getAsString());
+        var run = UUID.randomUUID();
+        var point = new RuntimeLoad.ReplicaPoint(lease, run, 218, true);
+        var sample = candidate.withPoint(point);
+        assertEquals(sample, RuntimeLoad.parse(sample.toJson()));
+        computes.update(fast, computes.get(fast), sample);
+        assertEquals(point, election.progress(host));
+        var old = candidate.withPoint(new RuntimeLoad.ReplicaPoint(UUID.randomUUID(), run, 600, true));
+        computes.update(fast, computes.get(fast), old);
+        assertNull(election.progress(host));
+        computes.update(fast, computes.get(fast), sample);
+        groups.removeClient(fast);
+        groups.addSecondary(host, fast);
+        assertNull(election.progress(host), "同名重进后不能保留旧许可的进度");
+        var malformed = sample.toJson();
+        malformed.getAsJsonObject("replicaPoint").addProperty("sequence", -9);
+        assertNull(RuntimeLoad.parse(malformed).replicaPoint());
+        assertEquals(candidate.rttMillis(), RuntimeLoad.parse(malformed).rttMillis());
+    }
+
+    @Test
     void onlyOneMemberAndItsPrimaryObtainTheSameLiveRoute() {
         groups.createGroup(host);
         groups.addSecondary(host, fast);

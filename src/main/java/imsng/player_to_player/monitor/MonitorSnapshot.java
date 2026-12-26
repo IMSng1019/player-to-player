@@ -39,9 +39,18 @@ public record MonitorSnapshot(Summary summary, Grid grid) {
         }
     }
 
+    /** 管理端仅见序号与中心本机的确认距今时间。0 表示等待第一帧或缺少同代副本采样。 */
+    public record FrameStatus(long confirmed, int ageMillis, long replica, boolean worker) {
+        public FrameStatus {
+            if (confirmed < 0 || replica < 0 || replica > confirmed || worker && replica == 0
+                    || (confirmed == 0 ? ageMillis != -1 : ageMillis < 0))
+                throw new IllegalArgumentException("时间帧诊断无效");
+        }
+    }
+
     public record Group(String name, int members, int claimed, int tickMicros, int pending,
                         int rttMillis, int freeMiB, int direct, int relayed, int replicas, int warm,
-                        long score, String dimension, int x, int z, Phase phase) {
+                        long score, String dimension, int x, int z, Phase phase, FrameStatus frames) {
         public Group {
             checkName(name);
             if (dimension != null) checkDimension(dimension);

@@ -254,6 +254,7 @@ public final class TickFrame {
         public synchronized int size() { return chunks.size(); }
         public synchronized long bytes() { return bytes; }
         public synchronized UUID owner() { return owner; }
+        public synchronized UUID instance() { return session; }
         public synchronized String digest() { return digest; }
     }
 }

@@ -40,7 +40,8 @@ final class MonitorService {
 
     static void register(HandlerRegistry handlers, MinecraftServer server, GroupTable groups,
                          PlayerTable players, ChunkRegistry chunks, ComputeTable computes,
-                         DurableChunkJournal journal, MergeCoordinator merges) {
+                         DurableChunkJournal journal, MergeCoordinator merges,
+                          Function<UUID, MonitorSnapshot.FrameStatus> progress) {
         Map<ControlConnection, Limits> limits = new WeakHashMap<>();
         List<String> dimensions = new ArrayList<>();
         for (var level : server.getAllLevels()) {
@@ -72,7 +73,7 @@ final class MonitorService {
                 CompletableFuture.supplyAsync(() -> {
                     var view = JsonUtil.GSON.fromJson(request.json(), MonitorSnapshot.View.class);
                     if (!dimensions.contains(view.dimension())) throw new IllegalArgumentException("未知维度");
-                    return snapshot(view, dimensions, groups, players, chunks, computes, journal, merges::phase)
+                    return snapshot(view, dimensions, groups, players, chunks, computes, journal, merges::phase, progress)
                             .reply(request);
                 }, ThreadPools.io()).whenComplete((reply, failure) -> server.execute(() -> {
                     synchronized (limits) { limit.busy = false; }
@@ -100,7 +101,8 @@ final class MonitorService {
     /** 诊断允许读到相邻两次变更，绝不能反过来用本快照判断归属或驱动 Tick。 */
     static MonitorSnapshot snapshot(MonitorSnapshot.View view, List<String> dimensions, GroupTable groups,
                                     PlayerTable players, ChunkRegistry chunks, ComputeTable computes,
-                                    DurableChunkJournal journal, Function<UUID, Phase> activity) {
+                                    DurableChunkJournal journal, Function<UUID, Phase> activity,
+                                    Function<UUID, MonitorSnapshot.FrameStatus> progress) {
         var roster = players.snapshot();
         var nodes = groups.groupsSnapshot();
         var order = nodes.keySet().stream().sorted().toList();
@@ -157,7 +159,7 @@ final class MonitorService {
                     score == null ? -1 : (int) Math.min(Integer.MAX_VALUE, Math.max(0, score.freeMemoryBytes() >> 20)),
                     direct, relayed, replicas, warm, Math.max(0, computes.rankOf(id)),
                     located ? primary.dimension() : null, located ? chunk(primary.x()) : 0,
-                    located ? chunk(primary.z()) : 0, phase));
+                    located ? chunk(primary.z()) : 0, phase, progress.apply(id)));
         }
         var storage = journal.storageStats();
         var summary = new MonitorSnapshot.Summary(view, dimensions, roster.size(), nodes.size(), chunks.size(),

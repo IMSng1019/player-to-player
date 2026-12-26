@@ -4,6 +4,8 @@ import com.google.gson.JsonObject;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.group.ExitPayloadProtocol;
 import imsng.player_to_player.group.TickFrame;
+import imsng.player_to_player.compute.RuntimeLoad;
+import imsng.player_to_player.monitor.MonitorSnapshot;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.HandlerRegistry;
@@ -33,10 +35,30 @@ final class TickHandlers {
     private final BiPredicate<ControlConnection, BooleanSupplier> write;
     private final boolean enabled;
 
+    /** 最后一次真正推进的回执。重放相同回执不刷新时间，也不泄露进程号到监控客户端。 */
+    record Progress(UUID instance, long sequence, long recorded) {
+        MonitorSnapshot.FrameStatus view(RuntimeLoad.ReplicaPoint sample, long now) {
+            int age = (int) Math.min(Integer.MAX_VALUE, Math.max(0, now - recorded) / 1_000_000);
+            boolean current = sample != null && instance.equals(sample.instance()) && sample.sequence() <= sequence;
+            return new MonitorSnapshot.FrameStatus(sequence, age, current ? sample.sequence() : 0,
+                    current && sample.worker());
+        }
+    }
+
+    MonitorSnapshot.FrameStatus progress(UUID owner, RuntimeLoad.ReplicaPoint sample) {
+        if (!enabled) return null;
+        var connection = HelloHandler.connectionOf(owner);
+        var stream = connection == null ? null : streams.get(connection);
+        Progress head = stream == null || !stream.commit.current() ? null : stream.head;
+        return head == null ? new MonitorSnapshot.FrameStatus(0, -1, 0, false)
+                : head.view(sample, System.nanoTime());
+    }
+
     private static final class Stream {
         final long generation;
         final String token = UUID.randomUUID().toString();
         final TickCommitter commit;
+        volatile Progress head;
         TickCommitter.Ticket ticket;
         UUID frame;
         int nextPart;
@@ -115,6 +137,8 @@ final class TickHandlers {
                         var frame = TickFrame.decode(result.payload());
                         if (!id.equals(frame.transaction()) || seq != frame.sequence()) return false;
                         var ack = stream.commit.commit(stream.ticket, frame, sha);
+                        if (stream.head == null || stream.head.sequence() < ack.sequence())
+                            stream.head = new Progress(frame.instance(), ack.sequence(), System.nanoTime());
                         reply.addProperty("epoch", ack.durableEpoch());
                         return true;
                     } catch (IOException invalid) {

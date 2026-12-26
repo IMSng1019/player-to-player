@@ -49,7 +49,8 @@ class MonitorSnapshotTest {
         var view = new MonitorSnapshot.View(WORLD, -1, 1, 1);
         try (var wal = new DurableChunkJournal(root)) {
             var snapshot = MonitorService.snapshot(view, List.of(WORLD, END), groups, players, registry, computes,
-                    wal, id -> id.equals(b) ? MonitorSnapshot.Phase.SPLITTING : MonitorSnapshot.Phase.ACTIVE);
+                    wal, id -> id.equals(b) ? MonitorSnapshot.Phase.SPLITTING : MonitorSnapshot.Phase.ACTIVE,
+                    id -> id.equals(a) ? new MonitorSnapshot.FrameStatus(330, 29, 301, true) : null);
             var request = ControlMessage.of(MessageType.MONITOR_SNAPSHOT);
             request.json().addProperty("_rid", 77);
             var frame = snapshot.reply(request);
@@ -64,6 +65,9 @@ class MonitorSnapshotTest {
             assertEquals(2, decoded.summary().markers().size());
             assertEquals(2, decoded.summary().groups().get(0).members());
             assertEquals(34, decoded.summary().groups().get(0).replicas());
+            assertEquals(new MonitorSnapshot.FrameStatus(330, 29, 301, true),
+                    decoded.summary().groups().get(0).frames());
+            assertNull(decoded.summary().groups().get(1).frames());
             assertEquals(12, decoded.summary().pending());
             assertEquals(1, decoded.ownerAt(view.index(-1, 1)));
             assertEquals(2, decoded.ownerAt(view.index(2, 1)));

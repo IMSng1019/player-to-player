@@ -82,7 +82,8 @@ public class MonitorScreen extends Screen {
         int gap = small ? 4 : 7;
         int head = small ? 20 : 26;
         int legend = small ? 16 : 21;
-        int detail = !small && bottom - top >= 205 ? 62 : 0;
+        // 给小窗至少保留三行组列表。高度不足时仍可通过悬停查看完整采样。
+        int detail = !small && bottom - top >= 215 ? 88 : bottom - top >= head + 62 + 3 * 25 ? 62 : 0;
         rowHeight = small ? 25 : 34;
         list = new Area(frame.x, top + head, left, bottom - top - head - detail);
         visibleRows = Math.max(1, list.h / rowHeight);
@@ -401,7 +402,8 @@ public class MonitorScreen extends Screen {
                     + "\n调度分 " + item.score() + "    可用内存 " + memory(item)
                     + "\n控制延迟 " + latency(item) + "    待写回 " + item.pending()
                     + "\n直连 " + item.direct() + "    中转 " + item.relayed()
-                    + "\n预热 " + item.warm() + " 台    副本 " + item.replicas() + " 块";
+                    + "\n预热 " + item.warm() + " 台    副本 " + item.replicas() + " 块"
+                    + frameTooltip(item);
             actions.add(new Action(area, () -> select(index)));
         }
         if (rows().isEmpty()) centered(g, "暂无组数据", list.cx(), list.cy(), MUTED);
@@ -414,18 +416,51 @@ public class MonitorScreen extends Screen {
             var group = rows().get(chosen);
             int top = list.bottom();
             g.fill(left, top, right, top + 1, EDGE);
-            int x = left + 10;
-            text(g, fit(group.name(), list.w - 64), x, top + 7, groupColor(chosen + 1));
-            right(g, phase(group.phase()), right - 10, top + 7, phaseColor(group.phase()));
-            detail(g, "可用内存", memory(group), x, top + 21, right);
-            detail(g, "控制延迟", latency(group), x, top + 34, right);
-            detail(g, "预热 / 副本", group.warm() + " 台 / " + group.replicas() + " 块", x, top + 47, right);
+            int x = left + pad;
+            String status = phase(group.phase());
+            text(g, fit(group.name(), list.w - font.width(status) - 2 * pad - 5), x, top + 7,
+                    groupColor(chosen + 1));
+            right(g, status, right - pad, top + 7, phaseColor(group.phase()));
+            boolean tall = bottom - top >= 88;
+            var frames = group.frames();
+            if (tall || frames == null) {
+                detail(g, "可用内存", memory(group), x, top + 21, right);
+                detail(g, "控制延迟", latency(group), x, top + 34, right);
+            }
+            int base = top + (tall || frames == null ? 47 : 21);
+            // 紧凑布局保留单位，并给四位数的区块计数留足空间。
+            detail(g, small ? "预热/副本" : "预热 / 副本", small
+                    ? group.warm() + "台 / " + group.replicas() + "块"
+                    : group.warm() + " 台 / " + group.replicas() + " 块", x, base, right);
+            if (frames != null) {
+                detail(g, "中心确认", sequence(frames.confirmed()), x, base + 13, right);
+                detail(g, "副本采样", group.members() < 2 ? "无副端" : frames.replica() == 0
+                        ? "暂无" : sequence(frames.replica()), x, base + 26, right);
+            } else if (tall) {
+                detail(g, "调度分", Long.toString(group.score()), x, base + 13, right);
+                detail(g, "写回方式", "异步", x, base + 26, right);
+            }
         }
     }
 
+    private static String sequence(long number) {
+        return number == 0 ? "等待中" : "#" + number;
+    }
+
+    private static String frameTooltip(Group group) {
+        var state = group.frames();
+        if (state == null) return "\n写回方式  异步";
+        String age = state.ageMillis() < 0 ? "" : "    " + state.ageMillis() + " ms 前";
+        String replica = group.members() < 2 ? "无副端" : state.replica() == 0 ? "暂无采样"
+                : sequence(state.replica()) + (state.worker() ? "  预热进程" : "  客户端内存");
+        return "\n中心确认 " + sequence(state.confirmed()) + age
+                + "\n副本采样 " + replica + "\n副端约每 5 秒上报一次";
+    }
+
     private void detail(GuiGraphics g, String label, String value, int x, int y, int right) {
+        int pad = small ? 6 : 10;
         text(g, label, x, y, MUTED);
-        right(g, fit(value, right - x - font.width(label) - 13), right - 10, y, TEXT);
+        right(g, fit(value, right - x - font.width(label) - pad - 3), right - pad, y, TEXT);
     }
 
     private boolean visibleMap() {

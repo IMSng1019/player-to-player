@@ -13,7 +13,36 @@ import java.util.UUID;
  */
 public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
                           boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
-                          int replicaChunks, long replicaBytes, boolean replication, List<ChunkKey> writes) {
+                          int replicaChunks, long replicaBytes, boolean replication, List<ChunkKey> writes,
+                          ReplicaPoint replicaPoint) {
+    /** 只在本组诊断链路比对租约和进程，不用于选主、授予区块或确认落盘。 */
+    public record ReplicaPoint(UUID lease, UUID instance, long sequence, boolean worker) {
+        public ReplicaPoint {
+            if (lease == null || instance == null || sequence <= 0) throw new IllegalArgumentException("无效的副本采样");
+        }
+
+        static ReplicaPoint parse(JsonObject json) {
+            if (!(json.get("replicaPoint") instanceof JsonObject point)) return null;
+            try {
+                return new ReplicaPoint(UUID.fromString(JsonUtil.getString(point, "lease", "")),
+                        UUID.fromString(JsonUtil.getString(point, "instance", "")),
+                        JsonUtil.getLong(point, "sequence", 0), JsonUtil.getBoolean(point, "worker", false));
+            } catch (IllegalArgumentException invalid) { return null; }
+        }
+    }
+
+    public RuntimeLoad withPoint(ReplicaPoint point) {
+        return new RuntimeLoad(tickMicros, pendingChunks, rttMillis, direct, relayed, prewarmed, groupId,
+                recoveryReady, frozen, replicaChunks, replicaBytes, replication, writes, point);
+    }
+
+    public RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
+                       boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
+                       int replicaChunks, long replicaBytes, boolean replication, List<ChunkKey> writes) {
+        this(tickMicros, pendingChunks, rttMillis, direct, relayed, prewarmed, groupId,
+                recoveryReady, frozen, replicaChunks, replicaBytes, replication, writes, null);
+    }
+
     public RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
                        boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
                        int replicaChunks, long replicaBytes, boolean replication) {
@@ -52,6 +81,7 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
         json.addProperty("replicaChunks", replicaChunks);
         json.addProperty("replicaBytes", replicaBytes);
         json.addProperty("replication", replication);
+        if (replicaPoint != null) json.add("replicaPoint", JsonUtil.GSON.toJsonTree(replicaPoint));
         if (!writes.isEmpty()) {
             var keys = new com.google.gson.JsonArray();
             writes.forEach(key -> keys.add(key.asString()));
@@ -71,7 +101,7 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
                 JsonUtil.getBoolean(json, "prewarmed", false), group,
                 JsonUtil.getBoolean(json, "recoveryReady", false), JsonUtil.getBoolean(json, "frozen", false),
                 JsonUtil.getInt(json, "replicaChunks", 0), JsonUtil.getLong(json, "replicaBytes", 0),
-                JsonUtil.getBoolean(json, "replication", false), readWrites(json));
+                JsonUtil.getBoolean(json, "replication", false), readWrites(json), ReplicaPoint.parse(json));
     }
 
     /** 只传有限个坐标样本，不带 NBT。入站附加诊断非法时忽略，不能打断其余状态更新。 */

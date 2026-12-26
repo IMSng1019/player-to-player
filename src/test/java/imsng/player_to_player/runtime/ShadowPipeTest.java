@@ -34,6 +34,7 @@ class ShadowPipeTest {
             assertEquals(1, parent.publish(lease, sample.host, first.wire()).sequence());
             var receipt = parent.publish(lease, sample.host, next.wire());
             assertEquals(2, receipt.sequence());
+            assertEquals(next.frame().instance(), receipt.instance());
             assertEquals(1, receipt.chunks());
             assertTrue(receipt.bytes() > 0);
             assertFalse(child.isDone(), "收到快照不是晋升");

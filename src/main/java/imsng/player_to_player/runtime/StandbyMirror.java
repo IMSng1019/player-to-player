@@ -3,6 +3,7 @@ package imsng.player_to_player.runtime;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.TickFrame;
+import imsng.player_to_player.compute.RuntimeLoad;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.p2p.ReliableChannel;
@@ -47,6 +48,7 @@ public final class StandbyMirror implements AutoCloseable {
     private static final class ShadowSlot {
         volatile TickFrame.Mirror local;
         volatile ShadowPipe.Progress progress;
+        volatile long received;
     }
     private Route cacheOrigin;
     private final long bytesPerSecond;
@@ -79,6 +81,17 @@ public final class StandbyMirror implements AutoCloseable {
     public long shadowSequence() {
         var progress = slot.progress;
         return progress == null ? 0 : progress.sequence();
+    }
+
+    /** 缓存可保留到晋升后，但只有活跃、同任期且确实有新进度的链路才上报备用帧号。 */
+    public synchronized RuntimeLoad.ReplicaPoint reportFor(UUID group) {
+        var link = current;
+        if (link == null || link.sender || !link.active() || !link.assignment.equals(cacheOrigin)
+                || !link.assignment.source().equals(group)) return null;
+        var point = slot.progress;
+        if (point == null || System.nanoTime() - slot.received > TIMEOUT) return null;
+        return new RuntimeLoad.ReplicaPoint(link.assignment.lease(), point.instance(), point.sequence(),
+                slot.local == null);
     }
 
     private ReplicaStats stats() {
@@ -320,7 +333,7 @@ public final class StandbyMirror implements AutoCloseable {
                 if (local == null) local = new TickFrame.Mirror(capacity);
                 if (local.apply(assignment.source(), wire)) {
                     shadow.local = local;
-                    applied = new ShadowPipe.Progress(local.sequence(), local.size(), local.bytes());
+                    applied = new ShadowPipe.Progress(local.sequence(), local.size(), local.bytes(), local.instance());
                 }
             }
             if (!active()) return;
@@ -328,6 +341,7 @@ public final class StandbyMirror implements AutoCloseable {
                 if (shadow.progress == null || applied.sequence() % 200 == 0)
                     LOGGER.info("[P2P-DIAG] event=standby_tick group={} sequence={} chunks={} bytes={} parked={}",
                             assignment.source(), applied.sequence(), applied.chunks(), applied.bytes(), shadow.local == null);
+                shadow.received = System.nanoTime();
                 shadow.progress = applied;
             } else {
                 long now = System.nanoTime();
