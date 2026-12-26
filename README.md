@@ -18,7 +18,7 @@
 - **组世界与隧道接入**。主客户端运行独立 Fabric 计算服。副客户端通过 P2P 或中转隧道加入，内存充足时提前启动一个等待授权的计算 JVM。首次下载、重启、直连和区块授权的行为见[加载优化与验证](docs/verification/2026-12-15-loading.md)。
 - **预同步、合并和分离**使用区块快照、增量追赶和冻结切换。合并时中心服先持久化源组玩家、地形、普通实体、村民兴趣点和区块内方块事件，再切换区块归属。分离由渲染区域连通性、分离持续时间和实际加载需求决定。
 - **跨组协作**：支持指令逐级路由、聊天广播/私聊、传送门预加载、末影珍珠交接，以及主客户端日志上传。
-- **算力选主**：结合 Geekbench 查询或本地单核基准、可用内存门槛和 UUID 决胜规则选择主客户端。
+- **算力选主**。沿用本地单核基准与可用内存门槛，结合计算服实测 Tick 耗时、区块写入积压和到中心的控制连接延迟。并列时按 UUID 稳定决胜。
 - **注册表持久化**：默认使用 JSON；可选用服务端已有的 MySQL JDBC 驱动保存区块注册表。
 
 ## 运行环境
@@ -108,6 +108,7 @@
   "chunkClaimRetrySeconds": 10,
   "chunkJournalSegmentMiB": 64,
   "minFreeMemoryBytes": 536870912,
+  "primaryScoreMarginPercent": 15,
   "workerPrewarmMinFreeBytes": 4294967296,
   "geekbenchLookupEnabled": true,
   "nonEnvironmentPaths": [],
@@ -134,6 +135,8 @@
 - `serverActsAsRelay`：服务端是否兼任中转端。
 - `controlPort` / `relayPort`：控制面和中转面端口，均独立于 Minecraft 原版端口。客户端侧的这两个值只在收不到服务端端口同步时作为回退。
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
+- `primaryScoreMarginPercent` 控制玩家加入在线组时主动换主需要的额外优势，默认 15%，设为 0 恢复原有决胜规则。现任未满足内存门槛时优先考虑能达标者。必须选出主端的合并、分离和正常退出不使用这个优势门槛。
+- 登录时采集可用物理内存，进入组世界后约每 5 秒刷新一次。计算服平均 Tick 超过 40 ms、控制往返超过 60 ms、待确认区块超过 16 个时按超额扣分，三项分别最多扣基础分的 30%、15%、10%。动态报告超过 20 秒视为失效。数据由客户端报告，仅用于调度和诊断。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。
 - `chunkClaimRetrySeconds`：区块申请被其他组占用后的重试间隔。
 - `chunkJournalSegmentMiB` 为中心服活动区块日志的封段门槛，默认 64 MiB。设为 0 停止封段。**首次封段后旧版本无法直接打开存档**，升级前请阅读[区块日志分段与恢复](docs/CHUNK_JOURNAL.md)并备份。

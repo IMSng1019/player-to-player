@@ -42,6 +42,30 @@ class HelloSessionGuardTest {
     private final PlayerTable players = new PlayerTable();
 
     @Test
+    void runtimeSamplesMustBelongToTheCurrentAuthenticatedConnection() {
+        var sessions = handler();
+        var old = new FakeConnection();
+        var fresh = new FakeConnection();
+        sessions.handle(old, hello());
+        var table = new ComputeTable();
+        var routes = new EnumMap<MessageType, MessageHandler>(MessageType.class);
+        imsng.player_to_player.compute.ComputeHandlers.register(routes::put, table);
+        JsonObject report = new imsng.player_to_player.compute.ComputeScore("cpu", 1000, 0,
+                "unknown", 1000, 2000).toJson();
+        UUID outsider = UUID.randomUUID();
+        report.addProperty("clientId", outsider.toString());
+        var message = ControlMessage.of(MessageType.COMPUTE_REPORT, report);
+        routes.get(MessageType.COMPUTE_REPORT).handle(old, message);
+        assertNull(table.get(outsider));
+        sessions.handle(fresh, hello());
+        report.addProperty("clientId", CLIENT.toString());
+        routes.get(MessageType.COMPUTE_REPORT).handle(old, message);
+        assertNull(table.get(CLIENT));
+        routes.get(MessageType.COMPUTE_REPORT).handle(fresh, message);
+        assertEquals(1000, table.get(CLIENT).freeMemoryBytes());
+    }
+
+    @Test
     void positionCannotReviveDisconnectedMemberOrOverwriteNextLogin() {
         var handler = handler();
         var host = new FakeConnection();

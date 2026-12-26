@@ -19,37 +19,57 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ComputeTable {
 
-    /** 在线客户端算力表：clientId → 最近一次上报的评分（重复上报直接覆盖）。 */
-    private final Map<UUID, ComputeScore> scores = new ConcurrentHashMap<>();
-
-    /** 记录（或覆盖）某客户端的算力评分；参数为 null 时忽略（入站数据不可信，防御性）。 */
-    public void report(UUID clientId, ComputeScore score) {
-        if (clientId == null || score == null) {
-            return;
-        }
-        scores.put(clientId, score);
+    private static final long STALE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+    private record Row(ComputeScore score, RuntimeLoad load, long reported) {
+        boolean stale(long now) { return load != null && now - reported > STALE_NANOS; }
+        long rank() { return load == null ? score.rankScore() : load.adjusted(score.rankScore()); }
     }
 
-    /** 取某客户端的评分；未上报过返回 null。 */
+    // 初始 HELLO 可以只有静态分。接到动态报告后将内存、负载和时间一次性发布，
+    // 同一轮选举不能先使用旧内存过滤再用新负载排序。
+    private final Map<UUID, Row> scores = new ConcurrentHashMap<>();
+    private final java.util.function.LongSupplier clock;
+
+    public ComputeTable() { this(System::nanoTime); }
+
+    ComputeTable(java.util.function.LongSupplier clock) { this.clock = clock; }
+
+    public void report(UUID clientId, ComputeScore score) { update(clientId, score, null); }
+
+    public void update(UUID clientId, ComputeScore score, RuntimeLoad load) {
+        if (clientId != null && score != null) scores.put(clientId, new Row(score, load, clock.getAsLong()));
+    }
+
     public ComputeScore get(UUID clientId) {
-        return clientId == null ? null : scores.get(clientId);
+        Row row = clientId == null ? null : scores.get(clientId);
+        return row == null ? null : row.score();
     }
 
-    /**
-     * 取某客户端当前的选主排序键（{@link #scoreKey}）；未上报算力返回 {@link Long#MIN_VALUE}。
-     * 供日志归因/调试展示使用：与内部排序**同源**（都经 {@link #scoreKey} 走
-     * {@link ComputeScore#rankScore()}），保证"日志里写的分"就是"决策用的分"。
-     */
+    /** 超过四个上报周期即过期，管理界面和异常接管不得沿用上一次的就绪状态。 */
+    public RuntimeLoad loadOf(UUID clientId) {
+        Row row = clientId == null ? null : scores.get(clientId);
+        return row == null || row.stale(clock.getAsLong()) ? null : row.load();
+    }
+
     public long rankOf(UUID clientId) {
-        ComputeScore score = get(clientId);
-        return score != null ? scoreKey(score) : Long.MIN_VALUE;
+        Row row = clientId == null ? null : scores.get(clientId);
+        return row == null ? Long.MIN_VALUE : row.rank();
     }
 
-    /** 移除某客户端（断开连接时由服务端调用，防表无限增长）。 */
     public void remove(UUID clientId) {
-        if (clientId != null) {
-            scores.remove(clientId);
-        }
+        if (clientId != null) scores.remove(clientId);
+    }
+
+    /** 主动抢主比强制交接更保守，接近的跑分不足以让整个稳定组重新登录。 */
+    public boolean shouldReplace(UUID challenger, UUID incumbent, long minFree, int marginPercent) {
+        long now = clock.getAsLong();
+        Row next = scores.get(challenger);
+        if (next == null || next.stale(now) || !next.score().meetsMemoryRequirement(minFree)) return false;
+        Row current = scores.get(incumbent);
+        if (current == null || current.stale(now) || !current.score().meetsMemoryRequirement(minFree)) return true;
+        int margin = Math.min(100, Math.max(0, marginPercent));
+        return better(next, challenger, current, incumbent, now)
+                && (margin == 0 || next.rank() > current.rank() * (1 + margin / 100d));
     }
 
     /**
@@ -71,51 +91,32 @@ public final class ComputeTable {
     }
 
     /**
-     * 在候选集合中选出主客户端，并显式区分"是否降级选出"（规范"算力分配：重新分配此区域中的
-     * 玩家的客户端等级（主客户端和副客户端） 通过算力表 算力最高的为主客户端 同时成为主客户段
-     * 还有一个条件为目前剩余的内存大小"）。
-     * <p>
-     * <b>规则（完全确定性：同一输入必然同一输出 —— 合并双方各自独立计算也不会分叉，
-     * 这是分布式选主的硬要求）</b>：
-     * <ol>
-     *   <li>只保留"已上报算力"的候选（{@link ComputeScore} 为 null 视为无资格：连分数都没有，
-     *       无从比较，不参与降级）；</li>
-     *   <li>存在满足内存门槛者（{@link ComputeScore#meetsMemoryRequirement}）→ 在其中取
-     *       {@link #scoreKey} 最大者，{@code memoryRelaxed = false}；</li>
-     *   <li>无一人达标 → 在<b>全部已上报候选</b>中取 {@link #scoreKey} 最大者，
-     *       {@code memoryRelaxed = true}（把旧 Javadoc 里"调用方自行放宽门槛"的建议
-     *       落地为库内确定性行为，消除三个调用方各自兜底、口径不一的问题）；</li>
-     *   <li>分数并列一律取 UUID 字典序（{@link UUID#compareTo}）最小者。</li>
-     * </ol>
-     *
-     * @param candidates         候选 clientId 集合（合并/分离场景 = 涉及组的两组<b>全部成员</b>，
-     *                           副客户端同样有当选资格）
-     * @param minFreeMemoryBytes 主客户端内存门槛（{@code GlobalConfig.minFreeMemoryBytes}）
-     * @return 选主结果；候选为空 / 无一人上报过算力（连降级都无从选起）返回 null ——
-     *         此时调用方必须自行兜底（例如按 UUID 字典序），并记 warn
+     * 正常候选必须有算力报告、足够内存且未失去动态采样。必须交接而全员不满足时，
+     * 优先选择仍在上报的候选，最后按 UUID 稳定决胜。异常接管不能使用放宽结果。
      */
     public Selection selectPrimaryOrRelaxed(Collection<UUID> candidates, long minFreeMemoryBytes) {
         if (candidates == null || candidates.isEmpty()) {
             return null;
         }
+        long now = clock.getAsLong();
         UUID bestAny = null;
-        ComputeScore bestAnyScore = null;
+        Row bestAnyScore = null;
         UUID bestEligible = null;
-        ComputeScore bestEligibleScore = null;
+        Row bestEligibleScore = null;
         for (UUID candidate : candidates) {
             if (candidate == null) {
                 continue;
             }
-            ComputeScore score = scores.get(candidate);
+            Row score = scores.get(candidate);
             if (score == null) {
                 continue; // 未上报算力：无资格（没有可比的分，不参与降级）
             }
-            if (better(score, candidate, bestAnyScore, bestAny)) {
+            if (better(score, candidate, bestAnyScore, bestAny, now)) {
                 bestAny = candidate;
                 bestAnyScore = score;
             }
-            if (score.meetsMemoryRequirement(minFreeMemoryBytes)
-                    && better(score, candidate, bestEligibleScore, bestEligible)) {
+            if (!score.stale(now) && score.score().meetsMemoryRequirement(minFreeMemoryBytes)
+                    && better(score, candidate, bestEligibleScore, bestEligible, now)) {
                 bestEligible = candidate;
                 bestEligibleScore = score;
             }
@@ -137,37 +138,16 @@ public final class ComputeTable {
         return selection != null ? selection.clientId() : null;
     }
 
-    /**
-     * 候选优先级比较：{@link #scoreKey} 大者优先；并列取 UUID 字典序最小者（确定性决胜）。
-     * 擂主为 null 时任何候选都优先。
-     */
-    private static boolean better(ComputeScore score, UUID clientId,
-                                  ComputeScore incumbentScore, UUID incumbent) {
-        if (incumbent == null || incumbentScore == null) {
-            return true;
-        }
-        long challenger = scoreKey(score);
-        long current = scoreKey(incumbentScore);
-        if (challenger != current) {
-            return challenger > current;
-        }
+    private static boolean better(Row score, UUID clientId, Row current, UUID incumbent, long now) {
+        if (current == null || incumbent == null) return true;
+        if (score.stale(now) != current.stale(now)) return !score.stale(now);
+        if (score.rank() != current.rank()) return score.rank() > current.rank();
         return clientId.compareTo(incumbent) < 0;
     }
 
-    /**
-     * 选主排序键（规范"算力表：……取决于CPU的单核能力"）。
-     * <p>
-     * 统一走 {@link ComputeScore#rankScore()} —— 它是 compute 包收敛后的<b>唯一</b>可比量纲
-     * （本地微基准分优先，Geekbench 参考分仅在本地分缺失时兜底，见 ComputeScore 类 Javadoc），
-     * 旧的 {@code singleCoreScore()} 现在只是它的别名。选主排序只经过本方法一处，
-     * 量纲策略再变化也不需要碰选主逻辑。
-     */
-    private static long scoreKey(ComputeScore score) {
-        return score.rankScore();
-    }
-
-    /** 当前表快照（防御性拷贝，供状态展示/调试指令使用）。 */
     public Map<UUID, ComputeScore> snapshot() {
-        return Map.copyOf(scores);
+        Map<UUID, ComputeScore> result = new java.util.HashMap<>();
+        scores.forEach((key, row) -> result.put(key, row.score()));
+        return Map.copyOf(result);
     }
 }

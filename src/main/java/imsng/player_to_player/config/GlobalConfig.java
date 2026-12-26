@@ -99,13 +99,13 @@ public final class GlobalConfig {
      * 或同时开光影/大型整合包）应由服务端管理员把本字段调到 1GB（1073741824）以上，
      * 避免选出"当上主客户端就开始 OOM/狂换页"的主。
      * <p>
-     * <b>快照语义</b>：该值只在模组加载时读取一次（客户端侧
-     * {@code ComputeScoreProvider} 整机只测一次内存并上报），运行期内存波动不会更新；
-     * 全员都不达门槛时选主会确定性降级（见
-     * {@link imsng.player_to_player.compute.ComputeTable#selectPrimaryOrRelaxed}），
-     * 不会让区块无人 tick。修改本值需重启生效。
+     * 客户端在控制会话建立后定期刷新剩余内存。合并、分离等必须交接的场景若全员
+     * 都低于门槛仍沿用确定性降级，主动抢主和异常接管不得使用放宽结果。
      */
     public long minFreeMemoryBytes = 512L * 1024 * 1024;
+
+    /** 仅加入已运行组时生效。新玩家综合分需要高出此百分比才主动换主，0 恢复旧比较。 */
+    public int primaryScoreMarginPercent = 15;
 
     /** 是否启用 Geekbench 非官方 API 查询单核算力（失败自动降级为本地跑分）。 */
     public boolean geekbenchLookupEnabled = true;
@@ -224,6 +224,7 @@ public final class GlobalConfig {
      * 在加载入口就 clamp 并告警，把问题暴露在配置层而不是网络层。
      */
     private void sanitize() {
+        primaryScoreMarginPercent = Math.max(0, Math.min(100, primaryScoreMarginPercent));
         chunkJournalSegmentMiB = Math.max(0, Math.min(4096, chunkJournalSegmentMiB));
         if (envFileChunkBytes < MIN_ENV_FILE_CHUNK_BYTES
                 || envFileChunkBytes > MAX_ENV_FILE_CHUNK_BYTES) {

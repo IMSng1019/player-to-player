@@ -3,8 +3,6 @@ package imsng.player_to_player.compute;
 import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.util.JsonUtil;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.UUID;
 
@@ -28,8 +26,6 @@ import java.util.UUID;
  */
 public final class ComputeHandlers {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/compute");
-
     private ComputeHandlers() {
     }
 
@@ -44,21 +40,21 @@ public final class ComputeHandlers {
             // 入站数据不可信：clientId 缺失或非法 UUID 一律丢弃并记日志，绝不抛异常打崩事件循环
             String rawClientId = JsonUtil.getString(message.json(), "clientId", null);
             UUID clientId = parseUuid(rawClientId);
-            if (clientId == null) {
-                LOGGER.warn("COMPUTE_REPORT 缺失或非法 clientId，已丢弃: from={} raw={}",
-                        connection.remoteAddress(), rawClientId);
-                return;
+            // 上报只能影响当前连接自身，旧 HELLO 被替换后即使 UUID 一样也不得覆盖新样本。
+            if (clientId == null || !clientId.equals(connection.peerId())) return;
+            var json = message.json();
+            ComputeScore score = ComputeScore.fromJson(json);
+            RuntimeLoad load = json.has("load") && json.get("load").isJsonObject()
+                    ? RuntimeLoad.parse(json.getAsJsonObject("load")) : null;
+            boolean accepted = imsng.player_to_player.server.HelloHandler.withCurrentSession(connection, () -> {
+                table.update(clientId, score, load);
+                return true;
+            });
+            if (accepted && message.hasRid()) {
+                var ack = new com.google.gson.JsonObject();
+                ack.addProperty("accepted", true);
+                connection.send(message.reply(MessageType.COMPUTE_REPORT, ack, null));
             }
-            // ComputeScore 字段与 clientId 平铺在同一 JSON 对象里，fromJson 对缺失字段自带安全默认值
-            ComputeScore score = ComputeScore.fromJson(message.json());
-            table.report(clientId, score);
-            // 日志打出排序键与两个分：排查"选主是否失真"时能直接看出量纲来源
-            LOGGER.info("收到算力上报: clientId={} cpu={} 排序键={} (本地分={} geekbench参考分={} {}) "
-                            + "source={} freeMem={}MB",
-                    clientId, score.cpuModel(), score.rankScore(),
-                    score.localSingleCoreScore(), score.geekbenchSingleCoreScore(),
-                    score.geekbenchVersion(), score.source(),
-                    score.freeMemoryBytes() / (1024 * 1024));
         });
     }
 

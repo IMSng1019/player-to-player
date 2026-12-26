@@ -44,16 +44,14 @@ import imsng.player_to_player.util.JsonUtil;
  *
  * <h2>内存语义（重要）</h2>
  * {@code freeMemoryBytes} 是<b>整机可用物理内存</b>（不是 JVM 堆、也不是 MC 进程占用），
- * 由 {@link ComputeScoreProvider} 在模组加载时检测一次并长期缓存 ——
- * <b>它是"模组加载那一刻"的快照，之后不再刷新</b>。是否够格当主客户端由<b>服务端</b>
- * 用 {@link imsng.player_to_player.config.GlobalConfig#minFreeMemoryBytes}（默认 0.5 GB）
- * 与这个快照比较（见 {@link #meetsMemoryRequirement(long)}），客户端只负责如实上报。
+ * {@link ComputeScoreProvider} 缓存启动时硬件检测。HELLO 及后续动态采样仅刷新可用内存，
+ * CPU 跑分不在游戏过程中重复执行。门槛由中心服配置决定。
  *
  * @param cpuModel                 CPU 型号字符串（如 "AMD Ryzen 7 5800X"），缺失时归一化为 "unknown"
  * @param localSingleCoreScore     本地微基准单核分（<b>排序键</b>；0 表示无有效本地分）
  * @param geekbenchSingleCoreScore Geekbench 参考单核分（可选；0 表示无参考分）
  * @param geekbenchVersion         Geekbench 代际版本（"v6"/"v5"/"unknown"）
- * @param freeMemoryBytes          检测时刻的整机可用物理内存（字节，模组加载时的一次快照）
+ * @param freeMemoryBytes          检测时刻的整机可用物理内存（字节，该次上报的快照）
  * @param totalMemoryBytes         检测时刻的整机总物理内存（字节，模组加载时的一次快照）
  */
 public record ComputeScore(
@@ -176,13 +174,16 @@ public record ComputeScore(
     /**
      * 是否满足主客户端的内存门槛。
      * <p>
-     * 比较对象是 {@link #freeMemoryBytes()}（整机可用物理内存，模组加载时快照），
-     * 门槛由服务端 {@link imsng.player_to_player.config.GlobalConfig#minFreeMemoryBytes}
-     * （默认 0.5 GB）提供；快照不刷新意味着"玩家后来关掉别的程序"不会让本判定变宽松，
-     * 方向偏保守（宁可错杀不选它当主客户端）。
+     * 按最近一次上报的整机可用物理内存过滤候选，静态分数和内存量分别处理。
      */
     public boolean meetsMemoryRequirement(long minFreeMemoryBytes) {
         return freeMemoryBytes >= minFreeMemoryBytes;
+    }
+
+    /** 复用基准分，登录和定期上报时才取最新内存，不修改当前 CPU 缓存。 */
+    public ComputeScore withCurrentMemory() {
+        return new ComputeScore(cpuModel, localSingleCoreScore, geekbenchSingleCoreScore, geekbenchVersion,
+                MemoryInfo.freeMemoryBytes(), totalMemoryBytes);
     }
 
     /**

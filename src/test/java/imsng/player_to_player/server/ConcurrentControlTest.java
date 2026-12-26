@@ -137,6 +137,36 @@ class ConcurrentControlTest {
         }
     }
 
+    @Test
+    void runtimeSampleRoundTripsAndReplacementDoesNotInheritRecoveryReadiness(@TempDir Path temp) throws Exception {
+        var table = new ComputeTable();
+        server.on(MessageType.HELLO, new HelloHandler(new GlobalConfig(), table,
+                new EnvironmentSnapshotManager(temp.resolve("root"), temp.resolve("repo"), List.of(), 10),
+                "test", new PlayerTable(), null));
+        imsng.player_to_player.compute.ComputeHandlers.register(server, table);
+        server.start();
+        try {
+            ids[0] = UUID.randomUUID();
+            login(1);
+            JsonObject report = new imsng.player_to_player.compute.ComputeScore("test", 100, 0,
+                    "unknown", 7L << 30, 12L << 30).toJson();
+            report.addProperty("clientId", ids[0].toString());
+            report.add("load", new imsng.player_to_player.compute.RuntimeLoad(
+                    -1, 0, 34, 1, 0, true, ids[0], true, false, 0, 0).toJson());
+            var reply = connections[0].request(ControlMessage.of(MessageType.COMPUTE_REPORT, report))
+                    .get(5, TimeUnit.SECONDS);
+            assertTrue(reply.json().get("accepted").getAsBoolean());
+            assertEquals(34, table.loadOf(ids[0]).rttMillis());
+            assertEquals(7L << 30, table.get(ids[0]).freeMemoryBytes());
+            login(1);
+            assertNull(table.loadOf(ids[0]), "同 UUID 新连接必须重新确认接管准备");
+        } finally {
+            clients.forEach(ControlClient::close);
+            server.stop();
+            HelloHandler.clearAll();
+        }
+    }
+
     private void login(int count) throws Exception {
         var handshakes = new ArrayList<CompletableFuture<ControlMessage>>();
         for (int i = 0; i < count; i++) {

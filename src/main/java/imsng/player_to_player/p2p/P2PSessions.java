@@ -139,6 +139,20 @@ public final class P2PSessions {
     private P2PSessions() {
     }
 
+    /** 仅统计当前连接使用的通道，不收集端点。中转后台升级成功后按实际直连计。 */
+    public record PathCounts(int direct, int relayed) { }
+
+    public static PathCounts activePaths(ControlConnection connection) {
+        if (broker != connection) return new PathCounts(0, 0);
+        int direct = 0, relayed = 0;
+        for (var transport : SESSIONS.values()) {
+            if (!transport.isOpen()) continue;
+            if (transport instanceof RelayClient relay && !relay.usingDirect()) ++relayed;
+            else ++direct;
+        }
+        return new PathCounts(direct, relayed);
+    }
+
     /**
      * 发起并准确领取一次撮合（专用阻塞线程调用）。监听先于请求；服务端回复
      * sessionId 后只接收该会话。失败时留下取消标记，迟到传输立即关闭。

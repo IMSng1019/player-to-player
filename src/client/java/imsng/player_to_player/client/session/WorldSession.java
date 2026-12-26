@@ -81,6 +81,7 @@ public final class WorldSession {
 
     /** 当前活跃会话的控制客户端；null = 无会话。读写均在 {@link #SESSION_LOCK} 内。 */
     private static volatile ControlClient controlClient;
+    private static volatile RuntimeReporter reporter;
 
     /** 退出事务断线重连所需的物理服会话身份；均在 SESSION_LOCK 内读写。 */
     private static String sessionHost;
@@ -206,6 +207,9 @@ public final class WorldSession {
 
     /** 即使控制连接或服务端通知丢失，等待界面也有明确失败终点。 */
     static void tickPendingSplit(Minecraft client) {
+        RuntimeReporter current = reporter;
+        if (current != null && pendingSplit == null && client.level != null
+                && !ClientExitCoordinator.isActive()) current.tick();
         if (pendingSplit != null && System.currentTimeMillis() > pendingSplitDeadline) {
             LOGGER.warn("[P2P-DIAG] event=handoff_timeout tx={} group={}", pendingSplit, NodeContext.get().groupId());
             transitionFailed(null, "等待组世界交接超时，请稍后重新连接。");
@@ -410,6 +414,7 @@ public final class WorldSession {
         synchronized (SESSION_LOCK) {
             if (expected != null && (controlClient == null || controlClient.connection() != expected)) return;
             SwitchTelemetry.finish("session_closed");
+            reporter = null;
             EnvironmentLiveUpdates.stop();
             WorkerProcess.closeSession();
             clearPendingTransition();
@@ -647,6 +652,10 @@ public final class WorldSession {
             worldConfig.save(paths.worldConfig(worldFolder));
             imsng.player_to_player.client.env.ClientRuntimeProfile.afterLogin(worldFolder);
             EnvironmentLiveUpdates.start(cc, conn, worldFolder, preflight.info(), preflight.environments());
+            synchronized (SESSION_LOCK) {
+                if (myGeneration != generation || !isCurrentConnection(conn)) return;
+                if (JsonUtil.getBoolean(ackJson, "liveCompute", false)) reporter = new RuntimeReporter(conn);
+            }
 
             // ---- 6. 角色申请与世界切换（Phase 2）----
             requestRoleAndSwitch(conn, worldFolder, worldName, myGeneration);
@@ -686,7 +695,7 @@ public final class WorldSession {
             }
         }
         if (score != null) {
-            hello.add("compute", score.toJson());
+            hello.add("compute", score.withCurrentMemory().toJson());
         }
         NatInfo nat = ClientBootstrap.natForHello();
         if (nat != null) {

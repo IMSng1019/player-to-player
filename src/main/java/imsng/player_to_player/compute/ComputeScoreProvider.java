@@ -41,9 +41,8 @@ import java.util.concurrent.CompletableFuture;
  * 注意：缓存以首次调用者传入的 config 为准，后续调用的 config 参数不再生效 ——
  * 调用方（P2PBootstrap）在模组加载初期即触发检测，配置此后不变，语义安全。
  * <p>
- * <b>内存快照的含义</b>：{@link ComputeScore#freeMemoryBytes()} 是"模组加载那一刻"的
- * 整机可用物理内存，之后<b>不再刷新</b>（本类缓存了整份评分）；主客户端门槛由服务端
- * {@link GlobalConfig#minFreeMemoryBytes}（默认 0.5 GB）判定，客户端只负责上报该快照。
+ * 此处的内存值仅供启动诊断。HELLO 和定期上报会通过 {@link ComputeScore#withCurrentMemory()}
+ * 采集最新物理内存，基准分仍由本类统一缓存。
  * <p>
  * <b>线程模型</b>：本方法自身不阻塞（立即返回 future），可在任意线程调用；
  * 全部重活都在 compute()/io() 池内完成，符合 DESIGN.md 第 9 节铁律。

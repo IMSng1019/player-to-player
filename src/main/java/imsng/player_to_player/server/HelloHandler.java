@@ -141,6 +141,9 @@ public final class HelloHandler implements MessageHandler {
             // 会在 withCurrentSession 中看到连接身份不符并被拒绝。
             if (score != null) {
                 computeTable.report(clientId, score);
+            } else {
+                // 跑分超时重登时不能继承上一条连接的内存值、预热进程或接管意愿。
+                computeTable.remove(clientId);
             }
             NAT_TABLE.put(clientId, nat);
             RUNTIME_HASHES.put(clientId, JsonUtil.getString(json, "runtimeHash", ""));
@@ -181,6 +184,7 @@ public final class HelloHandler implements MessageHandler {
         // 指令路由能力位（加性字段）：客户端只有在 ACK 里看到它才启用"全量上链"，
         // 否则保持老行为（本地执行 + 失败才上送）—— 混版本时双向都有安全网
         ack.addProperty("commandRouting", 1);
+        ack.addProperty("liveCompute", true);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
 
         // 重连的客户端可能带着空权限名单：按其所在组强制重推一次（未入组则等待角色指派）

@@ -148,6 +148,17 @@ public final class WorkerBootstrap {
                     FabricLoader.getInstance().getGameDir(), manifest, loaded.mods(), "server");
             if (!problems.isEmpty()) throw new IOException("实际服务端模组不匹配: " + String.join("; ", problems));
             GroupServerHooks.register();
+            // 采集本进程真实世界的 Tick 均值。父进程只做传输和渲染，无法代替计算服测量。
+            net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
+                if (server.getTickCount() % 40 != 0 || !GroupRuntime.isManagedServer(server)
+                        || stopping || retired || !remoteConnected) return;
+                var uploads = GroupRuntime.uploads();
+                JsonObject sample = new JsonObject();
+                sample.addProperty("tickMicros", Math.max(0L, server.getAverageTickTimeNanos() / 1000L));
+                sample.addProperty("pendingChunks", uploads == null ? 0 : uploads.unacknowledgedCount());
+                sample.addProperty("frozen", !GroupRuntime.canSimulate());
+                rpc.emit("load", sample, null);
+            });
             net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server ->
                     rpc.emit("server_stopped", new JsonObject(), null));
             ChatRelay.installHooks();

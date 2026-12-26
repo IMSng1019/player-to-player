@@ -85,6 +85,7 @@ public final class WorkerProcess {
         volatile EnvironmentManifest installedManifest;
         volatile long metadataVersion = -1;
         volatile long metadataTerm;
+        volatile Sample sample;
         volatile ExitManifest exitManifest;
         boolean bundleDelivered;
         Session(UUID group, ControlConnection remote, Path runtimeRoot, UUID id) {
@@ -191,6 +192,22 @@ public final class WorkerProcess {
         return session.exitRemote == null ? session.remote : session.exitRemote;
     }
     public static boolean isRunning() { return current != null; }
+
+    /** 仅发布当前仍在服务的子进程近况，不将上一轮任期的测量带入下一次晋升。 */
+    public record Sample(int tickMicros, int pendingChunks, boolean frozen, long receivedNanos) { }
+
+    public static Sample sample() {
+        Session session = current;
+        Sample stats = session == null ? null : session.sample;
+        return stats == null || session.retired || session.closing
+                || System.nanoTime() - stats.receivedNanos() > TimeUnit.SECONDS.toNanos(10) ? null : stats;
+    }
+
+    public static synchronized boolean hasPrewarm(ControlConnection connection) {
+        if (parked == null || parked.remote != connection || !parked.launched.isDone()) return false;
+        Process process = parked.process;
+        return process != null && process.isAlive();
+    }
 
     public static synchronized void prewarm(Path folder, Path environment, String worldPath,
                                             Path savesRoot, String saveName, ControlConnection remote,
@@ -536,6 +553,9 @@ public final class WorkerProcess {
                 else session.ready.complete(message.json().get("port").getAsInt());
             }
             case "server_stopped" -> session.stopped.complete(null);
+            case "load" -> session.sample = new Sample(JsonUtil.getInt(message.json(), "tickMicros", -1),
+                    JsonUtil.getInt(message.json(), "pendingChunks", 0),
+                    JsonUtil.getBoolean(message.json(), "frozen", false), System.nanoTime());
             case "metadata_restart_required" -> {
                 var callback = metadataRestartListener;
                 if (callback != null && !session.retired && !session.closing)

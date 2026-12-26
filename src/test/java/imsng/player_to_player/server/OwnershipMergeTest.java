@@ -180,6 +180,16 @@ class OwnershipMergeTest {
     }
 
     @Test
+    void marginallyFasterJoinerAvoidsDisruptingAHealthyGroup() {
+        assertTrue(registry.release(key, source.id));
+        election.report(source.id, new ComputeScore("similar", 1050, 0, "unknown", 2L << 30, 4L << 30));
+        election.report(target.id, new ComputeScore("current", 1000, 0, "unknown", 2L << 30, 4L << 30));
+        JsonObject assignment = assignNewcomer(blocker);
+        assertEquals("secondary", assignment.get("role").getAsString());
+        assertFalse(assignment.has("joinContact"));
+    }
+
+    @Test
     void strongerNewcomerCanTriggerAndConfirmAsReceiverWithoutAnyExistingClaims() {
         assertTrue(registry.release(key, source.id));
         election.report(source.id, new ComputeScore("strong", 3000, 0, "unknown", 2L << 30, 4L << 30));
