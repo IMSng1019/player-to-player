@@ -17,11 +17,13 @@ import java.io.IOException;
  *     byte  TAIL_DONE(4)      （尾部增量结束 —— A 已暂停演算，这是最终态）
  *     byte  CHUNK_STAMPED(7)  UTF chunkKey, long LastUpdate, int len, byte[len] 其余字段
  *     byte  CHUNK_TIME(8)     UTF chunkKey, long LastUpdate（仅更新当前事务中已有的基线）
+ *     byte  CHUNK_CLOCKS(9)   UTF chunkKey, long LastUpdate, long InhabitedTime, int len, byte[len] 其余字段
+ *                             v14 提前暂存模式，len 为 0 时仅更新本事务已有基线的两项时间
  *   接收方 B → 发送方 A：
  *     byte  ACK_SNAPSHOT(5)   （快照已全部入库）
  *     byte  ACK_TAIL(6)       （尾部已全部入库 —— A 可回报 switched）
  * </pre>
- * 除 LastUpdate 可独立更新外，记录为整块状态覆盖（同 key 后到覆盖先到）。相比逐 tick 事件
+ * 除这两个根时间字段可独立更新外，记录为整块状态覆盖（同 key 后到覆盖先到）。相比逐 tick 事件
  * 重放，区块级全量覆盖是<b>幂等</b>的 —— 丢失中间版本无损最终一致，实现与
  * 校验都简单得多；代价是增量粒度粗（整区块），对家用带宽仍在可行范围
  * （单区块 gzip 后通常 5~50 KB）。
@@ -39,6 +41,7 @@ public final class PresyncProtocol {
     public static final byte TYPE_ACK_TAIL = 6;
     public static final byte TYPE_CHUNK_STAMPED = 7;
     public static final byte TYPE_CHUNK_TIME = 8;
+    public static final byte TYPE_CHUNK_CLOCKS = 9;
 
     /** 单条记录载荷上限（gzip 后的区块/玩家 NBT；正常数据远小于此）。 */
     public static final int MAX_RECORD_BYTES = 8 * 1024 * 1024;
@@ -62,6 +65,21 @@ public final class PresyncProtocol {
         out.writeLong(lastUpdate);
         if (payload != null) writePayload(out, payload);
         else out.flush();
+    }
+
+    /** v14 的成对时间修正，只有明确传入 null 才能发送无载荷增量。 */
+    public static void writeChunkClocks(DataOutputStream out, String key, long lastUpdate, long inhabitedTime,
+                                        byte[] payload) throws IOException {
+        if (payload != null && payload.length == 0) throw new IOException("预同步区块载荷为空");
+        out.writeByte(TYPE_CHUNK_CLOCKS);
+        out.writeUTF(key);
+        out.writeLong(lastUpdate);
+        out.writeLong(inhabitedTime);
+        if (payload != null) writePayload(out, payload);
+        else {
+            out.writeInt(0);
+            out.flush();
+        }
     }
 
     private static void writePayload(DataOutputStream out, byte[] payload) throws IOException {

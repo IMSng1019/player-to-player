@@ -185,20 +185,27 @@ public final class PresyncReceiver {
                 throw new IOException("预同步流提前结束（发送方断开）", e);
             }
             switch (type) {
-                case PresyncProtocol.TYPE_CHUNK, PresyncProtocol.TYPE_CHUNK_STAMPED -> {
+                case PresyncProtocol.TYPE_CHUNK, PresyncProtocol.TYPE_CHUNK_STAMPED,
+                        PresyncProtocol.TYPE_CHUNK_CLOCKS -> {
                     String rawKey = in.readUTF();
-                    Long stamp = type == PresyncProtocol.TYPE_CHUNK_STAMPED ? in.readLong() : null;
+                    Long stamp = type == PresyncProtocol.TYPE_CHUNK ? null : in.readLong();
+                    Long inhabited = type == PresyncProtocol.TYPE_CHUNK_CLOCKS ? in.readLong() : null;
                     byte[] gzip = PresyncProtocol.readPayload(in);
                     readNanos += System.nanoTime() - readStarted;
+                    if (inhabited != null && gzip.length == 0) {
+                        if (!snapshotDone) throw new IOException("初始预同步快照不能只提供两个时间值");
+                        updateTime(ChunkKey.parse(rawKey), stamp, inhabited);
+                        continue;
+                    }
                     compressedBytes += gzip.length;
                     long stageStarted = System.nanoTime();
-                    stageChunk(rawKey, gzip, stamp);
+                    stageChunk(rawKey, gzip, stamp, inhabited);
                     chunkStageNanos += System.nanoTime() - stageStarted;
                     chunks++;
                 }
                 case PresyncProtocol.TYPE_CHUNK_TIME -> {
                     if (!snapshotDone) throw new IOException("初始预同步快照不能只提供时间增量");
-                    updateTime(ChunkKey.parse(in.readUTF()), in.readLong());
+                    updateTime(ChunkKey.parse(in.readUTF()), in.readLong(), null);
                 }
                 case PresyncProtocol.TYPE_PLAYER -> {
                     if (!snapshotDone) throw new IOException("玩家最终态必须在快照完成后发送");
@@ -244,15 +251,16 @@ public final class PresyncReceiver {
 
     /** 必需记录失败即终止会话；没有权威耐久基线证明时不能跳过后仍 ACK。 */
     void stageChunk(String rawKey, byte[] gzip) throws IOException {
-        stageChunk(rawKey, gzip, null);
+        stageChunk(rawKey, gzip, null, null);
     }
 
-    private synchronized void updateTime(ChunkKey key, long lastUpdate) throws IOException {
+    private synchronized void updateTime(ChunkKey key, long lastUpdate, Long inhabited) throws IOException {
         requireActive();
-        pending.updateTime(key, lastUpdate);
+        if (prepared) throw new IOException("已封存的区块快照不能修改时间");
+        pending.updateTime(key, lastUpdate, inhabited);
     }
 
-    private synchronized void stageChunk(String rawKey, byte[] gzip, Long stamp) throws IOException {
+    private synchronized void stageChunk(String rawKey, byte[] gzip, Long stamp, Long inhabited) throws IOException {
         requireActive();
         if (prepared) throw new IOException("已封存的区块快照不能修改");
         try {
@@ -263,7 +271,10 @@ public final class PresyncReceiver {
             if (!tag.contains("xPos", 3) || !tag.contains("zPos", 3)
                     || tag.getInt("xPos") != key.x() || tag.getInt("zPos") != key.z())
                 throw new IOException("预同步区块坐标缺失或不一致: " + rawKey);
+            if ((stamp != null && tag.contains("LastUpdate")) || (inhabited != null && tag.contains("InhabitedTime")))
+                throw new IOException("预同步区块携带重复时间字段: " + rawKey);
             if (stamp != null) tag.putLong("LastUpdate", stamp);
+            if (inhabited != null) tag.putLong("InhabitedTime", inhabited);
             pending.stage(key, tag);
         } catch (Exception e) {
             throw new IOException("预同步区块校验或暂存失败: " + rawKey, e);

@@ -48,7 +48,7 @@ final class PresyncCheckpoint {
     }
 
     void stageChunk(ChunkKey key, byte[] gzip) throws Exception {
-        stageChunk(key, gzip, null, null);
+        stageChunk(key, gzip, null, null, null);
     }
 
     /** 初始快照只发送一次，不对大列分片。预存失败不会使正常的全量交接失败。 */
@@ -70,10 +70,10 @@ final class PresyncCheckpoint {
         bufferedBytes += content.length;
     }
 
-    void stageChunk(ChunkKey key, byte[] gzip, String contentDigest, Long stamp) throws Exception {
+    void stageChunk(ChunkKey key, byte[] gzip, String contentDigest, Long stamp, Long inhabited) throws Exception {
         String name = key.asString();
         boolean known = contentDigest != null && contentDigest.equals(drafts.remove(name));
-        stage(name, false, gzip, known ? contentDigest : null, stamp);
+        stage(name, false, gzip, known ? contentDigest : null, stamp, inhabited);
     }
 
     int reused() { return reused.get(); }
@@ -84,7 +84,7 @@ final class PresyncCheckpoint {
         if (anchor.isPresent() && !chunks.contains(anchor.get().asString()))
             throw new IOException("迁移玩家所在区块不在最终检查点中: " + anchor.get());
         byte[] gzip = PlayerStateNbt.encode(tag);
-        stage(key, true, gzip, null, null);
+        stage(key, true, gzip, null, null, null);
         return gzip;
     }
 
@@ -108,7 +108,8 @@ final class PresyncCheckpoint {
                 && JsonUtil.getBoolean(reply.json(), "accepted", false);
     }
 
-    private void stage(String key, boolean player, byte[] gzip, String basis, Long stamp) throws Exception {
+    private void stage(String key, boolean player, byte[] gzip, String basis, Long stamp, Long inhabited)
+            throws Exception {
         if (gzip == null || gzip.length == 0 || gzip.length > PresyncProtocol.MAX_RECORD_BYTES)
             throw new IOException("合并检查点压缩数据无效: " + key);
         if (!player && !chunks.add(key)) throw new IOException("重复的合并检查点区块: " + key);
@@ -122,6 +123,7 @@ final class PresyncCheckpoint {
             reference.addProperty("kind", "reference");
             reference.addProperty("basis", basis);
             if (stamp != null) reference.addProperty("lastUpdate", stamp);
+            if (inhabited != null) reference.addProperty("inhabitedTime", inhabited);
             submitted = request.apply(ControlMessage.of(MessageType.MERGE_CHECKPOINT, reference))
                     .thenCompose(reply -> {
                         if (!accepted(reply)) return full(header, key, gzip);

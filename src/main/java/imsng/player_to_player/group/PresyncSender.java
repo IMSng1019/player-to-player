@@ -79,7 +79,7 @@ public final class PresyncSender {
     private final LinkedHashMap<ChunkKey, CompoundTag> deltas = new LinkedHashMap<>();
     /** 只缓存本流最后一次实发的内容指纹，不跨会话复用，不能跳过 A→B→A 的最后一次 A。 */
     private final Map<String, SentChunk> sent = new LinkedHashMap<>();
-    private record SentChunk(String digest, Long lastUpdate) { }
+    private record SentChunk(String digest, Long lastUpdate, Long inhabitedTime) { }
 
     /** 挂在分接器上的消费者（结束时摘除）。 */
     private final BiConsumer<ChunkKey, CompoundTag> tap = (key, tag) -> {
@@ -350,7 +350,7 @@ public final class PresyncSender {
                 EncodedChunk chunk = task.get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
                 timing.compressNanos += System.nanoTime() - started;
                 if (!initial) checkpoint.stageChunk(chunk.key(), chunk.checkpoint(),
-                        chunk.identity().digest(), chunk.identity().lastUpdate());
+                        chunk.identity().digest(), chunk.identity().lastUpdate(), chunk.identity().inhabitedTime());
                 else if (checkpoint != null) checkpoint.preview(chunk.key(), chunk.content(), chunk.identity().digest());
                 writeEncoded(out, chunk, timing);
             }
@@ -358,14 +358,19 @@ public final class PresyncSender {
     }
 
     private EncodedChunk encode(ChunkKey key, CompoundTag tag, boolean checkpoint) {
-        Long stamp = null;
+        Long stamp = null, inhabited = null;
         CompoundTag content = early ? CheckpointNbt.ordered(tag) : tag;
         if (tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
-            // 原版每次序列化都会重写 LastUpdate。只拆这个字段，计划刻、方块实体等
-            // 其余任何字段的变化仍按整块发送。浅复制根节点避免修改存盘线程共享的标签。
+            // 普通预同步只拆 LastUpdate。提前暂存时可同时拆出居住时间，避免玩家周围每列
+            // 都因这一项计数增长而重传。只操作独立根节点，嵌套字段和列表仍参与摘要。
             stamp = tag.getLong("LastUpdate");
-            if (early) content.remove("LastUpdate");
-            else {
+            if (early) {
+                content.remove("LastUpdate");
+                if (tag.contains("InhabitedTime", net.minecraft.nbt.Tag.TAG_LONG)) {
+                    inhabited = tag.getLong("InhabitedTime");
+                    content.remove("InhabitedTime");
+                }
+            } else {
                 content = new CompoundTag();
                 for (String field : tag.getAllKeys()) {
                     if (!field.equals("LastUpdate")) content.put(field, tag.get(field));
@@ -374,9 +379,12 @@ public final class PresyncSender {
         }
         byte[] gzip = ChunkUploadService.compress(content);
         if (gzip == null) throw new IllegalStateException("预同步 NBT 压缩失败: " + key);
-        if (early && checkpoint && stamp != null) content.putLong("LastUpdate", stamp);
+        if (early && checkpoint && stamp != null) {
+            content.putLong("LastUpdate", stamp);
+            if (inhabited != null) content.putLong("InhabitedTime", inhabited);
+        }
         byte[] full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(early ? content : tag);
-        return new EncodedChunk(key, full, gzip, new SentChunk(Sha256.hex(gzip), stamp));
+        return new EncodedChunk(key, full, gzip, new SentChunk(Sha256.hex(gzip), stamp, inhabited));
     }
 
     private void writeEncoded(DataOutputStream out, EncodedChunk encoded, SnapshotTiming timing) throws IOException {
@@ -385,17 +393,23 @@ public final class PresyncSender {
         Long stamp = current.lastUpdate();
         byte[] gzip = encoded.content();
         SentChunk previous = sent.get(key);
+        // 时间从有变无时必须用完整列覆盖，增量只能新增或修正字段，不能让旧值残留。
         if (previous != null && previous.digest.equals(current.digest)
-                && (stamp != null || previous.lastUpdate == null)) {
+                && (stamp != null || previous.lastUpdate == null)
+                && (current.inhabitedTime != null || previous.inhabitedTime == null)) {
             if (!current.equals(previous)) {
-                PresyncProtocol.writeStampedChunk(out, key, stamp, null);
+                if (current.inhabitedTime != null)
+                    PresyncProtocol.writeChunkClocks(out, key, stamp, current.inhabitedTime, null);
+                else PresyncProtocol.writeStampedChunk(out, key, stamp, null);
                 sent.put(key, current);
             }
             if (timing != null) timing.reused++;
             return;
         }
         long started = System.nanoTime();
-        if (stamp != null) PresyncProtocol.writeStampedChunk(out, key, stamp, gzip);
+        if (current.inhabitedTime != null)
+            PresyncProtocol.writeChunkClocks(out, key, stamp, current.inhabitedTime, gzip);
+        else if (stamp != null) PresyncProtocol.writeStampedChunk(out, key, stamp, gzip);
         else PresyncProtocol.writeRecord(out, PresyncProtocol.TYPE_CHUNK, key, gzip);
         sent.put(key, current);
         if (timing != null) {

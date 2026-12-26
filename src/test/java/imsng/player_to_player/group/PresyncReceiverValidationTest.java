@@ -81,6 +81,34 @@ class PresyncReceiverValidationTest {
     }
 
     @Test
+    void pairedClocksNeedThisTransactionsBaselineAndCannotOverwritePayloadFields() throws Exception {
+        var key = new ChunkKey("minecraft:overworld", 1, 2);
+        var early = new Script();
+        PresyncProtocol.writeChunkClocks(early.out, key.asString(), 100, 700, null);
+        var receiver = new PresyncReceiver(early, null, "pair-early", Set.of(), phase -> { });
+        assertThrows(IOException.class, receiver::run);
+        assertEquals(0, early.replies.size());
+
+        var missing = new Script();
+        PresyncProtocol.writeMarker(missing.out, PresyncProtocol.TYPE_SNAPSHOT_DONE);
+        PresyncProtocol.writeChunkClocks(missing.out, key.asString(), 100, 700, null);
+        var noBase = new PresyncReceiver(missing, null, "pair-missing", Set.of(), phase -> { });
+        assertThrows(IllegalStateException.class, noBase::run);
+        assertArrayEquals(new byte[]{PresyncProtocol.TYPE_ACK_SNAPSHOT}, missing.replies.toByteArray());
+
+        var conflict = new Script();
+        var tag = new CompoundTag();
+        tag.putInt("xPos", 1);
+        tag.putInt("zPos", 2);
+        tag.putLong("InhabitedTime", 99);
+        PresyncProtocol.writeChunkClocks(conflict.out, key.asString(), 100, 700, ChunkUploadService.compress(tag));
+        var duplicate = new PresyncReceiver(conflict, null, "pair-duplicate", Set.of(), phase -> { });
+        IOException error = assertThrows(IOException.class, duplicate::run);
+        assertTrue(error.getCause().getMessage().contains("重复时间字段"));
+        assertEquals(0, conflict.replies.size());
+    }
+
+    @Test
     void timestampCannotUsePreviousTransactionAsBaseline() throws Exception {
         ChunkKey previous = new ChunkKey("minecraft:overworld", -2, 4);
         PresyncStore.put(previous, new CompoundTag());

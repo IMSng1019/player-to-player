@@ -36,10 +36,11 @@ public final class PresyncStore {
             return chunks.containsKey(key);
         }
 
-        void updateTime(ChunkKey key, long lastUpdate) {
+        void updateTime(ChunkKey key, long lastUpdate, Long inhabitedTime) {
             CompoundTag tag = chunks.get(key);
             if (tag == null) throw new IllegalStateException("预同步时间增量缺少基线: " + key);
             tag.putLong("LastUpdate", lastUpdate);
+            if (inhabitedTime != null) tag.putLong("InhabitedTime", inhabitedTime);
         }
 
         void prepare() {

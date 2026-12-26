@@ -684,14 +684,15 @@ public final class ChunkDataHandlers {
         }
     }
 
-    /** 预存内容只允许缺少根 LastUpdate。恢复时走与完整上传相同的解压、坐标、版本和附属列校验。 */
-    static byte[] restoreCheckpointClock(ChunkKey key, byte[] content, Long stamp) throws IOException {
+    /** 时间只能单独出现一次。按有序 NBT 重建后，调用方仍须复核源端完整内容的长度和摘要。 */
+    static byte[] restoreCheckpointClock(ChunkKey key, byte[] content, Long stamp, Long inhabited) throws IOException {
         var tag = decodeValidatedChunk(key, content, ExitPayloadProtocol.FRAGMENT_BYTES);
         if (tag == null) return null;
-        if (stamp == null) return content;
-        if (tag.contains("LastUpdate")) return null;
+        if (stamp == null) return inhabited == null ? content : null;
+        if (tag.contains("LastUpdate") || (inhabited != null && tag.contains("InhabitedTime"))) return null;
         tag = imsng.player_to_player.group.CheckpointNbt.ordered(tag);
         tag.putLong("LastUpdate", stamp);
+        if (inhabited != null) tag.putLong("InhabitedTime", inhabited);
         return imsng.player_to_player.group.ChunkUploadService.compress(tag);
     }
 

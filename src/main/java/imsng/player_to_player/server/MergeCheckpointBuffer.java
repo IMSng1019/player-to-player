@@ -119,6 +119,15 @@ final class MergeCheckpointBuffer {
         return true;
     }
 
+    /** 精确读取长整型。小数、越界值和非数值不得先截断再用于身份校验。 */
+    private static Long readClock(JsonObject body, String field) {
+        var value = body.get(field);
+        if (value == null) return null;
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber())
+            throw new IllegalArgumentException("预同步时间必须是整数");
+        return Long.valueOf(value.getAsString());
+    }
+
     private boolean reference(JsonObject body, byte[] fragment) {
         String name = JsonUtil.getString(body, "key", "");
         int size = JsonUtil.getInt(body, "totalBytes", -1);
@@ -138,8 +147,9 @@ final class MergeCheckpointBuffer {
         // NBT 顺序差异、时间差异或内容差异均退回全量帧，不允许仅按区块坐标复用。
         byte[] full;
         try {
-            Long stamp = body.has("lastUpdate") ? body.get("lastUpdate").getAsLong() : null;
-            full = ChunkDataHandlers.restoreCheckpointClock(key, draft.content(), stamp);
+            Long stamp = readClock(body, "lastUpdate");
+            Long inhabited = readClock(body, "inhabitedTime");
+            full = ChunkDataHandlers.restoreCheckpointClock(key, draft.content(), stamp, inhabited);
         } catch (java.io.IOException | IllegalArgumentException invalid) {
             return false;
         }

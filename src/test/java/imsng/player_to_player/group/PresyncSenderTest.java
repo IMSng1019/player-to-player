@@ -368,6 +368,50 @@ class PresyncSenderTest {
     }
 
     @Test
+    void bothRootTimesCanAdvanceWithoutResendingNestedChangesOrLosingFieldRemoval() throws Exception {
+        var world = new TestWorld();
+        world.early = true;
+        for (int x = 0; x < 6; ++x) {
+            var key = new ChunkKey("minecraft:overworld", x, 0);
+            var value = tag(key, 5);
+            value.putLong("LastUpdate", 100);
+            value.putLong("InhabitedTime", 300);
+            var nested = new CompoundTag();
+            nested.putLong("InhabitedTime", 700);
+            value.put("nested", nested);
+            world.chunks.put(key, value);
+        }
+        var tx = UUID.randomUUID();
+        try (var center = new imsng.player_to_player.server.MergeReplayCenter(
+                UUID.fromString(world.playerId), tx, world.chunks.keySet(), 0);
+             Pair pair = new Pair()) {
+            world.center = center;
+            var received = receive(pair, world);
+            var proof = new PresyncSender(pair.a, world, tx.toString(), phase -> {
+                if (!"snapshot_done".equals(phase)) return;
+                world.chunks.replaceAll((key, original) -> {
+                    var updated = original.copy();
+                    updated.putLong("InhabitedTime", 1L << 41);
+                    if (key.x() != 1) updated.putLong("LastUpdate", 120);
+                    switch (key.x()) {
+                        case 2 -> updated.getCompound("nested").putLong("InhabitedTime", 800);
+                        case 3 -> updated.putInt("InhabitedTime", 400);
+                        case 4 -> updated.remove("InhabitedTime");
+                        case 5 -> updated.remove("LastUpdate");
+                    }
+                    return updated;
+                });
+            }).run();
+            received.get(10, TimeUnit.SECONDS).commit(world.chunks.keySet(), proof.tailDigest());
+            world.chunks.forEach((key, value) -> assertEquals(value, PresyncStore.take(key)));
+            assertTrue(center.reusedCount() >= 2, "仅居住时间改变的列也应使用预存快照");
+            center.verify(world.chunks, true, 0, 0, "edge");
+        } finally {
+            PresyncStore.clear();
+        }
+    }
+
+    @Test
     void replayThroughRealCheckpointBuffer() throws Exception {
         String folder = System.getProperty("p2p.merge.replay");
         Map<ChunkKey, CompoundTag> initial = new LinkedHashMap<>();
@@ -377,6 +421,7 @@ class PresyncSenderTest {
                 var tag = tag(key, i);
                 tag.put("sections", reorderedSections(false));
                 tag.putLong("LastUpdate", 100);
+                tag.putLong("InhabitedTime", 0);
                 initial.put(key, tag);
             }
         } else readRegionSample(Path.of(folder), initial);
@@ -384,12 +429,14 @@ class PresyncSenderTest {
         int rounds = folder == null ? 1 : 6;
         for (int nanos : new int[]{0, 400}) {
             for (int round = 0; round < rounds; ++round) {
-                for (boolean early : new boolean[]{false, true}) replay(initial, early, nanos);
+                for (boolean ticks : new boolean[]{false, true}) {
+                    for (boolean early : new boolean[]{false, true}) replay(initial, early, nanos, ticks);
+                }
             }
         }
     }
 
-    private void replay(Map<ChunkKey, CompoundTag> initial, boolean early, int nanos) throws Exception {
+    private void replay(Map<ChunkKey, CompoundTag> initial, boolean early, int nanos, boolean ticks) throws Exception {
         TestWorld world = new TestWorld();
         world.chunks.putAll(initial);
         world.early = early;
@@ -406,14 +453,33 @@ class PresyncSenderTest {
                 for (var entry : world.chunks.entrySet()) {
                     CompoundTag updated = entry.getValue().copy();
                     updated.putLong("LastUpdate", updated.getLong("LastUpdate") + 10);
-                    if (index++ % 3 == 0) updated.putLong("InhabitedTime", updated.getLong("InhabitedTime") + 43);
+                    if (index++ % 3 == 0) {
+                        updated.putLong("InhabitedTime", updated.getLong("InhabitedTime") + 43);
+                        if (ticks) {
+                            // 另一轮在相同坐标添加方块计划刻，验证实际内容改变时仍然传输完整终态。
+                            var list = updated.getList("block_ticks", 10);
+                            var task = new CompoundTag();
+                            task.putString("i", "minecraft:stone");
+                            task.putInt("x", entry.getKey().x() << 4);
+                            task.putInt("z", entry.getKey().z() << 4);
+                            task.putInt("y", 64);
+                            task.putInt("t", 8);
+                            task.putInt("p", 0);
+                            list.add(task);
+                            updated.put("block_ticks", list);
+                        }
+                    }
                     entry.setValue(updated);
                 }
             }).run();
             long finish = System.nanoTime();
             received.get(10, TimeUnit.SECONDS).commit(initial.keySet(), proof.tailDigest());
             world.chunks.forEach((key, value) -> assertEquals(value, PresyncStore.take(key)));
-            center.verify(world.chunks, early, (finish - start) / 1_000_000, (finish - world.freezeAt) / 1_000_000);
+            center.verify(world.chunks, early, (finish - start) / 1_000_000, (finish - world.freezeAt) / 1_000_000,
+                    ticks ? "ticks" : "clocks");
+            if (System.getProperty("p2p.merge.replay") == null) {
+                assertEquals(early ? (ticks ? 16 : 24) : 0, center.reusedCount());
+            }
         } finally {
             PresyncStore.clear();
         }

@@ -62,7 +62,10 @@ public final class MergeReplayCenter implements AutoCloseable {
         return future;
     }
 
-    public void verify(Map<ChunkKey, CompoundTag> expected, boolean early, long totalMillis, long tailMillis) {
+    public int reusedCount() { return reused.get(); }
+
+    public void verify(Map<ChunkKey, CompoundTag> expected, boolean early, long totalMillis, long tailMillis,
+                       String scenario) {
         var result = buffer.seal(expected.size());
         buffer.verifyCurrent();
         for (var delta : result.chunkDeltas()) {
@@ -71,8 +74,8 @@ public final class MergeReplayCenter implements AutoCloseable {
                     delta.payload());
         }
         System.out.printf("checkpoint_replay early=%s nanos_per_byte=%d chunks=%d reused=%d before_bytes=%d "
-                + "tail_bytes=%d total_ms=%d tail_ms=%d%n",
-                early, nanosPerByte, expected.size(), reused.get(), beforeBytes, tailBytes, totalMillis, tailMillis);
+                + "tail_bytes=%d total_ms=%d tail_ms=%d scenario=%s%n",
+                early, nanosPerByte, expected.size(), reused.get(), beforeBytes, tailBytes, totalMillis, tailMillis, scenario);
         if (early) Assertions.assertTrue(reused.get() > 0);
     }
 
