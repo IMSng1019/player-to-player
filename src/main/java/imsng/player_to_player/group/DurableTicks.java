@@ -164,6 +164,7 @@ public final class DurableTicks {
             UUID id = LocalPermissions.canonicalMemberId(player.getUUID(), player.getGameProfile().getName());
             if (id == null) continue;
             var tag = player.saveWithoutId(new CompoundTag()).copy();
+            InventoryEscrow.capture(player, tag);
             tag.putUUID("UUID", id);
             players.put(id, tag);
         }

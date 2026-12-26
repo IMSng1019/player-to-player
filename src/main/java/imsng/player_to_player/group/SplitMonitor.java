@@ -452,7 +452,8 @@ public final class SplitMonitor {
     }
 
     private static boolean stableForSplit(ServerPlayer player) {
-        return player.isAlive() && !player.wonGame
+        // 分离同样需要完整落袋。否则原版在移除旧监听器时才归还的物品可能迟于最终快照。
+        return player.isAlive() && !player.wonGame && !PresyncSender.hasOpenItems(player)
                 && (player.isSpectator() || player.getY() >= player.serverLevel().getMinBuildHeight());
     }
 

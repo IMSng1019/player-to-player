@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.InventoryEscrow;
 import imsng.player_to_player.group.PortalPreloader;
 import imsng.player_to_player.group.PlayerStateNbt;
 import imsng.player_to_player.group.RespawnGate;
@@ -53,7 +54,31 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 再由 {@code GroupServerHooks} 的 JOIN 回调结束。
  */
 @Mixin(ServerPlayer.class)
-public abstract class ServerPlayerMixin implements RespawnGate.Request {
+public abstract class ServerPlayerMixin implements RespawnGate.Request, InventoryEscrow.Holder {
+    @Unique private final InventoryEscrow player_to_player$pendingItems = new InventoryEscrow();
+    @Unique private long player_to_player$nextInventoryReturn;
+
+    @Override public InventoryEscrow player_to_player$escrow() { return player_to_player$pendingItems; }
+
+    /** 只在真实登录、实际演算并且有空间时归还，避免在登录准备期改动旧世界或生成掉落物。 */
+    @Inject(method = "doTick", at = @At("HEAD"))
+    private void player_to_player$returnItems(CallbackInfo ci) {
+        if (!player_to_player$pendingItems.hasPending()) return;
+        ServerPlayer player = (ServerPlayer) (Object) this;
+        if (!player.isAlive() || player.wonGame || !GroupRuntime.isManagedServer(player.server)
+                || !GroupRuntime.canSimulate() || GroupRuntime.isExitDraining()) return;
+        long now = net.minecraft.Util.getMillis();
+        if (now < player_to_player$nextInventoryReturn) return;
+        player_to_player$nextInventoryReturn = now + 1000;
+        player_to_player$pendingItems.returnItems(player);
+    }
+
+    @Inject(method = "restoreFrom", at = @At("RETURN"))
+    private void player_to_player$inheritItems(ServerPlayer previous, boolean keepEverything, CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer(previous.server))
+            player_to_player$pendingItems.takeFrom(((InventoryEscrow.Holder) previous).player_to_player$escrow());
+    }
+
     @Unique private boolean player_to_player$respawnRequested;
     @Unique private boolean player_to_player$detachedLogin;
 
@@ -93,6 +118,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request {
     private void player_to_player$readRespawnRequest(CompoundTag tag, CallbackInfo ci) {
         ServerPlayer player = (ServerPlayer) (Object) this;
         if (!GroupRuntime.isManagedServer(player.server)) return;
+        player_to_player$pendingItems.load(tag);
         var presence = PlayerStateNbt.presence(tag);
         boolean returning = presence == PlayerStateNbt.Presence.RETURNING_FROM_END && player.getHealth() > 0;
         boolean dead = player.getHealth() <= 0 && (presence == PlayerStateNbt.Presence.DEAD
@@ -106,6 +132,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request {
     @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
     private void player_to_player$saveVehicleTime(CompoundTag player, CallbackInfo ci) {
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
+            player_to_player$pendingItems.save(player);
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
             if (player_to_player$respawnRequested) player.putBoolean(PlayerStateNbt.RESPAWN_REQUESTED, true);
             if (((ServerPlayer) (Object) this).wonGame) player.putBoolean(PlayerStateNbt.END_RETURN, true);

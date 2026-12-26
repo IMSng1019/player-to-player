@@ -24,6 +24,8 @@ import java.util.UUID;
 public final class PlayerStateNbt {
 
     public static final String RESPAWN_REQUESTED = "player_to_player:respawn_requested";
+    /** 仅用于存放玩家取出后尚未放回物品栏的菜单输入。旧档没有该字段。 */
+    public static final String PENDING_ITEMS = "player_to_player:pending_items";
     public static final String END_RETURN = "player_to_player:end_return";
 
     /** 死亡画面和已点击重生必须区分。仅后者能在登录后自动执行原版重生。 */
@@ -115,6 +117,19 @@ public final class PlayerStateNbt {
             throw new IOException("玩家 NBT 的 Dimension 不是有效字符串");
         }
 
+        if (tag.contains(PENDING_ITEMS)) {
+            // 中心未必装有计算服的全部物品，校验原版 1.20.4 结构，保留不认识的模组标签。
+            if (!(tag.get(PENDING_ITEMS) instanceof ListTag items) || items.size() > 256
+                    || !items.isEmpty() && items.getElementType() != Tag.TAG_COMPOUND)
+                throw new IOException("待归还物品列表非法");
+            for (int i = 0; i < items.size(); i++) {
+                var stack = items.getCompound(i);
+                String id = stack.getString("id");
+                if (id.isBlank() || id.length() > 512 || !stack.contains("Count", Tag.TAG_BYTE)
+                        || stack.getByte("Count") <= 0 || stack.contains("tag") && !stack.contains("tag", Tag.TAG_COMPOUND))
+                    throw new IOException("待归还物品内容非法");
+            }
+        }
         Tag rawPos = tag.get("Pos");
         if (!(rawPos instanceof ListTag pos)
                 || pos.getElementType() != Tag.TAG_DOUBLE

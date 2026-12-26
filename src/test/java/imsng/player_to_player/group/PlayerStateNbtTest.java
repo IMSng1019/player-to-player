@@ -68,6 +68,30 @@ class PlayerStateNbtTest {
     }
 
     @Test
+    void pendingItemsNeedBoundedRealStackDataAndPreserveUnknownModNbt() throws Exception {
+        var player = validPlayer(1, 64, -3);
+        String key = "player_to_player:pending_items";
+        player.putString(key, "not a list");
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+        var items = new ListTag();
+        var stack = new CompoundTag();
+        stack.putString("id", "test:preserved");
+        var data = new CompoundTag();
+        data.putLong("serial", 501);
+        stack.put("tag", data);
+        items.add(stack);
+        player.put(key, items);
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+        stack.putByte("Count", (byte) 3);
+        assertEquals(player, PlayerStateNbt.decodeValidated(gzip(player)));
+        stack.putByte("Count", (byte) -1);
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+        stack.putByte("Count", (byte) 1);
+        for (int i = 0; i < 256; ++i) items.add(stack.copy());
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+    }
+
+    @Test
     void rejectsPayloadAboveDecompressedLimit() throws Exception {
         CompoundTag tag = validPlayer(1.0, 64.0, 1.0);
         tag.putByteArray("Padding",

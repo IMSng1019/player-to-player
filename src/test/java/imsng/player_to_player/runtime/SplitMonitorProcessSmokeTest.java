@@ -590,6 +590,7 @@ class SplitMonitorProcessSmokeTest {
                     /* IMPOSTER_PROBE */
                     /* DIRECTION_PROBE */
                     /* RESPAWN_PROBE */
+                    /* INVENTORY_PROBE */
                     /* MINECART_PROBE */
                     private static final boolean REAL_CHUNKS = %s, MOVE_HOST = %s;
                     private static final int INITIAL_X = %d, INITIAL_Z = %d, DESTINATION_X = %d, DESTINATION_Z = %d;
@@ -1191,6 +1192,7 @@ class SplitMonitorProcessSmokeTest {
                         .replace("/* IMPOSTER_PROBE */", ImposterProbe.SOURCE)
                         .replace("/* DIRECTION_PROBE */", DirectionProbe.SOURCE)
                         .replace("/* RESPAWN_PROBE */", RespawnProbe.SOURCE)
+                        .replace("/* INVENTORY_PROBE */", InventoryProbe.SOURCE)
                         .replace("/* MINECART_PROBE */", MinecartBoundaryProbe.SOURCE), StandardCharsets.UTF_8);
         RuntimeLaunchCommand.DevelopmentSpec development = JsonUtil.readFile(
                 Path.of(System.getProperty("p2p.worker.developmentSpec")), RuntimeLaunchCommand.DevelopmentSpec.class);

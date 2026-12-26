@@ -133,7 +133,7 @@ public final class PresyncSender {
         return ready;
     }
 
-    private static boolean hasOpenItems(net.minecraft.server.level.ServerPlayer player) {
+    static boolean hasOpenItems(net.minecraft.server.level.ServerPlayer player) {
         return player.containerMenu != player.inventoryMenu || !player.inventoryMenu.getCarried().isEmpty()
                 || !player.inventoryMenu.getCraftSlots().isEmpty();
     }

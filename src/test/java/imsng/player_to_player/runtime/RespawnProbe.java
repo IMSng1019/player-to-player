@@ -11,6 +11,7 @@ final class RespawnProbe {
                 var listener = departing.connection;
                 if (!requestedRespawn) {
                     requestedRespawn = true;
+                    verifyInventoryRecovery(server);
                     // 换维入口必须在原版发送 Respawn、移除玩家和同步创建末地平台之前拦截。
                     var end = server.getLevel(net.minecraft.world.level.Level.END);
                     if (imsng.player_to_player.group.PresyncSender.preparePlayers(server))
