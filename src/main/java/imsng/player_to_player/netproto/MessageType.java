@@ -337,6 +337,8 @@ public enum MessageType {
     IDLE_TICKETS(116),
     /** v14：中心请求已授权主端的本维度强加载清单，只读，不能借此安装票据。 */
     FORCELOAD_QUERY(117),
+    /** v14：管理员按需查询一个固定视窗，返回只读组统计和连续段压缩的区块图。 */
+    MONITOR_SNAPSHOT(118),
 
     /** v8：仅父子进程回环通道使用的运行时请求，不能在协调服务端注册。 */
     WORKER_CONTROL(120),

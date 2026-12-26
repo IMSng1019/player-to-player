@@ -2,7 +2,9 @@ package imsng.player_to_player.compute;
 
 import com.google.gson.JsonObject;
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.registry.ChunkKey;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -11,7 +13,13 @@ import java.util.UUID;
  */
 public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
                           boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
-                          int replicaChunks, long replicaBytes, boolean replication) {
+                          int replicaChunks, long replicaBytes, boolean replication, List<ChunkKey> writes) {
+    public RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
+                       boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
+                       int replicaChunks, long replicaBytes, boolean replication) {
+        this(tickMicros, pendingChunks, rttMillis, direct, relayed, prewarmed, groupId,
+                recoveryReady, frozen, replicaChunks, replicaBytes, replication, List.of());
+    }
     public RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
                        boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
                        int replicaChunks, long replicaBytes) {
@@ -27,6 +35,7 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
         if (groupId == null) recoveryReady = false;
         replicaChunks = Math.max(0, Math.min(1_000_000, replicaChunks));
         replicaBytes = Math.max(0, Math.min(1L << 32, replicaBytes));
+        writes = writes == null ? List.of() : List.copyOf(writes.subList(0, Math.min(writes.size(), 24)));
     }
 
     public JsonObject toJson() {
@@ -43,6 +52,11 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
         json.addProperty("replicaChunks", replicaChunks);
         json.addProperty("replicaBytes", replicaBytes);
         json.addProperty("replication", replication);
+        if (!writes.isEmpty()) {
+            var keys = new com.google.gson.JsonArray();
+            writes.forEach(key -> keys.add(key.asString()));
+            json.add("writes", keys);
+        }
         return json;
     }
 
@@ -57,7 +71,20 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
                 JsonUtil.getBoolean(json, "prewarmed", false), group,
                 JsonUtil.getBoolean(json, "recoveryReady", false), JsonUtil.getBoolean(json, "frozen", false),
                 JsonUtil.getInt(json, "replicaChunks", 0), JsonUtil.getLong(json, "replicaBytes", 0),
-                JsonUtil.getBoolean(json, "replication", false));
+                JsonUtil.getBoolean(json, "replication", false), readWrites(json));
+    }
+
+    /** 只传有限个坐标样本，不带 NBT。入站附加诊断非法时忽略，不能打断其余状态更新。 */
+    public static List<ChunkKey> readWrites(JsonObject json) {
+        if (!(json.get("writes") instanceof com.google.gson.JsonArray keys) || keys.size() > 24) return List.of();
+        var result = new java.util.ArrayList<ChunkKey>(keys.size());
+        for (var item : keys) {
+            if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString() && item.getAsString().length() <= 320) {
+                try { result.add(ChunkKey.parse(item.getAsString())); }
+                catch (IllegalArgumentException ignored) { }
+            }
+        }
+        return List.copyOf(result);
     }
 
     /**

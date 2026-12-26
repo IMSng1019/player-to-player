@@ -240,7 +240,7 @@ public final class WorkerProcess {
     public static boolean isRunning() { return current != null; }
 
     /** 仅发布当前仍在服务的子进程近况，不将上一轮任期的测量带入下一次晋升。 */
-    public record Sample(int tickMicros, int pendingChunks, boolean frozen, long receivedNanos) { }
+    public record Sample(int tickMicros, int pendingChunks, boolean frozen, long receivedNanos, List<ChunkKey> writes) { }
 
     public static Sample sample() {
         Session session = current;
@@ -613,7 +613,8 @@ public final class WorkerProcess {
             case "server_stopped" -> session.stopped.complete(null);
             case "load" -> session.sample = new Sample(JsonUtil.getInt(message.json(), "tickMicros", -1),
                     JsonUtil.getInt(message.json(), "pendingChunks", 0),
-                    JsonUtil.getBoolean(message.json(), "frozen", false), System.nanoTime());
+                    JsonUtil.getBoolean(message.json(), "frozen", false), System.nanoTime(),
+                    imsng.player_to_player.compute.RuntimeLoad.readWrites(message.json()));
             case "metadata_restart_required" -> {
                 var callback = metadataRestartListener;
                 if (callback != null && !session.retired && !session.closing)

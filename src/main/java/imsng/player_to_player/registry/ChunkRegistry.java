@@ -1227,6 +1227,25 @@ public final class ChunkRegistry {
         changeVersion.incrementAndGet();
     }
 
+    /** 只读诊断遍历不可反推授权。使用本轮映射引用，不持写锁扫描整个世界。 */
+    public void visitClaims(BiConsumer<ChunkKey, UUID> visitor) {
+        claims.forEach((key, info) -> visitor.accept(key, info.groupId()));
+    }
+
+    /** 仅显示最近十秒确实被其他组挡住、阻塞方仍持有同一授权的目标。 */
+    public Set<ChunkKey> recentConflicts(String dimension) {
+        Set<ChunkKey> result = new HashSet<>();
+        long now = System.nanoTime();
+        synchronized (claimLock) {
+            deniedClaims.forEach((demand, denial) -> {
+                if (dimension.equals(demand.requested().dimension()) && now - denial.nanos() < TimeUnit.SECONDS.toNanos(10)
+                        && denial.owner() != null && claims.get(denial.blocker()) == denial.owner())
+                    result.add(demand.requested());
+            });
+        }
+        return result;
+    }
+
     /** 当前占用总数（诊断/测试用）。 */
     public int size() {
         return claims.size();

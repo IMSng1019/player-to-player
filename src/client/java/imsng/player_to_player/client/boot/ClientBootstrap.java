@@ -147,6 +147,7 @@ public final class ClientBootstrap {
         // 组服务端由独立 worker 的 READY 发布；客户端 tick 仅更新切换界面遥测。
         ClientTickEvents.END_CLIENT_TICK.register(SwitchTelemetry::tick);
         SessionMessageDisplay.register();
+        imsng.player_to_player.client.monitor.MonitorCommand.register();
 
         // ---------------------------------------------------------------
         // e. Phase 2：主客户端退出本地组世界时，DISCONNECT 事件先于集成服务端

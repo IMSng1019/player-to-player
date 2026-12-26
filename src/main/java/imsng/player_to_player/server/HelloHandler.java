@@ -165,6 +165,15 @@ public final class HelloHandler implements MessageHandler {
             // 客户端在 HELLO_ACK 之后会主动重新上报（P2PSessions.register）。
             P2PKeyGate.SERVER.forget(clientId);
             previous = ONLINE.put(clientId, connection);
+            if (previous != null) MonitorAccess.SERVER.forget(previous);
+            if ("client".equals(mode) && json.has("monitorBinding")) {
+                try {
+                    UUID key = UUID.fromString(JsonUtil.getString(json, "monitorBinding", ""));
+                    MonitorAccess.SERVER.control(connection, clientId, playerName, key);
+                } catch (IllegalArgumentException ignored) {
+                    // 缺少合法配对时仅禁止读取管理面板，不影响正常游戏。
+                }
+            }
         }
         if (previous != null && previous != connection && previous.isOpen()) {
             LOGGER.warn("[P2P-DIAG] event=hello_replaced peer={}", clientId);
@@ -322,6 +331,7 @@ public final class HelloHandler implements MessageHandler {
                 return false;
             }
             ONLINE.remove(clientId);
+            MonitorAccess.SERVER.forget(connection);
             if (!ONLINE.containsKey(clientId)) {
                 // 该客户端已完全离线才清 NAT 信息与 P2P 公钥指纹
                 //（重连会随新 HELLO + P2PSessions.register 重新上报）
@@ -340,6 +350,7 @@ public final class HelloHandler implements MessageHandler {
 
     /** 服务停止时清空全部静态状态，保证 stop() → start() 幂等重启不残留旧连接。 */
     static void clearAll() {
+        MonitorAccess.SERVER.clear();
         ONLINE.clear();
         NAT_TABLE.clear();
         RUNTIME_HASHES.clear();

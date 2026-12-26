@@ -89,6 +89,7 @@ public final class ControlMessage {
 
     @Override
     public String toString() {
+        if (type == MessageType.HELLO) return "ControlMessage{HELLO}";
         // 日志友好：不打印二进制内容，只打印长度
         return "ControlMessage{" + type + ", json=" + json + ", binary=" + binary.length + "B}";
     }

@@ -586,6 +586,13 @@ public final class ChunkUploadService {
         }
     }
 
+    /** 只读少量排队键。已发出、尚未获得耐久确认的区块仍计入。 */
+    public List<ChunkKey> pendingSample() {
+        synchronized (queue) {
+            return unacknowledgedSnapshots.keySet().stream().limit(24).toList();
+        }
+    }
+
     /** 诊断只读取数量，不复制快照。已发出但还没有获得耐久确认的区块仍计入。 */
     public int unacknowledgedCount() {
         synchronized (queue) {

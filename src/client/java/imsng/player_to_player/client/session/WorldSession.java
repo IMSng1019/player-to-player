@@ -115,6 +115,14 @@ public final class WorldSession {
         return conn != null && conn.isOpen() && active != null && active.connection() == conn;
     }
 
+    /** 面板仅允许使用已登录的当前控制会话，不能自建连接或绕过切服代次。 */
+    public static ControlConnection monitorConnection() {
+        var active = controlClient;
+        var connection = active == null ? null : active.connection();
+        return isCurrentConnection(connection) && pendingSplit == null && !ClientExitCoordinator.isActive()
+                ? connection : null;
+    }
+
     // ------------------------------------------------------------------ 加入
 
     /** 分离等待只属于当前物理服会话；迟到通知不能把其他世界切走。 */
@@ -397,11 +405,20 @@ public final class WorldSession {
             myGeneration = ++generation;
         }
         PortSyncClient.beginJoin();
+        // 只在有预检结果的原版物理服 JOIN 时配对一次。两条消息可按任意顺序到达；
+        // 登录和切换游戏不会等待管理功能，也不会把配对信息交给计算子进程。
+        UUID binding = UUID.randomUUID();
+        try {
+            net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.send(
+                    new imsng.player_to_player.netproto.MonitorLoginPacket(binding));
+        } catch (RuntimeException unavailable) {
+            LOGGER.debug("本次登录未能启用管理面板");
+        }
         SwitchTelemetry.begin("join", Long.toString(myGeneration));
         client.setScreen(new JoinProgressScreen());
         // 加入流程是一条长工作流（环境同步/角色申请/本地存档准备，含 .join() 等待 io 池上的
         // 子任务）：走专用阻塞线程，避免"池内任务等池内任务"占用名额（见 ThreadPools#startBlocking）
-        ThreadPools.startBlocking("join-flow", () -> openSession(myGeneration, rawAddress, playerId, playerName));
+        ThreadPools.startBlocking("join-flow", () -> openSession(myGeneration, rawAddress, playerId, playerName, binding));
     }
 
     /** 离开世界；Fabric 的 channelInactive 回调也可能直接来自 Netty 线程。 */
@@ -511,7 +528,7 @@ public final class WorldSession {
 
     /** 会话建立主流程（io 线程，可阻塞）；连接资源的清理由本方法自理。 */
     private static void openSession(long myGeneration, String rawAddress,
-                                    UUID playerId, String playerName) {
+                                    UUID playerId, String playerName, UUID binding) {
         NodeContext ctx = NodeContext.get();
         GlobalConfig config = ctx.config();
         P2PPaths paths = ctx.paths();
@@ -595,8 +612,9 @@ public final class WorldSession {
                 RelayConnector.configure(host, ports.relayPort());
             }
 
-            ControlMessage ack = conn.request(ControlMessage.of(MessageType.HELLO,
-                            buildHello(playerId, playerName, ctx)))
+            JsonObject hello = buildHello(playerId, playerName, ctx);
+            hello.addProperty("monitorBinding", binding.toString());
+            ControlMessage ack = conn.request(ControlMessage.of(MessageType.HELLO, hello))
                     .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             JsonObject ackJson = ack.json();
             if (!JsonUtil.getBoolean(ackJson, "accepted", false)) {

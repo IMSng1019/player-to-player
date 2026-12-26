@@ -2,6 +2,7 @@ package imsng.player_to_player.server;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import imsng.player_to_player.monitor.MonitorSnapshot.Phase;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.netproto.ControlConnection;
@@ -152,6 +153,23 @@ public final class MergeCoordinator {
 
     /** 活跃合并会话：mergeId → 会话。 */
     private final Map<UUID, MergeSession> sessions = new ConcurrentHashMap<>();
+
+    /** 仅供诊断，区分预连接、传输、提交后重定向和分离。 */
+    Phase phase(UUID group) {
+        if (groupUnavailable.test(group)) return Phase.FROZEN;
+        if (splits.involvesGroup(group)) return Phase.SPLITTING;
+        for (var session : sessions.values()) {
+            if (!session.involves(group)) continue;
+            return switch (session.state) {
+                case PLANNED, RECHECKING -> Phase.CONNECTING;
+                case PRESYNCING -> Phase.MERGING;
+                case COMMITTED -> Phase.REDIRECTING;
+                case ABORTED -> Phase.ACTIVE;
+            };
+        }
+        ControlConnection connection = HelloHandler.connectionOf(group);
+        return connection != null && connection.isResponsive() ? Phase.ACTIVE : Phase.OFFLINE;
+    }
 
     public boolean isTransitioning(UUID group) {
         if (groupUnavailable.test(group)) return true;

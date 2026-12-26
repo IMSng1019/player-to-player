@@ -55,7 +55,7 @@ final class RuntimeReporter {
                         secondary && WorkerProcess.hasPrewarm(connection), group,
                         secondary && WorldSession.recoveryReady(connection, group),
                         worker != null && worker.frozen(), mirror == null ? 0 : mirror.size(),
-                        mirror == null ? 0 : mirror.bytes(), replication);
+                        mirror == null ? 0 : mirror.bytes(), replication, worker == null ? java.util.List.of() : worker.writes());
                 JsonObject json = score.toJson();
                 json.addProperty("clientId", player.toString());
                 json.add("load", load.toJson());

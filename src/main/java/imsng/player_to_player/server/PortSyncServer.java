@@ -62,6 +62,12 @@ public final class PortSyncServer {
                     // 本通道只有 S→C 语义：客户端发来的任何内容都忽略。
                 });
         ServerPlayConnectionEvents.JOIN.register(PortSyncServer::onPlayerJoin);
+        ServerPlayNetworking.registerGlobalReceiver(imsng.player_to_player.netproto.MonitorLoginPacket.TYPE,
+                (packet, player, sender) -> {
+                    if (published == null || player.getServer() == null) return;
+                    MonitorAccess.SERVER.play(player.getGameProfile(), packet.nonce(),
+                            player.getServer().usesAuthentication());
+                });
     }
 
     /** 玩家加入：把当前端口快照发给该玩家。 */

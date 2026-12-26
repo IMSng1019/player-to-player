@@ -1,6 +1,7 @@
 package imsng.player_to_player.runtime;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
 import imsng.player_to_player.config.*;
 import imsng.player_to_player.core.*;
 import imsng.player_to_player.group.*;
@@ -167,6 +168,11 @@ public final class WorkerBootstrap {
                 JsonObject sample = new JsonObject();
                 sample.addProperty("tickMicros", Math.max(0L, server.getAverageTickTimeNanos() / 1000L));
                 sample.addProperty("pendingChunks", uploads == null ? 0 : uploads.unacknowledgedCount());
+                if (uploads != null) {
+                    var keys = new JsonArray();
+                    uploads.pendingSample().forEach(key -> keys.add(key.asString()));
+                    sample.add("writes", keys);
+                }
                 sample.addProperty("frozen", !GroupRuntime.canSimulate());
                 rpc.emit("load", sample, null);
             });
