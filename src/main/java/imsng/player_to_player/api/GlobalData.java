@@ -5,6 +5,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -31,7 +32,26 @@ public final class GlobalData {
         @Override public Optional<CompoundTag> value() { return value.map(CompoundTag::copy); }
     }
 
+    /** 批量更新的一项，期望的是此文档自身修订号。Optional.empty() 表示删除并保留修订号。 */
+    public record Update(long expectedRevision, Optional<CompoundTag> value) {
+        public Update {
+            if (expectedRevision < 0 || expectedRevision == Long.MAX_VALUE)
+                throw new IllegalArgumentException("全局文档预期版本无效");
+            value = Objects.requireNonNull(value).map(CompoundTag::copy);
+        }
+
+        @Override public Optional<CompoundTag> value() { return value.map(CompoundTag::copy); }
+    }
+
     public enum Status { COMMITTED, REPLAYED, CONFLICT }
+
+    /** 冲突时带回本次涉及的全部权威版本，便于在同一时点的快照上重算。 */
+    public record BatchResult(Status status, Map<ResourceLocation, Snapshot> snapshots) {
+        public BatchResult {
+            Objects.requireNonNull(status);
+            snapshots = Map.copyOf(snapshots);
+        }
+    }
 
     /** 重放返回原提交时的回执。读取最新值请使用 snapshot 或在冲突后使用该次返回的权威快照。 */
     public record Result(Status status, Snapshot snapshot) { }
@@ -51,6 +71,15 @@ public final class GlobalData {
 
     public static Snapshot snapshot(MinecraftServer server, ResourceLocation id) {
         return GlobalTransactions.current(server, id);
+    }
+
+    /**
+     * 一次提交 1 至 16 份已注册文档。只要一份修订号冲突，整批不写。
+     * 各通道校验依然生效。跨字段的业务约束应由同一份文档的校验器统一检查。
+     */
+    public static CompletableFuture<BatchResult> compareAndSetAll(MinecraftServer server, UUID operationId,
+                                                                    Map<ResourceLocation, Update> updates) {
+        return GlobalTransactions.submitAll(server, operationId, updates);
     }
 
     public static CompletableFuture<Result> compareAndSet(MinecraftServer server, ResourceLocation id,

@@ -1,6 +1,6 @@
 # 多组共享的模组数据
 
-`GlobalData` 用于多个计算组都可能修改的一份世界级 NBT 文档。只涉及单个区块的机器数据可用 [ChunkDataAdapter](CHUNK_ADAPTERS.md)。一个事务可同时替换文档内的多个字段，例如两个账户余额。跨文档、数据库、背包和世界方块之间没有联合事务。
+`GlobalData` 用于多个计算组共同修改世界级 NBT 文档。只涉及单个区块的机器数据可用 [ChunkDataAdapter](CHUNK_ADAPTERS.md)。一个事务可以更新单份文档中的多个字段，也可以一起提交多份文档。数据库、背包和世界方块的变化不属于这笔事务。
 
 中心与主角色都必须安装接入模组。在公共初始化入口调用一次注册方法。中心只接受来自当前世界、当前组主端和有效任期的变更，按操作号识别重试，按文档版本检测并发冲突。通道名用模组自己的命名空间。所有在线计算组都能读取已发布的内容，不适合存放凭据。
 
@@ -45,3 +45,24 @@ public final class TeamBudget {
 - `snapshot` 返回本机已应用的镜像。未创建时修订号为 0。删除使用 `Optional.empty()` 并保留递增修订号。模式版本由模组注册，旧模组不能覆盖更高版本。通过一次显式提交迁移旧值。
 - `COMMITTED` 表示已写入中心元数据日志。网络中断时，使用同一操作号、预期版本和目标值重试。`REPLAYED` 返回原始回执，即使其他组已经修改过数据，也不会把旧值重新应用。`CONFLICT` 返回当时的权威状态，重新计算后用新操作号提交。
 - 每份值按 NBT 内存估算上限为 128 KiB。最多 128 份文档，总预算 2 MiB，仍受元数据快照总额限制。文档随元数据补丁、重连和任期变更传播，备份时保留完整世界和中心元数据目录。
+
+## 多份文档的一次性提交
+
+`compareAndSetAll` 支持同时更新 1 至 16 份已注册文档。例如先以所在组的身份检查任务能否完成，再同时登记任务状态和模组自己的奖励发放记录。示例假定 `quest` 和 `receipt` 都已注册，数据由调用方准备。
+
+```java
+static CompletableFuture<GlobalData.BatchResult> finish(
+        MinecraftServer server, UUID operation,
+        ResourceLocation quest, long questRevision, CompoundTag state,
+        ResourceLocation receipt, long receiptRevision, CompoundTag payout) {
+    return GlobalData.compareAndSetAll(server, operation, java.util.Map.of(
+            quest, new GlobalData.Update(questRevision, Optional.of(state)),
+            receipt, new GlobalData.Update(receiptRevision, Optional.of(payout))));
+}
+```
+
+中心从同一份元数据读取所有版本，全部匹配后才调用每个通道的校验器。全部通过后只写一条日志、产生一个补丁。出现冲突时，`snapshots()` 包含本批涉及的所有当前版本，调用方可以依据这组结果重新计算。任一校验器拒绝、文档格式错误或总量超限都会使整批失败。
+
+丢失回执时原样重发整批，操作号不能只配上原批次的一部分。重复请求会收到当时的整批回执，后续已提交的修改继续有效。地图键顺序不影响重放。
+
+批量接口保证一起写入，校验器仍按单个文档执行。若某项约束必须同时检查两个数值，例如余额之和，应将它们放在同一份受校验文档中。原版物品发放、外部数据库和文件操作均不在本次事务内。仅能向其他组公开的数据方可写入这些通道。

@@ -229,10 +229,18 @@ class MetadataProcessSmokeTest {
                     () -> globalBalance(a) == balance && globalBalance(b) == balance);
             String duplicate = globalOperation(loser, firstWon ? left : right, 0, balance);
             assertEquals("REPLAYED", globalResult(loser, duplicate));
-            String updated = globalOperation(loser, UUID.randomUUID(), 1, 61);
+            UUID combined = UUID.randomUUID();
+            String updated = globalOperation(loser, combined, 1, 61);
             assertEquals("COMMITTED", globalResult(loser, updated));
             waitUntil("输掉竞争的一方可以在最新版本提交新值", Duration.ofSeconds(15),
                     () -> globalBalance(a) == 61 && globalBalance(b) == 61);
+            // 两份文档不能部分生效。另一个真实计算端用相同操作重试，必须得到原回执。
+            var winner = firstWon ? a : b;
+            assertEquals("REPLAYED", globalResult(winner, globalOperation(winner, combined, 1, 61)));
+            assertEquals("CONFLICT", globalResult(winner, globalOperation(winner, UUID.randomUUID(), 1, 59)));
+            assertEquals(61, globalBalance(a));
+            assertEquals(61, globalBalance(b));
+            report.addProperty("modBatchChecked", true);
             report.addProperty("modLedgerBalance", 61);
 
             // 在计算服执行原版计数，检查线上采样，不允许测试代理替换 METADATA_EVENT 的任何字段。
@@ -940,6 +948,8 @@ class MetadataProcessSmokeTest {
 
                     private final net.minecraft.resources.ResourceLocation ledger =
                             new net.minecraft.resources.ResourceLocation("testmod", "balance");
+                    private final net.minecraft.resources.ResourceLocation payout =
+                            new net.minecraft.resources.ResourceLocation("testmod", "payout");
                     // 在真实模拟进程内创建只用于生成判断的计数器，不发新票也不实际生成实体。
                     /* SPAWN_COUNTING */
                     private void checkSpawns(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
@@ -983,6 +993,10 @@ class MetadataProcessSmokeTest {
                         var snapshot = imsng.player_to_player.api.GlobalData.snapshot(server, ledger);
                         if (snapshot.value().isPresent()) {
                             int value = snapshot.value().orElseThrow().getInt("balance");
+                            var paired = imsng.player_to_player.api.GlobalData.snapshot(server, payout);
+                            if (value == 61 ? (paired.revision() != 1
+                                    || paired.value().orElseThrow().getInt("paid") != 39) : paired.value().isPresent())
+                                throw new IllegalStateException("模组文档没有在同一补丁中传播");
                             if (value != reported) {
                                 var update = new com.google.gson.JsonObject();
                                 update.addProperty("balance", value);
@@ -998,13 +1012,34 @@ class MetadataProcessSmokeTest {
                         handled = key;
                         var value = new net.minecraft.nbt.CompoundTag();
                         value.putInt("balance", req.get("balance").getAsInt());
-                        imsng.player_to_player.api.GlobalData.compareAndSet(server, ledger,
-                                req.get("revision").getAsLong(), java.util.UUID.fromString(req.get("operation").getAsString()),
-                                java.util.Optional.of(value)).whenComplete((receipt, failure) -> {
+                        var revision = req.get("revision").getAsLong();
+                        var operation = java.util.UUID.fromString(req.get("operation").getAsString());
+                        java.util.concurrent.CompletableFuture<imsng.player_to_player.api.GlobalData.Status> response;
+                        if (revision == 0) {
+                            response = imsng.player_to_player.api.GlobalData.compareAndSet(server, ledger, revision,
+                                    operation, java.util.Optional.of(value)).thenApply(result -> result.status());
+                        } else {
+                            var paid = new net.minecraft.nbt.CompoundTag();
+                            paid.putInt("paid", 100 - value.getInt("balance"));
+                            response = imsng.player_to_player.api.GlobalData.compareAndSetAll(server, operation,
+                                    java.util.Map.of(ledger, new imsng.player_to_player.api.GlobalData.Update(
+                                            revision, java.util.Optional.of(value)),
+                                            payout, new imsng.player_to_player.api.GlobalData.Update(
+                                            0, java.util.Optional.of(paid)))).thenApply(result -> {
+                                var snapshots = result.snapshots();
+                                if (snapshots.size() != 2 || snapshots.get(ledger).revision() != 2
+                                        || snapshots.get(payout).revision() != 1
+                                        || snapshots.get(ledger).value().orElseThrow().getInt("balance") != 61
+                                        || snapshots.get(payout).value().orElseThrow().getInt("paid") != 39)
+                                    throw new IllegalStateException("两份模组文档回执不一致");
+                                return result.status();
+                            });
+                        }
+                        response.whenComplete((receipt, failure) -> {
                             try {
                                 var temp = root.resolve(key + ".pending");
                                 java.nio.file.Files.writeString(temp,
-                                        failure == null ? receipt.status().name() : failure.toString());
+                                        failure == null ? receipt.name() : failure.toString());
                                 java.nio.file.Files.move(temp, root.resolve(key + ".result"));
                             } catch (Exception e) { throw new IllegalStateException(e); }
                         });
@@ -1013,6 +1048,8 @@ class MetadataProcessSmokeTest {
                     public void onInitialize() {
                         imsng.player_to_player.api.GlobalData.register(ledger, 1, (group, before, after) ->
                                 after.isPresent() && after.get().getInt("balance") >= 0);
+                        imsng.player_to_player.api.GlobalData.register(payout, 2, (group, before, after) ->
+                                after.isPresent() && after.get().getInt("paid") >= 0);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(this::loginColumn);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(this::prepareSpawnSample);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {

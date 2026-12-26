@@ -3,6 +3,7 @@ package imsng.player_to_player.metadata;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.api.GlobalData;
 import imsng.player_to_player.api.GlobalData.Result;
+import imsng.player_to_player.api.GlobalData.BatchResult;
 import imsng.player_to_player.api.GlobalData.Snapshot;
 import imsng.player_to_player.api.GlobalData.Status;
 import imsng.player_to_player.group.GroupRuntime;
@@ -16,6 +17,7 @@ import net.minecraft.server.MinecraftServer;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.HashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -31,9 +33,11 @@ public final class GlobalTransactions {
     private static final String PREFIX = "__p2pGlobal/";
     private static final int MAX_VALUE = 128 << 10, MAX_TOTAL = 2 << 20;
     private static final int MAX_KEYS = 128;
+    private static final int MAX_BATCH = 16;
     private static final GlobalTransactions INSTANCE = new GlobalTransactions();
     private record Channel(int schema, GlobalData.Validator validator) { }
     record Outcome(Result result, MetadataPatch patch) { }
+    record BatchOutcome(BatchResult result, MetadataPatch patch) { }
     private final Map<ResourceLocation, Channel> channels = new ConcurrentHashMap<>();
 
     GlobalTransactions() { }
@@ -92,30 +96,55 @@ public final class GlobalTransactions {
      */
     Outcome commit(MetadataStore store, UUID group, ResourceLocation id, long expected, int schema, UUID operation,
                    Optional<CompoundTag> next) throws IOException {
-        Channel channel = require(id);
+        var outcome = commitAll(store, group, operation, Map.of(id, new Snapshot(expected, schema, next)));
+        return new Outcome(new Result(outcome.result().status(), outcome.result().snapshots().get(id)), outcome.patch());
+    }
+
+    /** 所有通道都从同一份已发布数据读取。在进入 WAL 前完成整批校验，不落半套修改。 */
+    BatchOutcome commitAll(MetadataStore store, UUID group, UUID operation,
+                           Map<ResourceLocation, Snapshot> requested) throws IOException {
         Objects.requireNonNull(group);
-        if (schema != channel.schema || expected < 0 || expected == Long.MAX_VALUE
-                || next.map(value -> value.sizeInBytes() > MAX_VALUE).orElse(false))
-            throw new IllegalArgumentException("全局文档版本或大小不合法");
-        var desired = new Snapshot(expected + 1, schema, next);
+        checkCount(requested.size());
+        var desired = new HashMap<ResourceLocation, Snapshot>();
         var set = new CompoundTag();
-        set.put(PREFIX + id, encode(desired));
+        for (var row : requested.entrySet()) {
+            var id = row.getKey();
+            var input = row.getValue();
+            var next = input.value();
+            if (input.schema() != require(id).schema() || input.revision() == Long.MAX_VALUE
+                    || next.map(value -> value.sizeInBytes() > MAX_VALUE).orElse(false))
+                throw new IllegalArgumentException("全局文档版本或大小不合法");
+            var value = new Snapshot(input.revision() + 1, input.schema(), next);
+            desired.put(id, value);
+            set.put(PREFIX + id, encode(value));
+        }
+
         String receipt = "global/" + Objects.requireNonNull(operation);
         synchronized (store) {
             var previous = store.lookupOperation(receipt);
             if (previous.isPresent()) {
+                // 回执同时绑定全部键、各文档的目标版本与值，不能用成功批次的某个子集冒充重试。
                 if (!previous.get().set().equals(set) || !previous.get().removed().isEmpty())
                     throw new IllegalArgumentException("同一全局操作号不能用于不同内容");
-                return new Outcome(new Result(Status.REPLAYED, desired), null);
+                return new BatchOutcome(new BatchResult(Status.REPLAYED, desired), null);
             }
             var base = store.snapshot();
             var data = base.data();
-            var current = read(data, id);
-            if (current.revision() != expected) return new Outcome(new Result(Status.CONFLICT, current), null);
-            if (!channel.validator().allow(group, current, desired.value()))
-                throw new IllegalArgumentException("中心模组拒绝本次全局数据变更");
+            var current = new HashMap<ResourceLocation, Snapshot>();
+            boolean conflict = false;
+            for (var id : desired.keySet()) {
+                var actual = read(data, id);
+                current.put(id, actual);
+                if (actual.revision() != desired.get(id).revision() - 1) conflict = true;
+            }
+            if (conflict) return new BatchOutcome(new BatchResult(Status.CONFLICT, current), null);
+            for (var entry : desired.entrySet()) {
+                var id = entry.getKey();
+                if (!require(id).validator().allow(group, current.get(id), entry.getValue().value()))
+                    throw new IllegalArgumentException("中心模组拒绝本次全局数据变更");
+            }
             long bytes = set.sizeInBytes();
-            int count = 1;
+            int count = set.size();
             for (String field : data.getAllKeys()) {
                 if (!field.startsWith(PREFIX) || set.contains(field)) continue;
                 bytes += Objects.requireNonNull(data.get(field)).sizeInBytes() + 64L + 2L * field.length();
@@ -123,15 +152,43 @@ public final class GlobalTransactions {
             }
             if (bytes > MAX_TOTAL || count > MAX_KEYS) throw new IllegalStateException("本世界的全局文档总量过大");
             var committed = store.commit(base.worldId(), base.version(), base.term(), receipt, set, Set.of());
-            return new Outcome(new Result(Status.COMMITTED, desired), committed);
+            return new BatchOutcome(new BatchResult(Status.COMMITTED, desired), committed);
         }
     }
 
-    static Outcome process(MetadataStore store, UUID group, ControlMessage message, UUID operation) throws IOException {
-        var id = new ResourceLocation(JsonUtil.getString(message.json(), "channel", ""));
-        if (message.binary().length > MAX_VALUE + 4096) throw new IllegalArgumentException("全局文档报文过大");
-        var request = decode(MetadataWire.decode(message.binary()));
-        return INSTANCE.commit(store, group, id, request.revision(), request.schema(), operation, request.value());
+    private static void checkCount(int count) {
+        if (count < 1 || count > MAX_BATCH) throw new IllegalArgumentException("批量提交应包含 1 至 16 份文档");
+    }
+
+    static CompoundTag encodeAll(Map<ResourceLocation, Snapshot> values) {
+        checkCount(values.size());
+        var batch = new CompoundTag();
+        values.forEach((key, value) -> batch.put(key.toString(), encode(value)));
+        return batch;
+    }
+
+    static Map<ResourceLocation, Snapshot> decodeAll(CompoundTag tag) {
+        checkCount(tag.size());
+        var result = new HashMap<ResourceLocation, Snapshot>();
+        for (String key : tag.getAllKeys()) {
+            if (!tag.contains(key, Tag.TAG_COMPOUND) || key.length() > 160)
+                throw new IllegalArgumentException("批量文档格式错误");
+            var id = ResourceLocation.tryParse(key);
+            if (id == null || !id.toString().equals(key)) throw new IllegalArgumentException("文档标识不规范");
+            result.put(id, decode(tag.getCompound(key)));
+        }
+        return Map.copyOf(result);
+    }
+
+    static BatchOutcome process(MetadataStore store, UUID group, ControlMessage message, UUID operation) throws IOException {
+        boolean batch = JsonUtil.getBoolean(message.json(), "batch", false);
+        if (batch == message.json().has("channel")) throw new IllegalArgumentException("全局请求缺少或混用文档范围");
+        if (message.binary().length > (batch ? MAX_TOTAL + 65536 : MAX_VALUE + 4096))
+            throw new IllegalArgumentException("全局文档报文过大");
+        var body = MetadataWire.decode(message.binary());
+        var values = batch ? decodeAll(body)
+                : Map.of(new ResourceLocation(JsonUtil.getString(message.json(), "channel", "")), decode(body));
+        return INSTANCE.commitAll(store, group, operation, values);
     }
 
     private static MetadataSnapshot mirror(MinecraftServer server) {
@@ -148,25 +205,57 @@ public final class GlobalTransactions {
     public static CompletableFuture<Result> submit(MinecraftServer server, ResourceLocation id, long expected,
                                                     UUID operation, Optional<CompoundTag> replacement) {
         try {
+            var command = Map.of(id, new GlobalData.Update(expected, replacement));
+            return send(server, operation, command, id)
+                    .thenApply(result -> new Result(result.status(), result.snapshots().get(id)));
+        } catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
+    }
+
+    public static CompletableFuture<BatchResult> submitAll(MinecraftServer server, UUID operation,
+                                                            Map<ResourceLocation, GlobalData.Update> updates) {
+        return send(server, operation, updates, null);
+    }
+
+    private static CompletableFuture<BatchResult> send(MinecraftServer server, UUID operation,
+            Map<ResourceLocation, GlobalData.Update> updates, ResourceLocation single) {
+        try {
             var current = mirror(server);
-            if (replacement.map(tag -> tag.sizeInBytes() > MAX_VALUE).orElse(false))
-                throw new IllegalArgumentException("全局文档超过 128 KiB");
+            checkCount(updates.size());
+            var values = new HashMap<ResourceLocation, Snapshot>();
+            updates.forEach((id, update) -> {
+                var value = update.value();
+                if (value.map(tag -> tag.sizeInBytes() > MAX_VALUE).orElse(false))
+                    throw new IllegalArgumentException("全局文档超过 128 KiB");
+                values.put(id, new Snapshot(update.expectedRevision(), INSTANCE.require(id).schema(), value));
+            });
             JsonObject json = MetadataService.header(current);
             json.addProperty("action", "global");
-            json.addProperty("channel", id.toString());
             json.addProperty("operationId", operation.toString());
-            var value = new Snapshot(expected, INSTANCE.require(id).schema(), replacement);
-            var message = ControlMessage.of(MessageType.METADATA_CHANGE, json, MetadataWire.encode(encode(value)));
+            if (single == null) json.addProperty("batch", true);
+            else json.addProperty("channel", single.toString());
+            var body = single == null ? encodeAll(values) : encode(values.get(single));
+            var message = ControlMessage.of(MessageType.METADATA_CHANGE, json, MetadataWire.encode(body));
             var connection = GroupRuntime.conn();
             return connection.request(message).thenApplyAsync(reply -> {
                 if (reply.type() != MessageType.METADATA_CHANGE || GroupRuntime.conn() != connection
                         || !GroupRuntime.isManagedServer(server) || !current.lineage().matches(reply.json())
                         || !operation.toString().equals(JsonUtil.getString(reply.json(), "operationId", ""))
-                        || !id.toString().equals(JsonUtil.getString(reply.json(), "channel", "")))
+                        || (single == null) != JsonUtil.getBoolean(reply.json(), "batch", false)
+                        || (single != null && !single.toString().equals(JsonUtil.getString(reply.json(), "channel", ""))))
                     throw new IllegalStateException("全局变更未获本次会话的有效确认");
                 try {
-                    return new Result(Status.valueOf(JsonUtil.getString(reply.json(), "status", "")),
-                            decode(MetadataWire.decode(reply.binary())));
+                    var response = MetadataWire.decode(reply.binary());
+                    var received = single == null ? decodeAll(response) : Map.of(single, decode(response));
+                    var status = Status.valueOf(JsonUtil.getString(reply.json(), "status", ""));
+                    if (!received.keySet().equals(values.keySet()))
+                        throw new IllegalStateException("全局回执文档范围不一致");
+                    if (status != Status.CONFLICT) for (var id : values.keySet()) {
+                        Snapshot before = values.get(id), after = received.get(id);
+                        if (after.revision() != before.revision() + 1 || after.schema() != before.schema()
+                                || !after.value().equals(before.value()))
+                            throw new IllegalStateException("全局回执版本或内容不一致");
+                    }
+                    return new BatchResult(status, received);
                 } catch (IOException e) { throw new java.util.concurrent.CompletionException(e); }
             }, server);
         } catch (Exception failure) { return CompletableFuture.failedFuture(failure); }

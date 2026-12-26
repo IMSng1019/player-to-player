@@ -240,10 +240,14 @@ public final class MetadataService implements AutoCloseable {
         }
         var response = header(publishedSnapshot);
         response.addProperty("status", outcome.result().status().name());
-        response.addProperty("channel", JsonUtil.getString(request.json(), "channel", ""));
         response.addProperty("operationId", operation.toString());
-        connection.send(request.reply(MessageType.METADATA_CHANGE, response,
-                MetadataWire.encode(GlobalTransactions.encode(outcome.result().snapshot()))));
+        var values = outcome.result().snapshots();
+        boolean batch = JsonUtil.getBoolean(request.json(), "batch", false);
+        if (batch) response.addProperty("batch", true);
+        else response.addProperty("channel", JsonUtil.getString(request.json(), "channel", ""));
+        var payload = batch ? GlobalTransactions.encodeAll(values)
+                : GlobalTransactions.encode(values.values().iterator().next());
+        connection.send(request.reply(MessageType.METADATA_CHANGE, response, MetadataWire.encode(payload)));
     }
 
     private void change(ControlConnection connection, ControlMessage request) throws Exception {

@@ -8,6 +8,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -101,6 +102,66 @@ class GlobalTransactionsTest {
             assertEquals(1, groups.commitAsPrimary(groups.primaryAuthority(a),
                     () -> write(store, a, 0, UUID.randomUUID(), balances(35))).result().snapshot().revision());
         }
+    }
+
+    @Test void multiDocumentVersionConflictValidationAndReplayAreAllOrNothing() throws Exception {
+        var log = new ResourceLocation("fixture", "payout");
+        tx.register(log, 2, (group, before, after) -> after.isEmpty()
+                || after.orElseThrow().getLong("left") <= 80);
+        var op = UUID.randomUUID();
+        var first = Map.of(id, new GlobalData.Snapshot(0, 1, Optional.of(balances(70))),
+                log, new GlobalData.Snapshot(0, 2, Optional.of(balances(30))));
+        try (var store = MetadataStore.open(folder, "test", new CompoundTag())) {
+            var posted = tx.commitAll(store, a, op, first);
+            assertEquals(GlobalData.Status.COMMITTED, posted.result().status());
+            assertEquals(2, posted.patch().set().size());
+            assertEquals(1, store.snapshot().version(), "两个文档必须只有一条日志");
+            var conflict = tx.commitAll(store, b, UUID.randomUUID(), Map.of(
+                    id, new GlobalData.Snapshot(1, 1, Optional.of(balances(22))),
+                    log, new GlobalData.Snapshot(0, 2, Optional.empty())));
+            assertEquals(GlobalData.Status.CONFLICT, conflict.result().status());
+            assertNull(conflict.patch());
+            assertEquals(70, conflict.result().snapshots().get(id).value().orElseThrow().getLong("left"));
+            assertEquals(30, conflict.result().snapshots().get(log).value().orElseThrow().getLong("left"));
+            assertThrows(IllegalArgumentException.class, () -> tx.commitAll(store, b, UUID.randomUUID(), Map.of(
+                    id, new GlobalData.Snapshot(1, 1, Optional.empty()),
+                    log, new GlobalData.Snapshot(1, 2, Optional.of(balances(92))))));
+            assertEquals(1, store.snapshot().version(), "被拒的批次中其他有效修改也不得提交");
+            assertEquals(1, tx.read(store.snapshot(), id).revision());
+            assertThrows(IllegalArgumentException.class, () -> write(store, b, 0, op, balances(70)));
+            var removed = tx.commitAll(store, b, UUID.randomUUID(), Map.of(
+                    id, new GlobalData.Snapshot(1, 1, Optional.empty()),
+                    log, new GlobalData.Snapshot(1, 2, Optional.empty())));
+            assertEquals(GlobalData.Status.COMMITTED, removed.result().status());
+        }
+        try (var restored = MetadataStore.open(folder, "test", new CompoundTag())) {
+            var replay = tx.commitAll(restored, b, op, first);
+            assertEquals(GlobalData.Status.REPLAYED, replay.result().status());
+            assertNull(replay.patch());
+            assertEquals(1, replay.result().snapshots().get(log).revision());
+            assertEquals(2, tx.read(restored.snapshot(), log).revision());
+            assertTrue(tx.read(restored.snapshot(), id).value().isEmpty());
+            assertTrue(tx.read(restored.snapshot(), log).value().isEmpty());
+        }
+    }
+
+    @Test void batchPayloadsAreBoundedAndCopiedBeforePublication() {
+        var raw = balances(55);
+        var proposal = new GlobalData.Update(3, Optional.of(raw));
+        raw.putLong("left", 1);
+        proposal.value().orElseThrow().putLong("left", 2);
+        assertEquals(55, proposal.value().orElseThrow().getLong("left"));
+        var frame = Map.of(id, new GlobalData.Snapshot(3, 1, proposal.value()));
+        assertEquals(frame, GlobalTransactions.decodeAll(GlobalTransactions.encodeAll(frame)));
+        assertThrows(IllegalArgumentException.class, () -> GlobalTransactions.decodeAll(new CompoundTag()));
+        assertThrows(IllegalArgumentException.class, () -> new GlobalData.Update(-1, Optional.empty()));
+        var huge = new CompoundTag();
+        for (int i = 0; i < 17; ++i)
+            huge.put("fixture:k" + i, GlobalTransactions.encode(frame.get(id)));
+        assertThrows(IllegalArgumentException.class, () -> GlobalTransactions.decodeAll(huge));
+        var malformed = new CompoundTag();
+        malformed.putString("example:test", "invalid");
+        assertThrows(IllegalArgumentException.class, () -> GlobalTransactions.decodeAll(malformed));
     }
 
     @Test void onlyRegisteredChannelsWithValidShapesCanReachTheStore() throws Exception {
