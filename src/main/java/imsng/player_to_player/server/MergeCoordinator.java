@@ -266,12 +266,15 @@ public final class MergeCoordinator {
                                             Function<ExitCommitPayload, Set<UUID>> saveCheckpoint) {
         MergeCoordinator coordinator =
                 new MergeCoordinator(config, registry, groups, computes, players, permissions, chunkData, saveCheckpoint);
-        reg.on(MessageType.MERGE_REQUEST, coordinator::handleMergeRequest);
+        // 两种迁移的入口都先在中心主线程发布当前检查点，再获取会话与协调器锁。
+        // 原先合并由 Netty 直接判定 transferAllowed，落点复查遇到后台保存会被立即拒绝。
+        // 申请重试间隔刚好可能与周期采样重合，导致同一传送连续错过整个等待窗口。
+        reg.on(MessageType.MERGE_REQUEST,
+                imsng.player_to_player.metadata.MetadataService.orderedTransferHandler(coordinator::handleMergeRequest));
         reg.on(MessageType.MERGE_PROGRESS, coordinator::handleProgress);
         reg.on(MessageType.MERGE_CHECKPOINT, coordinator::handleCheckpoint);
         reg.on(MessageType.MERGE_STATUS, coordinator::handleStatus);
-        // 分离入口先排到中心主线程并发布已有元数据检查点，再获取本协调器锁。
-        // 若直接在入站线程检查 isPending，合法的持续远离可能因每轮撞上检查点而饥饿。
+        // 分离的 prepare、commit、cancel 和状态查询必须在同一队列中处理。
         reg.on(MessageType.SPLIT_REQUEST,
                 imsng.player_to_player.metadata.MetadataService.orderedTransferHandler(coordinator::handleSplitRequest));
         reg.on(MessageType.GROUP_WORLD_READY, coordinator::handleGroupWorldReady);
@@ -280,7 +283,7 @@ public final class MergeCoordinator {
 
     // ------------------------------------------------------------ 合并申请
 
-    /** MERGE_REQUEST：校验 + 算力分配 + 下发 MERGE_PLAN（Netty 线程，纯内存）。 */
+    /** MERGE_REQUEST 只在已有检查点发布后校验本次合并条件、选主并下发计划。 */
     private synchronized void handleMergeRequest(ControlConnection conn, ControlMessage msg) {
         UUID requester = conn.peerId();
         if (requester == null) {

@@ -88,7 +88,7 @@ public final class MetadataService implements AutoCloseable {
     }
 
     /**
-     * 在注册分离消息时绑定当前中心实例。所有阶段都进入同一主线程队列，避免取消或
+     * 注册合并申请和分离消息时绑定当前中心实例。分离的所有阶段都进入同一主线程队列，避免取消或
      * 状态查询越过尚未执行的准备请求。先发布检查点，再加会话/协调器锁；既不移除
      * transferAllowed 的安全条件，也不让入站线程持锁等待主线程或磁盘。
      *
@@ -110,8 +110,8 @@ public final class MetadataService implements AutoCloseable {
                     reply.addProperty("code", "metadata_transfer_unavailable");
                     reply.addProperty("message", failure.getMessage());
                     connection.send(message.reply(MessageType.ERROR, reply, null));
-                    LOGGER.warn("分离元数据发布屏障未完成，保持原组: phase={} reason={}",
-                            JsonUtil.getString(message.json(), "phase", ""), failure.toString());
+                    LOGGER.warn("迁移元数据发布屏障未完成，保持原组: type={} phase={} reason={}",
+                            message.type(), JsonUtil.getString(message.json(), "phase", ""), failure.toString());
                 });
     }
 

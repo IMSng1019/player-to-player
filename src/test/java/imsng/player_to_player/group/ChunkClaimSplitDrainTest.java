@@ -313,6 +313,50 @@ class ChunkClaimSplitDrainTest {
     }
 
     @Test
+    void renewedLandingCanRecheckAnExistingConflictWithoutReissuingAnEntireClaim() {
+        var connection = new Connection();
+        var timers = new ArrayList<Runnable>();
+        ChunkClaimClient client = client(connection, timers);
+        var signals = new ArrayList<MergeContact>();
+        var host = UUID.randomUUID();
+        var adjacent = ISLAND.neighbors4().get(1);
+        MergeTriggers.setConsumer((group, contact) -> {
+            assertEquals(host, group);
+            signals.add(contact);
+        });
+        try {
+            var load = client.loadForHolder(ISLAND, READY);
+            connection.reply(0, blocked(host, adjacent, false));
+            long later = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+            client.renewLandingContact(ISLAND, later);
+            assertTrue(signals.isEmpty(), "预约拒绝不允许触发合并");
+            client.wakeBlockedClaims(host);
+            long before = System.nanoTime();
+            connection.reply(1, blocked(host, adjacent, true));
+            later = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+            client.renewLandingContact(ISLAND, before);
+            client.renewLandingContact(OTHER, later);
+            assertEquals(1, signals.size());
+            client.renewLandingContact(ISLAND, later);
+            client.renewLandingContact(ISLAND, later + 500_000_000L);
+            assertEquals(List.of(new MergeContact(ISLAND, adjacent), new MergeContact(ISLAND, adjacent)), signals);
+            assertEquals(2, connection.requests.size(), "再次提示合并不会重复申请区块");
+            assertEquals(2, timers.size(), "不新增独立定时器，只有落点需求续期才能提示");
+            client.wakeBlockedClaims(host);
+            client.renewLandingContact(ISLAND, later + 3_000_000_000L);
+            assertEquals(2, signals.size(), "在途认领不能借用上一代拒绝");
+            connection.reply(2, blocked(host, adjacent, true));
+            client.retirePendingLoad(ISLAND);
+            client.renewLandingContact(ISLAND, later + 6_000_000_000L);
+            timers.forEach(Runnable::run);
+            assertEquals(3, signals.size(), "落点取消后不能复活合并提示");
+            assertTrue(load.isCompletedExceptionally());
+        } finally {
+            MergeTriggers.setConsumer(null);
+        }
+    }
+
+    @Test
     void onlyCurrentAdjacentConflictCanTriggerAndSurviveMergeReview() {
         Connection connection = new Connection();
         List<Runnable> timers = new ArrayList<>();

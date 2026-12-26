@@ -148,6 +148,9 @@ public final class ChunkClaimClient {
         }
     }
 
+    /** 比一轮计算服迁移安全报告稍长。仅真实续期中的登录和传送落点使用。 */
+    private static final long LANDING_CONTACT_INTERVAL = TimeUnit.MILLISECONDS.toNanos(1250);
+
     /** 字段全部由 lifecycleLock 保护，不能用 future 是否完成代替网络在途状态。 */
     private static final class ClaimOperation {
         private final CompletableFuture<ClaimOutcome> future = new CompletableFuture<>();
@@ -158,6 +161,7 @@ public final class ChunkClaimClient {
         private UUID blockingGroup;
         /** 只有服务端确认可合并且坐标合法的拒绝才有此字段，定向唤醒不依赖它。 */
         private ChunkKey mergeBlocker;
+        private long nextLandingContact;
         /** future 已对 ChunkMap 取消，但网络结果未明；必须追到明确拒绝或授予后可靠释放。 */
         private boolean draining;
         /** 请求发出但尚未得到明确拒绝；包括网络超时后的重试等待，不能遗忘服务端可能的授予。 */
@@ -620,15 +624,38 @@ public final class ChunkClaimClient {
             if (shutdown || exitPreparing || exitFrozen) return Map.of();
             for (var entry : pending.entrySet()) {
                 ClaimOperation op = entry.getValue();
-                if (op.mergeBlocker != null && blockingGroup.equals(op.blockingGroup)
-                        && op.retryWaiting && !op.inFlight && !op.draining && !op.future.isDone()
-                        && !inSplitDrain(entry.getKey())) {
+                if (blockingGroup.equals(op.blockingGroup) && waitingForMerge(entry.getKey(), op)) {
                     active.put(entry.getKey(), op.mergeBlocker);
                     if (active.size() == limit) break;
                 }
             }
         }
         return Map.copyOf(active);
+    }
+
+    /** 只在 lifecycleLock 内调用，不能让落点重试与合并前复核采用不同的准入条件。 */
+    private boolean waitingForMerge(ChunkKey key, ClaimOperation op) {
+        return op != null && op.blockingGroup != null && op.mergeBlocker != null
+                && op.retryWaiting && !op.inFlight && !op.draining && !op.future.isDone() && !inSplitDrain(key);
+    }
+
+    /**
+     * 传送和首次登录会在玩家仍等待时续短期票。遇到新组首轮安全报告尚未抵达，下一次
+     * 普通区块重试可能晚于命令期限。只对这一格仍有效的冲突限频提示，中心照常复查。
+     * 不重发指令、不新增票据、不修改认领重试周期。玩家取消后没有独立任务继续续期。
+     */
+    void renewLandingContact(ChunkKey key, long now) {
+        UUID group;
+        ChunkKey blocker;
+        synchronized (lifecycleLock) {
+            if (shutdown || exitPreparing || exitFrozen) return;
+            ClaimOperation op = pending.get(key);
+            if (!waitingForMerge(key, op) || now - op.nextLandingContact < 0) return;
+            op.nextLandingContact = now + LANDING_CONTACT_INTERVAL;
+            group = op.blockingGroup;
+            blocker = op.mergeBlocker;
+        }
+        MergeTriggers.onClaimBlocked(group, key, blocker);
     }
 
     /** 已授予区块的快照（预同步发送端遍历用；防御性拷贝）。 */
@@ -1035,6 +1062,7 @@ public final class ChunkClaimClient {
                         }
                     }
                     operation.mergeBlocker = blocker;
+                    if (blocker != null) operation.nextLandingContact = System.nanoTime() + LANDING_CONTACT_INTERVAL;
                     if (blocker != null) conflicts++;
                     else retryOnly++;
                     LOGGER.debug("区块申请被拒（{} 秒后重试）: {} 阻塞组={} 阻塞区块={}",

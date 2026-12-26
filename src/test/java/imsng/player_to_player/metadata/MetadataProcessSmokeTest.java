@@ -488,8 +488,34 @@ class MetadataProcessSmokeTest {
             // 角色分配会推进任期。等待两个真实 worker 的首轮安全报告，保留生产安全门禁。
             ControlMessage reply;
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            // 第一轮刻意把合并申请放在中心自然采样提交和发布之间。此时不能立刻返回
+            // metadata_transfer_unsafe，要先等同一条检查点发布，再复查证据和真实的安全报告。
+            boolean probeNext = attempt == 0;
             do {
-                reply = source.remote.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).get(10, TimeUnit.SECONDS);
+                if (probeNext) {
+                    probeNext = false;
+                    Path probe = root.resolve("center/metadata-split-probe");
+                    Files.createDirectories(probe);
+                    var pair = new JsonObject();
+                    pair.addProperty("source", source.id.toString());
+                    pair.addProperty("target", target.id.toString());
+                    JsonUtil.writeFileAtomic(probe.resolve("merge-arm"), pair);
+                    CompletableFuture<ControlMessage> blocked;
+                    try {
+                        waitUntil("中心真实合并检查点进入可控等待", Duration.ofSeconds(10),
+                                () -> Files.isRegularFile(probe.resolve("merge-armed")));
+                        blocked = source.remote.request(ControlMessage.of(MessageType.MERGE_REQUEST, request));
+                        assertThrows(TimeoutException.class, () -> blocked.get(500, TimeUnit.MILLISECONDS),
+                                "检查点尚未发布时不能提前拒绝请求或登记合并计划");
+                    } finally {
+                        Files.writeString(probe.resolve("merge-release"), "release");
+                    }
+                    reply = blocked.get(10, TimeUnit.SECONDS);
+                    assertEquals(MessageType.MERGE_PLAN, reply.type(),
+                            () -> "两个组已经安全就绪，放行后应由原请求取得计划 " + blocked.join().json());
+                } else {
+                    reply = source.remote.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).get(10, TimeUnit.SECONDS);
+                }
                 String code = JsonUtil.getString(reply.json(), "code", "");
                 if (!"metadata_transfer_unsafe".equals(code) && !"cooldown".equals(code)) break;
                 Thread.sleep(200);
@@ -910,7 +936,7 @@ class MetadataProcessSmokeTest {
                     }
 
                     // 测试专用：只控制真实checkpoint的完成时机，并准备一个没有区块的离组成员。
-                    // 分离请求仍走ControlServer注册的生产入口，不能用测试lambda替换迁移许可。
+                    // 合并和分离请求都走 ControlServer 注册的生产入口，不替换迁移许可。
                     private static void splitCheckpointProbe(java.nio.file.Path root) throws Exception {
                         var probe = root.resolve("metadata-split-probe");
                         if (!java.nio.file.Files.isDirectory(probe)) return;
@@ -929,12 +955,21 @@ class MetadataProcessSmokeTest {
                                 throw new IllegalStateException("probe source group missing");
                             java.nio.file.Files.writeString(probe.resolve("member-added"), "ready");
                         }
-                        for (String phase : java.util.List.of("prepare", "commit")) {
+                        for (String phase : java.util.List.of("prepare", "commit", "merge")) {
                             if (!java.nio.file.Files.exists(probe.resolve(phase + "-arm"))
                                     || java.nio.file.Files.exists(probe.resolve(phase + "-submitted"))) continue;
                             var field = service.getClass().getDeclaredField("checkpoints"); field.setAccessible(true);
                             Object writer = field.get(service);
                             var drain = writer.getClass().getDeclaredMethod("drain"); drain.setAccessible(true); drain.invoke(writer);
+                            if ("merge".equals(phase)) {
+                                // 两个新组首轮安全报告都已抵达才能注入磁盘等待，排除真实未就绪这一独立因素。
+                                var pair = imsng.player_to_player.util.JsonUtil.parseObject(
+                                        java.nio.file.Files.readString(probe.resolve("merge-arm")));
+                                if (!imsng.player_to_player.metadata.MetadataService.transferAllowed(
+                                        java.util.UUID.fromString(pair.get("source").getAsString()))
+                                        || !imsng.player_to_player.metadata.MetadataService.transferAllowed(
+                                        java.util.UUID.fromString(pair.get("target").getAsString()))) continue;
+                            }
                             var storeField = service.getClass().getDeclaredField("store"); storeField.setAccessible(true);
                             var store = (imsng.player_to_player.metadata.MetadataStore) storeField.get(service);
                             var writeType = Class.forName("imsng.player_to_player.metadata.MetadataCheckpointWriter$Write");

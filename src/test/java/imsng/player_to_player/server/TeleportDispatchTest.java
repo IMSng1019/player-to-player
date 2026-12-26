@@ -97,6 +97,24 @@ class TeleportDispatchTest {
         assertTrue(answer.isDone());
     }
 
+    @Test void cancellationWhileWaitingForMergeDoesNotTeleportAtTheNextHost() {
+        var retries = new java.util.ArrayDeque<Runnable>();
+        var controlled = new TeleportDispatch(retries::add);
+        var routed = new AtomicInteger();
+        var request = controlled.send(player, () -> {
+            var pending = result(false, true);
+            pending.json().addProperty("teleportWait", "ownership");
+            return CompletableFuture.completedFuture(routed.incrementAndGet() == 1 ? pending : result(true, false));
+        });
+        assertTrue(request.cancel(false));
+        assertEquals(1, retries.size());
+        retries.remove().run();
+        assertTrue(request.isCancelled());
+        assertEquals(1, routed.get(), "取消后即使目标组已经就绪，也不能再次路由旧传送");
+        assertTrue(retries.isEmpty());
+        assertEquals("ok", controlled.send(player, () -> CompletableFuture.completedFuture(result(true, false))).join());
+    }
+
     @Test void reselectsHostOnlyAfterExplicitNonExecution() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         var answer = dispatch.send(player, () -> CompletableFuture.completedFuture(

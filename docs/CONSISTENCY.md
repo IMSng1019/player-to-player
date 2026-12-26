@@ -6,7 +6,7 @@
 
 v11 新增 `MERGE_CHECKPOINT(114)`、`MERGE_STATUS(115)` 和 `IDLE_TICKETS(116)`，合并决定带有双方核对的传输摘要。请勿直接用旧程序打开已由 v11 写入的世界日志，旧程序无法识别新记录，可能将其当作损坏尾部截断。需要回退时恢复升级前的完整备份。
 
-主 Mixin 清单在 v10 的基础上新增 `EntityManagerAccess`、`EntityStorageMixin`、`LevelStateAccess`、`PoiManagerAccess`、`SectionStorageAccess`、`TicketAccess`、`TicketClockAccess`。调整了传送门、区块读写和全局 tick 注入点。未修改 `fabric.mod.json` 或模组版本号。此前 v10 已新增 `FrozenInteractionMixin` 并移除 `ChunkHolderSaveDependencyAccess`。
+v11 的主 Mixin 清单在 v10 的基础上新增 `EntityManagerAccess`、`EntityStorageMixin`、`LevelStateAccess`、`PoiManagerAccess`、`SectionStorageAccess`、`TicketAccess`、`TicketClockAccess`。调整了传送门、区块读写和全局 tick 注入点。这次 v11 更新未修改 `fabric.mod.json` 或模组版本号。此前 v10 已新增 `FrozenInteractionMixin` 并移除 `ChunkHolderSaveDependencyAccess`。
 
 升级前应在正常停服后成套备份世界和 `player-to-player` 目录。使用 MySQL 时同时保留原表。世界根目录新增 `.p2p-world-instance.json`，它与 `player-to-player/world-identity.json` 共同识别存档。只删除其中一个标记可能导致隔离或启动失败。
 
@@ -15,13 +15,19 @@ v11 新增 `MERGE_CHECKPOINT(114)`、`MERGE_STATUS(115)` 和 `IDLE_TICKETS(116)`
 - 如果已有非空运行数据却找不到中心标记，或标记损坏、隔离失败，中心会停止加载。先核对完整备份的来源，再恢复匹配的标记和状态。保留同一实例标记的完整备份回滚仍需要同步回滚中心数据。
 - 自定义维度的地形和本地身份文件不参与环境分发。
 
-v13 增加分页环境清单及回传排除规则。v14 新增跨组只读查询并要求保留区块扩展。新版中心按配置启用[区块日志分段](CHUNK_JOURNAL.md)，首次封段后回退旧程序需要恢复完整备份。
+v13 增加分页环境清单及回传排除规则。v14 新增跨组强加载查询、只读监控、预同步双时间字段，并要求保留区块扩展。新版中心按配置启用[区块日志分段](CHUNK_JOURNAL.md)，首次封段后回退旧程序需要恢复完整备份。
 
 ## 跨组强加载查询
 
 玩家、控制台和 RCON 直接执行 `/forceload query` 或 `/forceload query <x> <z>` 时，沿用原版权限和坐标解析。中心对活动组并发收集指定维度中的显式强加载清单，并补入尚无持有者的中心快照。在线持有者当前列表优先于旧的中心存档。仅查询，不加载新列，不重放写命令。结果显示总数和至多 48 个坐标。组正在交接、报告过大、主端无响应、成员任期变化或坐标已重新授权时返回重试提示。
 
-2026 年 12 月 26 日使用 Java 17 的 `-Pp2pMetadataSmoke`，运行两项 `MetadataProcessSmokeTest.center*` 及查询和解析定向检查，20 项通过。真实中心无人模拟期间查到强制加载区块 [57, -43]。另一轮由控制台查询方块位置 (-1, -17)，两个计算端均收到请求并返回，中心显示区块 [-1, -2]。该测试没有通过图形客户端或 RCON 发送查询。嵌套的 `execute` 保留原路由语义。
+2026 年 12 月 26 日使用 Java 17 的 `-Pp2pMetadataSmoke`，运行两项 `MetadataProcessSmokeTest.center*` 及查询和解析定向检查，20 项通过。真实中心无人模拟期间查到强制加载区块 [57, -43]。另一轮由控制台查询方块位置 (-1, -17)，两个计算端均收到请求并返回，中心显示区块 [-1, -2]。另在[真实客户端联调](verification/2026-12-26-live.md)中核对跨组玩家查询。RCON 入口未单独实测。嵌套的 `execute` 保留原路由语义。
+
+## 传送与合并申请
+
+中心的合并申请和分离请求共用元数据发布队列。中心等待已有检查点发布后，重新核对控制会话、区块冲突、组归属、元数据任期和迁移安全报告。等待发生在获取会话与协调器锁之前。写入失败、报告过期、跨维状态不满足要求时仍不允许接管。
+
+登录或跨组传送仍在申请同一落点时，计算端每隔至少 1,250 ms 可以再次提示一次同坐标的有效冲突。只续用当前申请，普通区块申请的重试间隔不变。已经撤销、转移、正在重新认领或没有真实冲突的落点不提供提示。该行为不重发原版传送命令，也不延长 13.5 秒的命令等待预算。
 
 ## 合并、断电与重新加入
 
@@ -95,7 +101,7 @@ v13 增加分页环境清单及回传排除规则。v14 新增跨组只读查询
 ## 可复现的检查
 
 ```powershell
-.\gradlew.bat test build -Pp2pWorkerSmoke -Pp2pMetadataSmoke -Pp2pSmokeJavaVersion=17
+.\gradlew.bat test build -Pp2pWorkerSmoke -Pp2pMetadataSmoke -Pp2pRestartSmoke -Pp2pSmokeJavaVersion=17
 ```
 
 无人接管测试用真实 Fabric 专用服读取远离出生点的强加载清单。观测模组在零玩家条件下生成掉落物，检查它实际走过至少 15 tick，再由测试主端通过正式控制连接申请并读回相同 UUID、已推进的年龄、强加载信息和递减后的传送门票据时间。传送门票据由测试模组按原版方式创建，此用例没有搭建完整红石机器。另有模拟中心拒绝远程票据申请的 Worker 测试。
@@ -108,4 +114,4 @@ v13 增加分页环境清单及回传排除规则。v14 新增跨组只读查询
 
 - 复合检查点覆盖合并的源组最终态和正常退出。游戏进行中每次普通上行、任意时刻断电、分离期间的多次独立保存都未做到全世界同一 tick 回滚。原版实体未持久化的运行时字段、跨区块方块事件的全局先后顺序、第三方模组的独立数据也不在完整保证内。
 - 分离判定所用的近期传送门活动仅保留在本次会话。已持久化票据仅覆盖原版 PORTAL 和显式强加载。嵌套命令中的强加载查询、第三方自定义票据、全局刷怪上限与任意跨组指令的副作用仍需分别处理。珍珠防重复记录会随使用增长。落点确认优先防止重复命中，中心记录消费后若在发送前断电，仍可能少一次传送。
-- 冻结阶段需要给中心传输和刷盘，未验证 300 毫秒目标。未对异地 NAT、真实 MySQL、多人跨组传送门机器和任意模组组合做端到端验证。控制层校验也无法证明远端计算机诚实执行原版逻辑。
+- 冻结阶段需要给中心传输和刷盘。[回放](verification/2026-12-26-merge-prestage.md)和[实机](verification/2026-12-26-live.md)分别记录尾部确认、旧服完整冻结及客户端可玩耗时。完整冻结仍未达到稳定 300 毫秒的目标。未对异地 NAT、真实 MySQL、多人跨组传送门机器和任意模组组合做端到端验证。控制层校验也无法证明远端计算机诚实执行原版逻辑。

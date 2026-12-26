@@ -577,6 +577,7 @@ public final class CommandRelayClient {
                     // 只要求目标列达到 FULL，原版加载会按需触发认领和合并。
                     ChunkPos pos = new ChunkPos(key.x(), key.z());
                     source.addRegionTicket(TELEPORT_LOADING, pos, 0, pos);
+                    claims.renewLandingContact(key, System.nanoTime());
                 });
     }
 
