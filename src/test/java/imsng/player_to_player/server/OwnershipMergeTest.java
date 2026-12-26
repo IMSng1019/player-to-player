@@ -180,6 +180,55 @@ class OwnershipMergeTest {
     }
 
     @Test
+    void nearbySimultaneousColdJoinsWaitUntilTheFirstOwnerHasARealLocation() {
+        registry.releaseAll(source.id);
+        registry.releaseAll(target.id);
+        groups.removeClient(source.id);
+        groups.removeClient(target.id);
+        var roster = new PlayerTable();
+        roster.declare(source.id, "Source");
+        roster.declare(target.id, "Target");
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, roster, new PermissionRelay(null, groups));
+        var a = new ChunkKey("minecraft:overworld", 2, 0);
+        var b = new ChunkKey("minecraft:overworld", 0, 0);
+        roles.assignRole(source, ControlMessage.of(MessageType.ROLE_REQUEST), source.id, a);
+        assertEquals("primary", source.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        roles.assignRole(target, ControlMessage.of(MessageType.ROLE_REQUEST), target.id, b);
+        assertEquals("primary_starting", target.message(MessageType.ERROR).get("code").getAsString());
+        assertNull(groups.groupOf(target.id));
+        assertNull(registry.ownerOf(b), "启动意向不能伪造真实的区块占用");
+        assertTrue(registry.tryClaim(b, source.id).granted());
+        roster.updatePosition(source.id, a.dimension(), 36, 70, 3);
+        roles.assignRole(target, ControlMessage.of(MessageType.ROLE_REQUEST), target.id, b);
+        assertEquals("secondary", target.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertEquals(source.id, groups.groupOf(target.id));
+    }
+
+    @Test
+    void coldLaunchIntentDoesNotBlockDistantPlayersAndExpiresWithTheGroup() {
+        registry.releaseAll(source.id);
+        registry.releaseAll(target.id);
+        groups.removeClient(source.id);
+        groups.removeClient(target.id);
+        var roster = new PlayerTable();
+        roster.declare(source.id, "Source");
+        roster.declare(target.id, "Target");
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, roster, new PermissionRelay(null, groups));
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        var point = new ChunkKey("minecraft:overworld", 2, 0);
+        roles.assignRole(source, request, source.id, point);
+        roles.assignRole(target, request, target.id, new ChunkKey("minecraft:overworld", 100, 0));
+        assertEquals(target.id, groups.primaryOf(target.id));
+        groups.removeClient(source.id);
+        groups.removeClient(target.id);
+        roles.assignRole(target, request, target.id, point);
+        assertEquals(target.id, groups.primaryOf(target.id));
+        assertNull(registry.ownerOf(point));
+    }
+
+    @Test
     void marginallyFasterJoinerAvoidsDisruptingAHealthyGroup() {
         assertTrue(registry.release(key, source.id));
         election.report(source.id, new ComputeScore("similar", 1050, 0, "unknown", 2L << 30, 4L << 30));

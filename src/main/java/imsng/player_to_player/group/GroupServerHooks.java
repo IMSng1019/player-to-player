@@ -140,11 +140,13 @@ public final class GroupServerHooks {
                     () -> GroupRuntime.captureChunkSnapshot(level, chunk));
         });
 
+        ServerTickEvents.START_SERVER_TICK.register(DurableTicks::begin);
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             IdleTicketClient.tick(server);
             imsng.player_to_player.metadata.MetadataEvents.tickWorker(server);
             LocalPermissions.onServerTick(server);
             reportPositions(server);
+            DurableTicks.end(server);
         });
 
         LOGGER.info("组客户端事件钩子已注册");
@@ -225,8 +227,10 @@ public final class GroupServerHooks {
             forecast.publish();
         }
         ++tickCounter;
-        if (tickCounter % SPLIT_CHECK_INTERVAL_TICKS == 0 || SplitMonitor.draining()) SplitMonitor.tick(server);
-        if (NodeContext.get().config().automaticPrimaryRecovery) recovery.tick(server, tickCounter);
+        if (!DurableTicks.holding() && (tickCounter % SPLIT_CHECK_INTERVAL_TICKS == 0 || SplitMonitor.draining()))
+            SplitMonitor.tick(server);
+        if (!DurableTicks.enabled() && NodeContext.get().config().automaticPrimaryRecovery)
+            recovery.tick(server, tickCounter);
         if (tickCounter % POS_REPORT_INTERVAL_TICKS != 0) {
             return;
         }
@@ -239,6 +243,8 @@ public final class GroupServerHooks {
         if (conn == null || !conn.isOpen()) {
             return;
         }
+        // 严格模式的玩家坐标、背包与区块在同一回执点发布，不能再用定时旧样本覆盖。
+        if (DurableTicks.enabled()) return;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             PlayerStateUploadService playerUploads = GroupRuntime.playerUploads();
             if (playerUploads != null && !GroupRuntime.isExitDraining()) {

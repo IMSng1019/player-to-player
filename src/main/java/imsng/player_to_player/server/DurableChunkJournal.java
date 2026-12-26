@@ -1,6 +1,7 @@
 package imsng.player_to_player.server;
 
 import imsng.player_to_player.group.ChunkDelta;
+import imsng.player_to_player.group.TickFrame;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ExitManifest;
 import imsng.player_to_player.registry.ChunkKey;
@@ -63,6 +64,8 @@ public final class DurableChunkJournal implements AutoCloseable {
     // 编码，终结标记明确区分。玩家正式文件全部刷盘后再写入独立的完成标记。
     private static final int RECORD_CHECKPOINT = 5;
     private static final int RECORD_PLAYERS_APPLIED = 6;
+    /** v15 一条可独立验证的整帧，包含所有玩家与完整列或基于前一版的时间修正。 */
+    private static final int RECORD_TICK_FRAME = 7;
     private static final int EXIT_FRAGMENT_VERSION = 1;
     private static final int DIGEST_BYTES = 32;
     private static final int TYPED_RECORD_HEADER_BYTES =
@@ -79,29 +82,66 @@ public final class DurableChunkJournal implements AutoCloseable {
     }
 
     /** 日志索引中的最新区块快照。payload 为压缩 NBT。 */
-    public record Entry(UUID ownerId, ChunkKey key, long version, long durableEpoch,
-                        byte[] payload, String sha256) {
-        public Entry {
-            Objects.requireNonNull(ownerId, "ownerId");
-            Objects.requireNonNull(key, "key");
-            if (payload == null || payload.length == 0) {
-                throw new IllegalArgumentException("日志区块载荷为空");
-            }
-            payload = payload.clone();
-            String expected = Sha256.hex(payload);
-            if (sha256 == null || !expected.equalsIgnoreCase(sha256)) {
-                throw new IllegalArgumentException("日志区块摘要不匹配");
-            }
-            sha256 = expected;
+    public static final class Entry {
+        private record Resolved(byte[] bytes, String sha) { }
+        private final UUID ownerId;
+        private final ChunkKey key;
+        private final long version, durableEpoch;
+        private final byte[] payload;
+        private final TickFrame.Column clocks;
+        private volatile Resolved resolved;
+
+        public Entry(UUID ownerId, ChunkKey key, long version, long durableEpoch, byte[] payload, String sha256) {
+            this.ownerId = Objects.requireNonNull(ownerId);
+            this.key = Objects.requireNonNull(key);
+            this.version = version;
+            this.durableEpoch = durableEpoch;
+            if (payload == null || payload.length == 0) throw new IllegalArgumentException("日志区块载荷为空");
+            this.payload = payload.clone();
+            String expected = Sha256.hex(this.payload);
+            if (!expected.equalsIgnoreCase(sha256)) throw new IllegalArgumentException("日志区块摘要不匹配");
+            resolved = new Resolved(this.payload, expected);
+            clocks = null;
         }
 
-        @Override
-        public byte[] payload() {
-            return payload.clone();
+        // 只保留一份最近的完整不可变载荷和当前的两项时间，不持有旧 Entry 或形成跨帧链表。
+        // 封段、读取和需要实际落 MCA 时才重建压缩字节。连续空闲时不必每 Tick 重压整个世界。
+        private Entry(Entry base, TickFrame.Column change, long version, long epoch) throws IOException {
+            if (!change.clockOnly() || !base.key.equals(change.key()) ||
+                    (base.clocks == null && !TickFrame.supportsClocks(base.key, base.payload)))
+                throw new IOException("日志时间更新缺少合法的原始区块");
+            ownerId = base.ownerId;
+            key = base.key;
+            this.version = version;
+            durableEpoch = epoch;
+            payload = base.payload;
+            clocks = change;
         }
 
-        /** 复用快照的应答只需要长度，避免为计量再克隆一次大数组。 */
-        public int payloadLength() { return payload.length; }
+        public UUID ownerId() { return ownerId; }
+        public ChunkKey key() { return key; }
+        public long version() { return version; }
+        public long durableEpoch() { return durableEpoch; }
+        public byte[] payload() { return content().bytes().clone(); }
+        public String sha256() { return content().sha(); }
+        public int payloadLength() { return content().bytes().length; }
+        int payloadLengthEstimate() { return payload.length; }
+
+        private Resolved content() {
+            var result = resolved;
+            if (result != null) return result;
+            synchronized (this) {
+                if (resolved == null) {
+                    try {
+                        byte[] bytes = clocks.restore(payload);
+                        resolved = new Resolved(bytes, Sha256.hex(bytes));
+                    } catch (IOException invalid) {
+                        throw new IllegalStateException("无法重建区块时间字段", invalid);
+                    }
+                }
+                return resolved;
+            }
+        }
     }
 
     // 正常批次序号非负。负值只在已封存段内表示退出/合并收据，不占用线上协议编号。
@@ -400,6 +440,70 @@ public final class DurableChunkJournal implements AutoCloseable {
 
     AppendResult appendCheckpoint(ExitCommitPayload payload) {
         return appendComposite(payload, true);
+    }
+
+    /** 逐 Tick 的时间差量和玩家存档共用一帧、一个强制持久化点。 */
+    AppendResult appendTick(TickFrame frame, String digest) {
+        byte[] wire;
+        try { wire = frame.encode(); }
+        catch (IOException error) { throw new IllegalArgumentException("时间帧编码失败", error); }
+        if (!digest.equals(Sha256.hex(wire))) throw new IllegalArgumentException("时间帧内容不一致");
+        synchronized (lock) {
+            ensureOpen();
+            var id = frame.transaction();
+            var existing = checkpoints.get(id);
+            if (existing != null) {
+                if (!existing.digest().equals(digest)) throw new IllegalArgumentException("时间帧重复号内容不一致");
+                return new AppendResult(existing.epoch(), true, frame.columns().size(), wire.length);
+            }
+            if (completedCheckpoint(id)) throw new IllegalArgumentException("时间帧事务已结束");
+            long epoch = nextEpoch.get();
+            long started = System.nanoTime();
+            java.util.List<Entry> updates;
+            try { updates = tickEntries(frame, epoch); }
+            catch (IOException invalid) { throw new IllegalArgumentException("不可恢复的时间帧", invalid); }
+            byte[] record = encodeTypedRecord(RECORD_TICK_FRAME, frame.owner(), epoch, digest, wire);
+            try (FileChannel channel = FileChannel.open(wal, StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+                long offset = channel.size();
+                try {
+                    writeFully(channel, record);
+                    channel.force(true);
+                } catch (IOException | RuntimeException failure) {
+                    rollbackUnacknowledged(channel, offset, failure);
+                    throw failure;
+                }
+            } catch (IOException failure) {
+                throw new IllegalStateException("无法持久化时间帧", failure);
+            }
+            installTick(frame, updates, digest, epoch);
+            forceObserver.onForced(System.nanoTime() - started, epoch, updates.size());
+            return new AppendResult(epoch, false, updates.size(), wire.length);
+        }
+    }
+
+    private java.util.List<Entry> tickEntries(TickFrame frame, long epoch) throws IOException {
+        var updates = new java.util.ArrayList<Entry>(frame.columns().size());
+        for (var column : frame.columns()) {
+            if (column.clockOnly()) {
+                Entry prior = latest(column.key()).orElseThrow(() -> new IOException("缺少时间帧基线"));
+                if (!frame.owner().equals(prior.ownerId()) || prior.durableEpoch() >= epoch
+                        || prior.version() != frame.sequence() - 1)
+                    throw new IOException("时间帧不能跨所有权或跨越未来版本");
+                updates.add(new Entry(prior, column, frame.sequence(), epoch));
+            } else {
+                byte[] bytes = column.full();
+                updates.add(new Entry(frame.owner(), column.key(), frame.sequence(), epoch, bytes, Sha256.hex(bytes)));
+            }
+        }
+        return updates;
+    }
+
+    private void installTick(TickFrame frame, java.util.List<Entry> updates, String digest, long epoch) {
+        updates.forEach(this::publishLatest);
+        checkpoints.put(frame.transaction(), new Checkpoint(epoch, digest));
+        pendingPlayers.put(frame.transaction(), frame.players());
+        nextEpoch.updateAndGet(old -> Math.max(old, epoch + 1));
     }
 
     private AppendResult appendComposite(ExitCommitPayload payload, boolean checkpoint) {
@@ -842,7 +946,7 @@ public final class DurableChunkJournal implements AutoCloseable {
             headerBytes = TYPED_RECORD_HEADER_BYTES;
             if (header.hasRemaining()) {
                 int type = Byte.toUnsignedInt(header.get());
-                if (type < RECORD_BATCH || type > RECORD_PLAYERS_APPLIED)
+                if (type < RECORD_BATCH || type > RECORD_TICK_FRAME)
                     throw new IOException("WAL 尾帧类型无效，拒绝截断");
             }
         } else throw new IOException("WAL 尾帧版本不支持，拒绝截断");
@@ -908,6 +1012,14 @@ public final class DurableChunkJournal implements AutoCloseable {
                 // 即使终结标记未落盘，这个 epoch 也已经物理出现在 WAL 中，后续
                 // 新记录不能复用它。
                 nextEpoch.updateAndGet(value -> Math.max(value, epoch + 1));
+                return true;
+            }
+            if (recordType == RECORD_TICK_FRAME) {
+                exitRecovery.discardBeforeNonPart();
+                var frame = TickFrame.decode(payload);
+                if (!owner.equals(frame.owner()) || checkpoints.containsKey(frame.transaction())
+                        || completedCheckpoint(frame.transaction())) return false;
+                installTick(frame, tickEntries(frame, epoch), Sha256.hex(payload), epoch);
                 return true;
             }
             if (recordType == RECORD_PLAYERS_APPLIED) {
@@ -1024,6 +1136,7 @@ public final class DurableChunkJournal implements AutoCloseable {
         Entry cached = cache.remove(entry.key());
         if (cached != null) cachedBytes -= cached.payload.length;
         latest.put(entry.key(), entry);
+        if (entry.clocks != null) return; // 没有票据变化；待解码的初始完整列仍会取当前最新版。
         synchronized (ticketChanges) {
             ticketChanges.add(entry.key());
         }
@@ -1071,6 +1184,16 @@ public final class DurableChunkJournal implements AutoCloseable {
     }
 
     /** 与正式玩家文件共用提交顺序，只有本标记耐久后，才可恢复玩家的常规上行。 */
+    boolean checkpointPending(UUID id) {
+        synchronized (lock) { return pendingPlayers.containsKey(id); }
+    }
+
+    boolean completedCheckpoint(UUID id) {
+        synchronized (lock) {
+            return receipt(BatchKey.composite(id, true)) != null;
+        }
+    }
+
     void markCheckpointApplied(UUID id) {
         synchronized (lock) {
             ensureOpen();

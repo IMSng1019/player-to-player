@@ -82,6 +82,9 @@ public final class ChunkDataHandlers {
     private final MinecraftServer server;
     private final ChunkRegistry registry;
     private final ChunkWriteCoordinator writes = new ChunkWriteCoordinator();
+    private final java.util.Set<ChunkKey> tickWrites = new java.util.HashSet<>();
+    private final Object tickDrain = new Object();
+    private boolean tickScheduled;
     private final ChunkUploadQueue uploadQueue = new ChunkUploadQueue(ThreadPools.io());
     /** 批次 WAL append 与 ownership release 的线性化锁。 */
     private final Object durableBatchLock = new Object();
@@ -616,8 +619,41 @@ public final class ChunkDataHandlers {
         });
     }
 
+    /** 网络确认以 WAL 为准。两秒内反复更新同一列只保留坐标，落盘时再读当前最新值。 */
+    void materializeTick(imsng.player_to_player.group.TickFrame frame) {
+        if (server == null || durableJournal == null) return;
+        synchronized (tickWrites) {
+            for (var column : frame.columns()) tickWrites.add(column.key());
+            if (tickScheduled) return;
+            tickScheduled = true;
+            ThreadPools.scheduler().schedule(() -> ThreadPools.io().execute(() -> {
+                synchronized (tickWrites) { tickScheduled = false; }
+                drainTickWrites();
+            }), 2, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    private void drainTickWrites() {
+        synchronized (tickDrain) {
+            java.util.List<ChunkKey> pending;
+            synchronized (tickWrites) {
+                if (tickWrites.isEmpty()) return;
+                pending = java.util.List.copyOf(tickWrites);
+                tickWrites.clear();
+            }
+            for (var key : pending) {
+                try {
+                    durableJournal.latest(key).ifPresent(entry -> materializeOne(key, entry.payload()));
+                } catch (RuntimeException error) {
+                    LOGGER.warn("本轮物化尚未完成，重启时将从时间帧重建该列 {}", key, error);
+                }
+            }
+        }
+    }
+
     /** 刷新全部维度的 I/O worker；退出提交确认前调用。 */
     void flushAll() {
+        drainTickWrites();
         for (ServerLevel level : server.getAllLevels()) {
             level.getChunkSource().chunkMap.flushWorker();
             ChunkState.flush(level);

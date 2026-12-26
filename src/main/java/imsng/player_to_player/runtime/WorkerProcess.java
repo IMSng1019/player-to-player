@@ -46,6 +46,7 @@ public final class WorkerProcess {
     private static volatile ControlConnection registeredRemote;
     private static volatile ControlConnection recoveryRemote;
     private static volatile ControlConnection earlyCheckpointRemote;
+    private static volatile ControlConnection durableTickRemote;
     private static volatile StandbyMirror standby;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
@@ -115,10 +116,16 @@ public final class WorkerProcess {
 
     public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover,
                                           boolean earlyCheckpoints) {
+        registerForwarders(client, remote, recover, earlyCheckpoints, false);
+    }
+
+    public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover,
+                                          boolean earlyCheckpoints, boolean durableTicks) {
         synchronized (MEMBER_LOCK) {
             registeredRemote = remote;
             recoveryRemote = recover ? remote : null;
             earlyCheckpointRemote = earlyCheckpoints ? remote : null;
+            durableTickRemote = durableTicks ? remote : null;
             if (standby != null) standby.close();
             standby = recover ? createMirror(remote) : null;
             permissions = null;
@@ -133,6 +140,7 @@ public final class WorkerProcess {
                     registeredRemote = null;
                     recoveryRemote = null;
                     earlyCheckpointRemote = null;
+                    durableTickRemote = null;
                     if (standby != null) standby.close();
                     standby = null;
                     permissions = null;
@@ -430,6 +438,7 @@ public final class WorkerProcess {
             spec.addProperty("commandRoutingSupported", true);
             spec.addProperty("automaticPrimaryRecovery", recoveryRemote == remote);
             spec.addProperty("prestageMergeCheckpoints", earlyCheckpointRemote == remote);
+            spec.addProperty("durableTickCommits", durableTickRemote == remote);
             spec.addProperty("runtimeHash", runtimeHash);
             spec.addProperty("manifestHash", effective.globalHash());
             spec.add("primaryManifest", effective.toJson());
@@ -544,7 +553,8 @@ public final class WorkerProcess {
             switch (op) {
                 case "remote_request" -> {
                     ControlMessage nested = session.uploads.forCenter(message);
-                    if (session.retired && nested.type() == MessageType.PLAYER_DATA_UPLOAD)
+                    if (session.retired && (nested.type() == MessageType.PLAYER_DATA_UPLOAD
+                            || nested.type() == MessageType.TICK_COMMIT))
                         throw new IOException("已交接的子进程不能继续上传玩家");
                     StandbyMirror mirror = standby(session.remote);
                     var offered = mirror == null ? null : mirror.cache().offer(nested);

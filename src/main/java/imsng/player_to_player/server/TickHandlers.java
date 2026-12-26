@@ -1,0 +1,147 @@
+package imsng.player_to_player.server;
+
+import com.google.gson.JsonObject;
+import imsng.player_to_player.config.GlobalConfig;
+import imsng.player_to_player.group.ExitPayloadProtocol;
+import imsng.player_to_player.group.TickFrame;
+import imsng.player_to_player.netproto.ControlConnection;
+import imsng.player_to_player.netproto.ControlMessage;
+import imsng.player_to_player.netproto.HandlerRegistry;
+import imsng.player_to_player.netproto.MessageType;
+import imsng.player_to_player.registry.ChunkRegistry;
+import imsng.player_to_player.registry.PlayerTable;
+import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.ThreadPools;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
+
+/**
+ * 逐 Tick 提交的中心入口。任意时刻一条控制会话只接受一个计算进程提交链。
+ * 分片暂存沿用退出协议的长度、总并发、字节和过期限制，不创建按帧常驻的后台任务。
+ */
+final class TickHandlers {
+    private final ExitPayloadAssembler incoming = new ExitPayloadAssembler();
+    private final ChunkUploadQueue queue = new ChunkUploadQueue(ThreadPools.io());
+    private final ConcurrentHashMap<ControlConnection, Stream> streams = new ConcurrentHashMap<>();
+    private final Function<UUID, TickCommitter> open;
+    private final BiPredicate<ControlConnection, BooleanSupplier> write;
+    private final boolean enabled;
+
+    private static final class Stream {
+        final long generation;
+        final String token = UUID.randomUUID().toString();
+        final TickCommitter commit;
+        TickCommitter.Ticket ticket;
+        UUID frame;
+        int nextPart;
+        Stream(long generation, TickCommitter commit) { this.generation = generation; this.commit = commit; }
+    }
+
+    TickHandlers(HandlerRegistry registry, boolean enabled, Function<UUID, TickCommitter> open,
+                 BiPredicate<ControlConnection, BooleanSupplier> write) {
+        this.open = open;
+        this.write = write;
+        this.enabled = enabled;
+        registry.on(MessageType.TICK_COMMIT, this::receive);
+    }
+
+    static TickHandlers register(HandlerRegistry routes, GlobalConfig config, ChunkRegistry registry,
+                                 GroupTable groups, PlayerTable players, DurableChunkJournal journal,
+                                 MergeCheckpointStore store, ChunkDataHandlers chunks, ExitTransactionHandlers exits) {
+        return new TickHandlers(routes, config.durableTickCommits,
+                owner -> new TickCommitter(owner, registry, groups, players, journal, store, chunks),
+                exits::writeRealtimeIfAllowed);
+    }
+
+    void disconnected(ControlConnection connection) { streams.remove(connection); }
+
+    private void receive(ControlConnection connection, ControlMessage request) {
+        UUID owner = connection.peerId();
+        var header = request.json();
+        long generation = JsonUtil.getLong(header, "workerGeneration", 0);
+        long seq = JsonUtil.getLong(header, "sequence", 0);
+        int index = JsonUtil.getInt(header, "part", -1);
+        int total = JsonUtil.getInt(header, "totalBytes", -1);
+        String sha = JsonUtil.getString(header, "sha256", "");
+        if (!enabled || owner == null || generation <= 0 || seq <= 0 || index < 0 || total < 1
+                || total > TickFrame.MAX_WIRE || sha.length() != 64 || request.binary().length > ExitPayloadProtocol.FRAGMENT_BYTES
+                || HelloHandler.connectionOf(owner) != connection) {
+            connection.send(error(request, "ineligible"));
+            return;
+        }
+        UUID id;
+        try { id = UUID.fromString(JsonUtil.getString(header, "transaction", "")); }
+        catch (IllegalArgumentException invalid) { connection.send(error(request, "invalid_tick")); return; }
+        Stream stream = streams.compute(connection, (key, current) -> {
+            if (current != null && generation <= current.generation) return current;
+            if (index != 0 || seq != 1) return current;
+            return new Stream(generation, open.apply(owner));
+        });
+        if (stream == null || generation != stream.generation || !stream.commit.current()) {
+            connection.send(error(request, "stale_worker"));
+            return;
+        }
+        TickCommitter.Ticket admission = index == 0 ? stream.commit.ticket() : null;
+        if (!queue.submit(connection, () -> {
+            JsonObject reply = new JsonObject();
+            reply.addProperty("sequence", seq);
+            reply.addProperty("transaction", id.toString());
+            reply.addProperty("part", index);
+            reply.addProperty("sha256", sha);
+            try {
+                boolean accepted = write.test(connection, () -> {
+                    if (streams.get(connection) != stream || !stream.commit.current()) return false;
+                    if (index == 0) {
+                        // 同一帧超时重发也不能刷新旧授权。另一帧开始时才捕获新票。
+                        if (!id.equals(stream.frame)) stream.ticket = admission;
+                        stream.nextPart = 0;
+                        stream.frame = id;
+                    }
+                    if (!id.equals(stream.frame) || stream.nextPart != index || stream.ticket == null) return false;
+                    var assembly = new ExitPayloadAssembler.Key(id, "tick", stream.token);
+                    int count = ExitPayloadProtocol.fragmentCount(total);
+                    var result = incoming.offer(assembly, index, count, total, sha, request.binary());
+                    if (!result.accepted() || result.complete() != (index + 1 == count)) return false;
+                    stream.nextPart++;
+                    reply.addProperty("committed", result.complete());
+                    if (!result.complete()) return true;
+                    try {
+                        var frame = TickFrame.decode(result.payload());
+                        if (!id.equals(frame.transaction()) || seq != frame.sequence()) return false;
+                        var ack = stream.commit.commit(stream.ticket, frame, sha);
+                        reply.addProperty("epoch", ack.durableEpoch());
+                        return true;
+                    } catch (IOException invalid) {
+                        throw new IllegalArgumentException("无法验证时间帧", invalid);
+                    }
+                });
+                reply.addProperty("accepted", accepted);
+                if (!accepted) reply.addProperty("code", "tick_no_longer_valid");
+            } catch (imsng.player_to_player.group.TickTransport.RosterChanged changed) {
+                reply.addProperty("accepted", false);
+                reply.addProperty("code", "roster_changed");
+            } catch (TickCommitter.BaselineRequired expired) {
+                reply.addProperty("accepted", false);
+                reply.addProperty("rebase", true);
+            } catch (RuntimeException failure) {
+                reply.addProperty("accepted", false);
+                reply.addProperty("code", "tick_rejected");
+                LoggerFactory.getLogger("player_to_player/tick").warn(
+                        "[P2P-DIAG] event=tick_rejected group={} seq={} cause={}", owner, seq, failure.toString());
+            }
+            connection.send(request.reply(MessageType.TICK_COMMIT, reply, null));
+        })) connection.send(error(request, "tick_busy"));
+    }
+
+    private static ControlMessage error(ControlMessage request, String code) {
+        JsonObject json = new JsonObject();
+        json.addProperty("code", code);
+        return request.reply(MessageType.ERROR, json, null);
+    }
+}

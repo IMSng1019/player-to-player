@@ -39,7 +39,8 @@ public abstract class FrozenInteractionMixin {
         // 与 ServerLevelMixin 共用演算条件。中心失联后元数据失效，但合并的显式冻结标志
         // 可能仍为 false。此时玩家 tick 和交互也必须暂停，不能继续触发碰撞、传送和写入。
         return GroupRuntime.isManagedServer(player.server)
-                && (!GroupRuntime.canSimulate() || GroupRuntime.isExitDraining());
+                && (GroupRuntime.isExitDraining() || (player.server.isSameThread()
+                        ? !GroupRuntime.canSimulate() : !GroupRuntime.acceptsInput()));
     }
 
     @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",

@@ -77,6 +77,32 @@ public final class RoleAssignHandler implements MessageHandler {
     private final PermissionRelay permissions;
     private final java.util.function.Predicate<UUID> groupExiting;
 
+    // 冷启动意向只用于决定稍后复查，不授予读写权，也不创建虚假的区块占用。
+    private record Starting(ControlConnection connection, ChunkKey landing,
+                            java.util.function.BooleanSupplier tenure, long started) { }
+    private final java.util.Map<UUID, Starting> starting = new java.util.HashMap<>();
+
+    /** 由同一组表准入锁串行调用。在第一列获准之前不让相邻冷启动互相阻塞原版登录。 */
+    private boolean nearLaunch(UUID peer, ChunkKey key) {
+        long now = System.nanoTime();
+        int radius = server == null ? 5 : Math.max(3, server.getPlayerList().getViewDistance() + 2);
+        starting.entrySet().removeIf(entry -> {
+            Starting intent = entry.getValue();
+            var row = players.get(entry.getKey());
+            return !intent.tenure().getAsBoolean() || !intent.connection().isOpen()
+                    || HelloHandler.connectionOf(entry.getKey()) != intent.connection()
+                    || row != null && row.positionKnown()
+                    || now - intent.started() > java.util.concurrent.TimeUnit.MINUTES.toNanos(3);
+        });
+        for (var entry : starting.entrySet()) {
+            ChunkKey other = entry.getValue().landing();
+            if (!entry.getKey().equals(peer) && other.dimension().equals(key.dimension())
+                    && Math.abs((long) other.x() - key.x()) <= radius
+                    && Math.abs((long) other.z() - key.z()) <= radius) return true;
+        }
+        return false;
+    }
+
     public RoleAssignHandler(MinecraftServer server, GlobalConfig config, ChunkRegistry registry,
                              GroupTable groups, ComputeTable computeTable,
                              Consumer<UUID> awaitPendingExit,
@@ -184,6 +210,10 @@ public final class RoleAssignHandler implements MessageHandler {
             sendPrimaryRole(conn, msg, peer, target, out);
             return;
         }
+        if (owningGroup == null && nearLaunch(peer, target)) {
+            conn.send(error(msg, "primary_starting", "附近计算组正在首次加载，稍后重新核对落点"));
+            return;
+        }
         if (owningGroup != null) {
             // ---- 3. 有在线组占用：算力比较决定加入方式（规范"玩家加入世界"）----
             UUID primary = groups.primaryOf(owningGroup);
@@ -233,6 +263,8 @@ public final class RoleAssignHandler implements MessageHandler {
                     config.minFreeMemoryBytes / (1024 * 1024));
         }
         groups.createGroup(peer);
+        if (owningGroup == null)
+            starting.put(peer, new Starting(conn, target, groups.primaryAuthority(peer), System.nanoTime()));
         sendPrimaryRole(conn, msg, peer, target, out);
     }
 

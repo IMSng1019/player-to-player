@@ -416,8 +416,20 @@ public final class CommandRelayClient {
             // 权限：信任服务端下发值（物理服务端 ops 名单是权威），本地再钳制一次
             int permission = Math.max(0, Math.min(FORWARD_PERMISSION_CAP,
                     JsonUtil.getInt(msg.json(), "permissionLevel", 0)));
-            server.execute(() -> execute(server, conn, msg, command, origin,
-                    sourceUuid, sourceName, dimension, permission, target));
+            if (!DurableTicks.enabled()) {
+                server.execute(() -> execute(server, conn, msg, command, origin,
+                        sourceUuid, sourceName, dimension, permission, target));
+                return;
+            }
+            // 中心请求有时限。积压的旧指令不能在调用方超时、重试或完成交接后才落地。
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+            server.execute(() -> DurableTicks.input(server, () -> {
+                if (System.nanoTime() - deadline >= 0 || GroupRuntime.server() != server || !conn.isOpen()) {
+                    if (conn.isOpen()) reply(conn, msg, false, "原组已切换或等待提交超时，未执行指令");
+                    return;
+                }
+                execute(server, conn, msg, command, origin, sourceUuid, sourceName, dimension, permission, target);
+            }));
         });
     }
 

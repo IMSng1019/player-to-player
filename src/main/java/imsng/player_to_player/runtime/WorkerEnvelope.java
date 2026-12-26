@@ -20,6 +20,10 @@ public final class WorkerEnvelope {
 
         ControlMessage forCenter(ControlMessage envelope) {
             ControlMessage nested = unwrap(envelope);
+            if (nested.type() == MessageType.TICK_COMMIT) {
+                // 与同一控制会话下的多次晋升顺序绑定，不能由计算服自行替换父端代次。
+                nested.json().addProperty("workerGeneration", base / RANGE + 1);
+            }
             if (nested.type() == MessageType.PLAYER_DATA_UPLOAD) {
                 long local = imsng.player_to_player.util.JsonUtil.getLong(nested.json(), "uploadSequence", 0);
                 if (local <= 0 || local >= RANGE) throw new IllegalArgumentException("子进程玩家上行序号越界");

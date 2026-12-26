@@ -339,6 +339,8 @@ public enum MessageType {
     FORCELOAD_QUERY(117),
     /** v14：管理员按需查询一个固定视窗，返回只读组统计和连续段压缩的区块图。 */
     MONITOR_SNAPSHOT(118),
+    /** v15：可选的逐 Tick 复合提交，分片接收与整帧耐久确认严格区分。 */
+    TICK_COMMIT(119),
 
     /** v8：仅父子进程回环通道使用的运行时请求，不能在协调服务端注册。 */
     WORKER_CONTROL(120),

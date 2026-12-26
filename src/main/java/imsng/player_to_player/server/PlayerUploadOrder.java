@@ -29,6 +29,11 @@ final class PlayerUploadOrder {
     // 确实来自本次任期；老存档文件存在或 PLAYER_POS_UPDATE 到达均不足以证明这一点。
     private volatile String lastDurableDigest;
 
+    /** 只在组锁内、复合 WAL 和所有关联玩家文件均已提交后发布给失联接管检查。 */
+    void confirmFrame(String digest) {
+        lastDurableDigest = java.util.Objects.requireNonNull(digest);
+    }
+
     boolean confirmed(String digest) {
         return digest != null && digest.equals(lastDurableDigest);
     }

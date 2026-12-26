@@ -181,6 +181,7 @@ public final class GroupRuntime {
                         .schedule(task, 2, TimeUnit.SECONDS));
         serverConn = plan.serverConn();
         groupId = plan.groupId();
+        DurableTicks.attach(server, groupId, serverConn);
         // 只认中心当前交回的票据。Worker 本地残留的 chunks.dat 不代表本组仍拥有这些列。
         IdleTicketClient.start(server);
         // Phase 4：主客户端日志上行（规范"主客户端的日志需要发给服务端储存"）
@@ -239,6 +240,7 @@ public final class GroupRuntime {
         }
         IdleTicketClient.stop(server);
         if (claims != null) claims.logSummary("detach", uploads == null ? 0 : uploads.unacknowledgedCount());
+        DurableTicks.detach(server);
         PresyncStore.clear();
         writerRetired = false;
         claimClient = null;
@@ -382,7 +384,8 @@ public final class GroupRuntime {
         if (!tickFrozen || server != managedServer || claims != claimClient
                 || uploadService == null || playerUploadService == null)
             throw new IllegalStateException("预同步冻结已解除或实例已失效");
-        return CompletableFuture.allOf(uploadService.pauseForTransfer(), playerUploadService.pauseForTransfer());
+        return CompletableFuture.allOf(uploadService.pauseForTransfer(), playerUploadService.pauseForTransfer(),
+                DurableTicks.drained());
     }
 
     /** 冻结/解冻被接管集成服务端的世界 tick（任意线程；Mixin 每 tick 一次 volatile 读）。 */
@@ -417,6 +420,11 @@ public final class GroupRuntime {
      * 避免检查后解除接管造成第二次取连接为空。
      */
     public static boolean canSimulate() {
+        return !DurableTicks.holding() && acceptsInput();
+    }
+
+    /** 真实冻结、断联时仍拒绝交互。仅等待逐帧回执时允许网络线程把输入安全排到下一帧。 */
+    public static boolean acceptsInput() {
         ControlConnection connection = conn();
         return !isTickFrozen() && imsng.player_to_player.metadata.MetadataClient.isSimulationReady()
                 && connection != null && connection.isOpen();
@@ -462,7 +470,7 @@ public final class GroupRuntime {
         // 先停止新 claim；预卸载仍可在 preparation 阶段登记，并被 awaitQuiescent 原子纳入。
         claims.beginExitPreparation();
         preUnloads.beginExitPreparation();
-        preUnloads.awaitQuiescent().whenComplete((ignored, preparationError) -> {
+        CompletableFuture.allOf(preUnloads.awaitQuiescent(), DurableTicks.drained()).whenComplete((ignored, preparationError) -> {
             if (preparationError != null) {
                 failExitPreparation(future, preparationError);
                 return;
@@ -548,6 +556,17 @@ public final class GroupRuntime {
             exitManifest = canonical;
         }
     }
+
+    /** 在退出准备锁内登记确认屏障，防止退出读取了空队列之后又追加一个新 Tick。 */
+    static boolean trySealFrame(TickOutbox outbox, CompletableFuture<Void> done) {
+        synchronized (EXIT_LOCK) {
+            if (exitPending() || writerRetired || tickFrozen) return false;
+            outbox.seal(done);
+            return true;
+        }
+    }
+
+    static boolean exitPending() { return exitPreparation != null || exitManifest != null; }
 
     public static boolean isExitDraining() {
         return exitManifest != null;

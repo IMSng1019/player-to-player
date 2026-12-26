@@ -111,6 +111,11 @@ public final class GlobalConfig {
     public boolean automaticPrimaryRecovery = true;
     /** 中心按维度和生物类别协调多组自然生成。关闭时由各计算服单独使用原版限制。 */
     public boolean coordinateNaturalSpawns = true;
+    /**
+     * 中心服可选的逐 Tick 耐久提交。启用后，每一轮有效模拟都需持久化完整列与在线玩家，
+     * 再推进下一轮。慢盘、远距离链路或大视距会降低 TPS，默认沿用异步存档。
+     */
+    public boolean durableTickCommits = false;
     /** 将合并时的候选区块提前暂存到中心，冻结后只传真正变化的内容与时间戳。 */
     public boolean prestageMergeCheckpoints = true;
 

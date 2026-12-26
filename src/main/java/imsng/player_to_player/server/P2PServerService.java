@@ -376,6 +376,8 @@ public final class P2PServerService {
                 durableJournal);
         exits.register(control);
         chunkData.setExitTransactions(exits);
+        var tickFrames = TickHandlers.register(control, config, registry, groups, players, durableJournal,
+                checkpoints, chunkData, exits);
         RegistryHandlers.register(
                 control, registry, players, chunkData.releaseWriteback(), exits, groups);
         // 玩家实时上行在 EXIT_BEGIN 后必须被拒绝，防旧 IO 任务覆盖最终玩家文件。
@@ -421,6 +423,7 @@ public final class P2PServerService {
                 () -> running && controlServer == control);
         var cleanupQueue = new DisconnectCleanupQueue(registry, groups, disconnectCleanups, chunkData::flushAll, recovery);
         control.onDisconnect(conn -> {
+            tickFrames.disconnected(conn);
             UUID peerId = conn.peerId();
             if (peerId == null) return;
             exits.afterPendingBegins(peerId, () -> {

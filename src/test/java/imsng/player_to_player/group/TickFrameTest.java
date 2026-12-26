@@ -1,0 +1,108 @@
+package imsng.player_to_player.group;
+
+import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.Sha256;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import org.junit.jupiter.api.Test;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import static org.junit.jupiter.api.Assertions.*;
+
+class TickFrameTest {
+    private final ChunkKey k = new ChunkKey("minecraft:overworld", -13, 21);
+    private final ChunkKey remote = new ChunkKey("minecraft:the_nether", -13, 21);
+    private final UUID me = UUID.randomUUID();
+    private final Map<UUID, byte[]> players = Map.of(me, new byte[]{9, 4, 2});
+    private final TickFrame.Encoder encoder = new TickFrame.Encoder(me);
+
+    private CompoundTag column(long stamp, int diamonds) {
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("xPos", k.x());
+        tag.putInt("zPos", k.z());
+        tag.putString("Status", "minecraft:full");
+        tag.putLong("LastUpdate", stamp);
+        tag.putLong("InhabitedTime", stamp + 12);
+        tag.putInt("diamonds", diamonds);
+        tag.put(ChunkState.KEY, new CompoundTag());
+        tag.getCompound(ChunkState.KEY).putInt("version", 1);
+        return tag;
+    }
+
+    @Test void sequencedDeltasRestoreClockChangesDropsAndCompletePlayers() throws Exception {
+        var mirror = new TickFrame.Mirror(1 << 20);
+        var first = encoder.prepare(10, players, Map.of(k, column(10, 3), remote, column(10, 5)), false);
+        assertTrue(first.frame().baseline());
+        assertTrue(mirror.apply(first.wire()));
+        assertEquals(2, mirror.size());
+        assertEquals(1, mirror.sequence());
+        assertThrows(IllegalArgumentException.class, () -> encoder.confirm(first, "corrupt"));
+        assertEquals(0, encoder.sequence());
+        encoder.confirm(first, first.digest());
+        var clock = encoder.prepare(11, Map.of(me, new byte[]{3}), Map.of(k, column(11, 3)), false);
+        assertFalse(clock.frame().baseline());
+        assertTrue(clock.frame().columns().get(0).clockOnly());
+        assertTrue(mirror.apply(clock.wire()));
+        assertTrue(mirror.apply(clock.wire()), "重复帧只返回原回执");
+        assertEquals(1, mirror.size());
+        assertNull(mirror.chunk(remote));
+        assertArrayEquals(new byte[]{3}, mirror.player(me));
+        assertEquals(column(11, 3), NbtIo.readCompressed(new ByteArrayInputStream(mirror.chunk(k)), NbtAccounter.create(8192)));
+        encoder.confirm(clock, clock.digest());
+        var changed = encoder.prepare(12, players, Map.of(k, column(12, 17)), false);
+        assertFalse(changed.frame().columns().get(0).clockOnly());
+        assertTrue(mirror.apply(changed.wire()));
+        assertEquals(column(12, 17), NbtIo.readCompressed(new ByteArrayInputStream(mirror.chunk(k)), NbtAccounter.create(8192)));
+        assertFalse(mirror.apply(first.wire()), "延迟的基线不能回滚影子实例");
+        assertEquals(3, mirror.sequence());
+        byte[] copy = mirror.chunk(k);
+        copy[0] = 0;
+        assertNotEquals(0, mirror.chunk(k)[0]);
+    }
+
+    @Test void gapRequiresNewBaselineAndFailedCommitCannotAdvanceTheSource() throws Exception {
+        var reader = new TickFrame.Mirror(65536);
+        var p1 = encoder.prepare(11, players, Map.of(k, column(11, 7)), false);
+        assertTrue(reader.apply(p1.wire()));
+        encoder.confirm(p1, p1.digest());
+        var p2 = encoder.prepare(12, players, Map.of(k, column(12, 7)), false);
+        encoder.confirm(p2, p2.digest());
+        var p3 = encoder.prepare(13, players, Map.of(k, column(13, 7)), false);
+        assertFalse(reader.apply(p3.wire()));
+        assertEquals(1, reader.sequence());
+        encoder.confirm(p3, p3.digest());
+        var p4 = encoder.prepare(14, players, Map.of(k, column(14, 7)), true);
+        assertTrue(reader.apply(p4.wire()));
+        assertEquals(4, reader.sequence());
+        assertThrows(IllegalStateException.class, () -> encoder.confirm(p2, p2.digest()));
+        assertEquals(3, encoder.sequence());
+        var tooSmall = new TickFrame.Mirror(20);
+        assertFalse(tooSmall.apply(p4.wire()));
+        assertEquals(0, tooSmall.sequence());
+    }
+
+    @Test void wrongCoordinatesMalformedLengthsAndPartialFramesNeverPublish() throws Exception {
+        var tag = column(30, 8);
+        tag.putInt("xPos", 13);
+        assertThrows(IllegalArgumentException.class, () -> encoder.prepare(30, players, Map.of(k, tag), false));
+        var result = encoder.prepare(31, players, Map.of(k, column(31, 88)), false);
+        byte[] wire = result.wire();
+        assertEquals(Sha256.hex(wire), result.digest());
+        var mirror = new TickFrame.Mirror(4096);
+        for (int cut : List.of(0, 1, 40, wire.length - 1, wire.length + 1)) {
+            assertThrows(IOException.class, () -> mirror.apply(Arrays.copyOf(wire, cut)));
+            assertEquals(0, mirror.sequence());
+        }
+        assertTrue(mirror.apply(wire));
+        var other = new TickFrame.Encoder(UUID.randomUUID());
+        assertThrows(IllegalArgumentException.class, () -> other.prepare(1, players, Map.of(k, column(1, 2)), false));
+        var impostor = new TickFrame.Encoder(me).prepare(1, players, Map.of(k, column(1, 3)), false);
+        assertFalse(mirror.apply(impostor.wire()));
+        assertEquals(1, mirror.sequence());
+    }
+}

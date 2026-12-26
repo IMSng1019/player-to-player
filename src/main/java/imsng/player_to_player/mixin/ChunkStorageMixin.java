@@ -55,6 +55,9 @@ public abstract class ChunkStorageMixin {
         var releases = GroupRuntime.preUnloads();
         // 最终态已由可靠释放流程接管，原版随后的本地保存不再排一份普通上行。
         if (releases != null && releases.isReleasing(key)) return;
+        // 强同步时 FULL 列随时间帧提交。退出快照仍由原有可靠尾部路径捕获。
+        if (imsng.player_to_player.group.DurableTicks.enabled() && !GroupRuntime.isExitDraining()
+                && ("minecraft:full".equals(tag.getString("Status")) || "full".equals(tag.getString("Status")))) return;
         uploads.enqueue(key, ChunkState.attach(level, pos, tag.copy()));
     }
 }

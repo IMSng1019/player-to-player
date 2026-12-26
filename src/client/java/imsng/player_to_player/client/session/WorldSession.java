@@ -658,7 +658,8 @@ public final class WorldSession {
                 automaticRecovery = ctx.config().automaticPrimaryRecovery
                         && JsonUtil.getBoolean(ackJson, "automaticPrimaryRecovery", false);
                 WorkerProcess.registerForwarders(cc, conn, automaticRecovery, ctx.config().prestageMergeCheckpoints
-                        && JsonUtil.getBoolean(ackJson, "prestageMergeCheckpoints", false));
+                        && JsonUtil.getBoolean(ackJson, "prestageMergeCheckpoints", false),
+                        JsonUtil.getBoolean(ackJson, "durableTickCommits", false));
             }
             // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
             // 只处理正式会话；退出专用连接的重连由退出事务自己负责。
@@ -983,14 +984,17 @@ public final class WorldSession {
             ControlMessage assign;
             // 等待中心探活或完成旧组释放。每次重新查询落点，只接受本代会话的应答。
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+            long bootDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
             while (true) {
                 assign = conn.request(ControlMessage.of(MessageType.ROLE_REQUEST, new JsonObject()))
                         .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
                 if (myGeneration != generation || !isCurrentConnection(conn)) return;
-                if (assign.type() != MessageType.ERROR
-                        || !"primary_unresponsive".equals(JsonUtil.getString(assign.json(), "code", ""))
-                        || System.nanoTime() >= deadline) break;
-                SwitchTelemetry.mark("waiting_primary");
+                if (assign.type() != MessageType.ERROR) break;
+                String status = JsonUtil.getString(assign.json(), "code", "");
+                boolean booting = "primary_starting".equals(status);
+                if ((!booting && !"primary_unresponsive".equals(status))
+                        || System.nanoTime() >= (booting ? bootDeadline : deadline)) break;
+                SwitchTelemetry.mark(booting ? "waiting_first_claim" : "waiting_primary");
                 TimeUnit.SECONDS.sleep(1);
                 if (myGeneration != generation || !isCurrentConnection(conn)) return;
             }
@@ -999,10 +1003,10 @@ public final class WorldSession {
                 String code = JsonUtil.getString(assign.json(), "code", "");
                 LOGGER.warn("[P2P-DIAG] event=role_rejected generation={} client={} type={} code={}",
                         myGeneration, ctx.clientId(), assign.type(), switch (code) {
-                            case "primary_unresponsive", "not_authenticated", "environment_version_blocked", "assign_failed", "stale_session" -> code;
+                            case "primary_starting", "primary_unresponsive", "not_authenticated", "environment_version_blocked", "assign_failed", "stale_session" -> code;
                             default -> "unknown";
                         });
-                transitionFailed(conn, "primary_unresponsive".equals(code)
+                transitionFailed(conn, "primary_unresponsive".equals(code) || "primary_starting".equals(code)
                         ? "目标主客户端暂未恢复，已保留原区块归属，请稍后重新加入。"
                         : "服务端拒绝角色分配，请检查日志后重新连接。", myGeneration);
                 return;

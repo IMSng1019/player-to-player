@@ -195,6 +195,7 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("commandRouting", 1);
         ack.addProperty("liveCompute", true);
         ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
+        ack.addProperty("durableTickCommits", config.durableTickCommits);
         ack.addProperty("prestageMergeCheckpoints", config.prestageMergeCheckpoints);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
 

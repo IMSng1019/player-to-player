@@ -67,7 +67,7 @@ public final class ChunkPreUnloadService {
         this(claims::isClaimed,
                 uploads::hasUnacknowledged,
                 claims::requiresInitialWrite,
-                claims::releaseWhenConfirmed,
+                (key, bytes) -> DurableTicks.drained().thenCompose(ignored -> claims.releaseWhenConfirmed(key, bytes)),
                 uploads::forget,
                 ChunkUploadService::compress,
                 ThreadPools.io(),

@@ -66,6 +66,27 @@ public final class MergeCheckpointStore {
         return Set.copyOf(detached);
     }
 
+    /**
+     * 时间帧已做成员、落点与授权核验。保留与合并相同的玩家文件预约和发布顺序，
+     * 但 WAL 保存时间差量，区块后台物化按键合并，避免高频写盘阻塞后续演算。
+     */
+    synchronized long applyTick(imsng.player_to_player.group.TickFrame frame, String digest) {
+        UUID id = frame.transaction();
+        var players = frame.players();
+        boolean retry = journal.checkpointPending(id);
+        if (!retry) reserve(id, players);
+        DurableChunkJournal.AppendResult result;
+        try {
+            result = journal.appendTick(frame, digest);
+        } catch (RuntimeException failure) {
+            if (!retry && !journal.checkpointPending(id)) release(id, players);
+            throw failure;
+        }
+        publish(id, players);
+        if (chunks != null) chunks.materializeTick(frame);
+        return result.durableEpoch();
+    }
+
     private void reserve(UUID id, Map<UUID, byte[]> players) {
         HashSet<Path> held = new HashSet<>();
         for (UUID player : players.keySet()) {
