@@ -16,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 客户端的密钥对是"打洞时才需要"的惰性资源，而 {@code P2P_ENDPOINT_EXCHANGE} 紧跟
  * {@code P2P_CONNECT_REQUEST} 下发，此刻对端指纹可能尚未上报。本类把这段状态机从
  * {@code P2PBrokerHandlers} 里抽出来，使"指纹未就绪 → 索取 → 就绪后下发 →
- * 超时降级"的时序可以脱离 Netty 单测。
+ * 超时复查"的时序可以脱离 Netty 单测。
  * <p>
  * 职责（两块状态，都按 clientId / sessionId 键控）：
  * <ol>
@@ -26,7 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li><b>待定撮合</b>：sessionId → {@link Pending}（撮合双方 + 指纹等待截止时刻）。
  *       {@link #open(Pending)} 返回仍需索要指纹的客户端；指纹上报后由
  *       {@link #takeReady()} 领取已齐备的撮合；{@link #takeExpired(long)} 领取超时的撮合
- *       供调用方按"无指纹"降级下发。</li>
+ *       供调用方复核或拒绝撮合。</li>
  * </ol>
  * <b>认领语义（防重复下发）</b>：{@code takeReady/takeExpired} 取出即移除，
  * 同一撮合只会被一个调用方领到；因此 P2PBrokerHandlers 里的"上报回调"与"超时定时器"
@@ -50,15 +50,18 @@ public final class P2PKeyGate {
      * @param sessionId      服务端生成的撮合会话号
      * @param requester      P2P_CONNECT_REQUEST 的请求方 clientId（直连时 initiator=true）
      * @param target         被请求方 clientId
-     * @param deadlineMillis 指纹等待截止时刻（到点仍未就绪 → 降级下发，绝不永久卡住撮合）
+     * @param deadlineMillis 指纹等待截止时刻（到点仍未就绪就拒绝本次撮合）
      */
     public record Pending(UUID sessionId, UUID requester, UUID target, long deadlineMillis) {
     }
 
+    /** X.509 编码公钥只有几十字节。先限制附件再计算摘要，不能在网络线程展开不受限的内容。 */
+    static final int MAX_PUBLIC_KEY_BYTES = 512;
+
     /** 能力与指纹按同一次握手登记和清除，换连接或旧端重登不能沿用上次的能力。 */
     private record Key(String fingerprint, boolean relayPreparation, boolean relayBarrier,
                        boolean sessionEndpoint, boolean ipv6, boolean relayUpgrade,
-                       boolean lan, boolean extraMapping) {
+                       boolean lan, boolean extraMapping, byte[] relayKey) {
         Key {
             fingerprint = KeyFingerprint.normalize(fingerprint);
         }
@@ -99,19 +102,31 @@ public final class P2PKeyGate {
     public boolean report(UUID clientId, String fingerprint, boolean relayPreparation, boolean relayBarrier,
                           boolean sessionEndpoint, boolean ipv6) {
         return register(clientId, new Key(fingerprint, relayPreparation, relayBarrier, sessionEndpoint, ipv6,
-                false, false, false));
+                false, false, false, null));
     }
 
-    /** 一次性读取可选字段。仅保留布尔值，不持有入站消息或附件，也不继承上一份声明。 */
+    /** 只登记指纹的兼容入口没有中转公钥，不能继承上一份报告附带的公钥。 */
     public boolean reportCapabilities(UUID clientId, JsonObject json) {
-        return register(clientId, new Key(JsonUtil.getString(json, "fingerprint", ""),
+        return reportCapabilities(clientId, json, null);
+    }
+
+    /** 只保留当前报告中与指纹一致的公钥副本。首选 UDP 的握手仍按原有方式校验。 */
+    public boolean reportCapabilities(UUID clientId, JsonObject json, byte[] encoded) {
+        String fingerprint = JsonUtil.getString(json, "fingerprint", "");
+        byte[] relayKey = null;
+        if (encoded != null && encoded.length > 0) {
+            if (encoded.length > MAX_PUBLIC_KEY_BYTES) return false;
+            relayKey = encoded.clone();
+            if (!KeyFingerprint.matches(fingerprint, relayKey)) return false;
+        }
+        return register(clientId, new Key(fingerprint,
                 JsonUtil.getBoolean(json, "relayPreparation", false),
                 JsonUtil.getBoolean(json, "relayBarrier", false),
                 JsonUtil.getBoolean(json, "sessionEndpoint", false),
                 JsonUtil.getBoolean(json, "ipv6", false),
                 JsonUtil.getBoolean(json, "relayUpgrade", false),
                 JsonUtil.getBoolean(json, "lan", false),
-                JsonUtil.getBoolean(json, "extraMapping", false)));
+                JsonUtil.getBoolean(json, "extraMapping", false), relayKey));
     }
 
     private boolean register(UUID clientId, Key key) {
@@ -126,6 +141,13 @@ public final class P2PKeyGate {
     public String fingerprintOf(UUID clientId) {
         Key key = clientId == null ? null : fingerprints.get(clientId);
         return key == null ? null : key.fingerprint();
+    }
+
+    /** 锁定本次撮合已经选出的指纹，避免在等待对端时混入其他控制连接重报的公钥。 */
+    public byte[] relayKeyFor(UUID clientId, String fingerprint) {
+        Key key = clientId == null ? null : fingerprints.get(clientId);
+        return key != null && key.relayKey() != null && key.fingerprint().equals(fingerprint)
+                ? key.relayKey().clone() : null;
     }
 
     public boolean supportsRelayPreparation(UUID clientId) {
@@ -212,8 +234,7 @@ public final class P2PKeyGate {
     }
 
     /**
-     * 领取（并移除）所有已过指纹等待截止时刻的待定撮合；调用方按"缺失指纹 = null"
-     * 降级下发并记 warn（可用性优先：旧服务端/客户端不上报指纹时打洞照常进行）。
+     * 领取并移除所有已过指纹等待截止时刻的待定撮合。领取后还要复核，缺少指纹则拒绝。
      *
      * @param nowMillis 当前时刻（显式传入，便于单测用假时间驱动超时）
      */

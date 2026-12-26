@@ -68,9 +68,6 @@ public final class P2PChannel implements P2PTransport {
     /** 只在协商过升级的子通道内使用，和可靠流的 DATA/ACK/FIN 分层，绝不进业务字节流。 */
     private static final byte FRAME_PATH_CHECK = 2;
     private static final byte FRAME_PATH_REPLY = 3;
-    // 只在双方及中心商定备用中转后使用，与 UDP 路径探活和普通数据严格区分。
-    private static final byte FRAME_RELAY_DATA = 4;
-    private static final byte FRAME_RELAY_RETRY = 5;
     private static final int SMALL_CHECK = 1 + Long.BYTES;
     private static final int FULL_CHECK = 1 + 5 + ReliableChannel.CHUNK_BYTES;
     private volatile LongConsumer pathReply;
@@ -78,6 +75,7 @@ public final class P2PChannel implements P2PTransport {
     private final DatagramSocket socket;
     private final InetSocketAddress peer;
     private final SessionCrypto crypto;
+    private final RelayFrames relayFrames;
     private final String sessionId;
     /** responder 的 KEY 握手包（对迟到的 KEY 重发再次应答）；initiator 侧为 null。 */
     private final byte[] handshakeReply;
@@ -104,6 +102,7 @@ public final class P2PChannel implements P2PTransport {
         this.socket = socket;
         this.peer = peer;
         this.crypto = crypto;
+        this.relayFrames = new RelayFrames(crypto);
         this.sessionId = sessionId;
         this.handshakeReply = handshakeReply;
     }
@@ -174,33 +173,8 @@ public final class P2PChannel implements P2PTransport {
         return peer;
     }
 
-    /** 直连已确认的会话才可复用密文封装。UDP 与备用路径共用现有会话，不再协商第二套密钥。 */
-    byte[] sealRelay(byte[] data, boolean request) {
-        if (data == null || data.length > MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("备用帧长度不合法");
-        byte[] frame = new byte[1 + data.length];
-        frame[0] = request ? FRAME_RELAY_RETRY : FRAME_RELAY_DATA;
-        System.arraycopy(data, 0, frame, 1, data.length);
-        try {
-            return crypto.encrypt(frame);
-        } catch (GeneralSecurityException error) {
-            throw new IllegalStateException("备用帧加密失败", error);
-        }
-    }
-
-    record Relayed(boolean request, byte[] data) { }
-
-    /** 先通过原会话的认证与去重，再判断换路意图。中转头、原始 UDP 数据及路径心跳都不能触发换路。 */
-    Relayed openRelay(byte[] envelope) {
-        if (envelope == null || envelope.length == 0 || envelope.length > RECV_BUF_BYTES) return null;
-        try {
-            byte[] frame = crypto.decrypt(envelope);
-            if (frame.length == 0 || frame.length > MAX_PAYLOAD_BYTES + 1
-                    || (frame[0] != FRAME_RELAY_DATA && frame[0] != FRAME_RELAY_RETRY)) return null;
-            return new Relayed(frame[0] == FRAME_RELAY_RETRY, Arrays.copyOfRange(frame, 1, frame.length));
-        } catch (GeneralSecurityException invalid) {
-            return null;
-        }
-    }
+    /** 备用路径与 UDP 使用同一个已建立的会话。关闭 UDP 套接字不等于释放上层逻辑流。 */
+    RelayFrames relayFrames() { return relayFrames; }
 
     void onPathReply(LongConsumer reply) {
         pathReply = reply;

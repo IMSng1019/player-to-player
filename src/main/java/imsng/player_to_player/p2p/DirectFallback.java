@@ -74,7 +74,7 @@ final class DirectFallback implements P2PTransport {
         if (!open) return;
         var ready = readyRelay();
         if (ready != null && (relayed || !direct.isOpen())) {
-            ready.send(direct.sealRelay(data, !relayed));
+            ready.send(direct.relayFrames().seal(data, !relayed));
         } else {
             direct.send(data);
         }
@@ -89,7 +89,7 @@ final class DirectFallback implements P2PTransport {
                 if (!open) return;
                 lastRequest = System.nanoTime();
             }
-            ready.send(direct.sealRelay(data, true));
+            ready.send(direct.relayFrames().seal(data, true));
         }
         if (direct.isOpen()) direct.send(data);
     }
@@ -100,7 +100,7 @@ final class DirectFallback implements P2PTransport {
      */
     private void receive(P2PTransport current, byte[] envelope) {
         if (!open || current != relay) return;
-        var packet = direct.openRelay(envelope);
+        var packet = direct.relayFrames().open(envelope);
         if (packet == null) return;
         long verify = 0;
         synchronized (this) {
@@ -122,7 +122,7 @@ final class DirectFallback implements P2PTransport {
     private void acknowledge(byte[] data) {
         if (!open) return;
         var current = readyRelay();
-        if (current != null) current.send(direct.sealRelay(data, false));
+        if (current != null) current.send(direct.relayFrames().seal(data, false));
         else direct.send(data);
     }
 

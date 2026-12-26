@@ -51,17 +51,16 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ol>
  *   <li>本类持有<b>本次控制会话唯一的</b> X25519 密钥对（惰性生成，见
  *       {@link #sessionKeyPair()}），世界会话拆除时弃用；</li>
- *   <li>会话建立（{@link #register}）后<b>主动上报</b>其公钥指纹，收到服务端
+ *   <li>会话建立（{@link #register}）后<b>主动上报</b>公钥及其指纹，收到服务端
  *       {@link MessageType#P2P_KEY_REQUEST} 时再报一次 —— 覆盖"撮合时对端指纹尚未
- *       就绪"的竞态（服务端另有 3 秒超时降级兜底，不会卡住撮合）；</li>
+ *       就绪"的竞态（服务端在 3 秒后结束没有有效指纹的撮合）；</li>
  *   <li>打洞复用<b>同一把</b>密钥对，因此"上报的指纹"与"UDP KEY 包里的公钥"必然同源；
  *       服务端把对端指纹随 {@code P2P_ENDPOINT_EXCHANGE.peerKeyFingerprint} 下发，
  *       {@link HolePuncher} 据此拒绝对端被替换的公钥。</li>
  * </ol>
  * <b>残留信任模型</b>：指纹经服务端控制信道（明文 TCP，身份由 HELLO 锚定）传递，
  * 信任锚是游戏服本身 —— 游戏服被攻陷时中间人依旧可能（服务器在信任边界内的固有前提），
- * 但 UDP 打洞路径上的旁路攻击者已被排除。字段缺失/非法（旧服务端、服务端降级）时
- * 沿用旧行为并记 warn，保证向后兼容。
+ * 对端身份取决于中心的登记结果。缺失指纹时不交付无认证的业务通道。
  */
 public final class P2PSessions {
 
@@ -476,19 +475,10 @@ public final class P2PSessions {
         } catch (IllegalArgumentException e) {
             peerNat = NatType.UNKNOWN; // 容忍未知枚举（跨版本兼容）
         }
-        // 对端公钥指纹（Phase 2 收口）：服务端撮合时随本消息下发，打洞阶段据此拒绝
-        // 对端被替换的公钥。字段缺失 = 服务端降级或旧服务端（HolePuncher 会记 warn）；
-        // 字段存在但非法 = 入站数据不可信，明确记 warn 后同样按"无指纹"降级。
-        String rawPeerFingerprint = JsonUtil.getString(json, "peerKeyFingerprint", "");
-        String peerFingerprint = KeyFingerprint.normalize(rawPeerFingerprint);
-        if (peerFingerprint == null && !rawPeerFingerprint.isBlank()) {
-            // 只记长度、不回显对端可控的长串（防日志注入/刷屏）
-            LOGGER.warn("会话 {} 服务端下发的对端指纹非法（长度 {}），本次握手按无指纹降级",
-                    sessionId, rawPeerFingerprint.length());
-        }
-
-        // 会话端点交换必须有控制信道指纹。不能把无认证的旧版握手扩展到被动监听场景。
-        if (prepared && (peerFingerprint == null || peerClientId == null)) {
+        // 所有正式打洞都要校验中心登记的指纹，包含未使用独立端口探测的固定端点。
+        String peerFingerprint = KeyFingerprint.normalize(JsonUtil.getString(json, "peerKeyFingerprint", ""));
+        if (peerFingerprint == null || peerClientId == null) {
+            LOGGER.warn("[P2P-DIAG] event=punch_rejected session={} reason=missing_identity", parseUuid(sessionId));
             releaseReservation(sessionId);
             reportResult(serverConn, sessionId, false);
             return;
@@ -714,17 +704,26 @@ public final class P2PSessions {
             }
             ready = RelayConnector.prepare();
         }
-        ready.thenAccept(relayConn -> {
+        // 公钥解析与会话初始化不占 Netty 事件循环。只取已经登记的密钥对，禁止换服后补造。
+        var keys = SESSION_KEY_PAIR.get();
+        ready.thenAcceptAsync(relayConn -> {
+            RelayFrames protection;
+            try {
+                protection = RelayFrames.establish(keys, msg, initiator);
+            } catch (GeneralSecurityException invalid) {
+                throw new IllegalStateException("无法建立加密中转", invalid);
+            }
             RelayClient transport;
             synchronized (P2PSessions.class) {
                 if (generation != GENERATION.get()) return;
                 RELAY_CONNECTING.remove(sessionId);
-                if (CANCELLED.containsKey(sessionId) || !server.isOpen() || !relayConn.isOpen()) {
+                if (keys != SESSION_KEY_PAIR.get() || CANCELLED.containsKey(sessionId)
+                        || !server.isOpen() || !relayConn.isOpen()) {
                     throw new IllegalStateException("中转登记期间会话已结束");
                 }
                 UUID selfId = NodeContext.get().clientId();
                 transport = new RelayClient(relayConn, selfId, peerClientId, sessionId, initiator,
-                        upgradeEnabled() && JsonUtil.getBoolean(json, "relayUpgrade", false));
+                        upgradeEnabled() && JsonUtil.getBoolean(json, "relayUpgrade", false), protection);
                 RECENT_RELAY.put(peerClientId, System.nanoTime());
                 put(sessionId, transport);
             }
@@ -732,11 +731,11 @@ public final class P2PSessions {
             // 若中心要求接待回执，必须在接收传输已经发布到当前会话后回复。
             confirmRelay(server, msg, sessionId, transport.isOpen());
             if (transport.isOpen()) {
-                LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} elapsed_ms={}",
+                LOGGER.info("[P2P-DIAG] event=relay_ready session={} peer={} initiator={} sealed=true elapsed_ms={}",
                         transport.diagnosticSession(), peerClientId, initiator,
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
             }
-        }).exceptionally(e -> {
+        }, ThreadPools.compute()).exceptionally(e -> {
             synchronized (P2PSessions.class) {
                 if (generation != GENERATION.get()) return null;
                 RELAY_CONNECTING.remove(sessionId);
@@ -792,17 +791,17 @@ public final class P2PSessions {
         if (serverConn == null) {
             return;
         }
-        String fingerprint;
+        byte[] publicKey;
         try {
-            fingerprint = KeyFingerprint.of(sessionKeyPair());
+            publicKey = SessionCrypto.encodePublicKey(sessionKeyPair());
         } catch (GeneralSecurityException e) {
-            LOGGER.error("生成 P2P 会话密钥对失败，指纹无法上报（本会话打洞将退化为无认证握手）", e);
+            LOGGER.error("生成 P2P 会话密钥对失败，无法登记直连与中转所需的公钥", e);
             return;
         }
         JsonObject json = new JsonObject();
         UUID selfId = NodeContext.get().clientId();
         json.addProperty("clientId", selfId != null ? selfId.toString() : "");
-        json.addProperty("fingerprint", fingerprint);
+        json.addProperty("fingerprint", KeyFingerprint.ofEncoded(publicKey));
         json.addProperty("relayPreparation", true);
         json.addProperty("relayBarrier", true);
         json.addProperty("sessionEndpoint", true);
@@ -813,7 +812,7 @@ public final class P2PSessions {
         NatInfo nat = NodeContext.get().natInfo();
         if (nat != null && nat.publicPort() > 0) json.add("nat", nat.toJson());
         try {
-            serverConn.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, json));
+            serverConn.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, json, publicKey));
             LOGGER.debug("已上报 P2P 公钥指纹");
         } catch (Exception e) {
             LOGGER.warn("P2P 公钥指纹上报失败（服务端将按需索要）", e);

@@ -27,16 +27,15 @@ import java.util.function.Consumer;
  *   <li>{@link #send}：载荷作二进制附件包成 RELAY_FORWARD
  *       （json: targetClientId, fromClientId, sessionId）发给中转端；</li>
  *   <li>接收：中转端转发来的 RELAY_FORWARD 由静态分发器按 sessionId 路由到
- *       对应实例，binary 原文交给 receiver。</li>
+ *       对应实例，验证密文后才交给 receiver。</li>
  * </ul>
  * <b>注册模型</b>：HandlerRegistry 同一消息类型只允许注册一个处理器，而同一
  * 中转连接上可能并存多条中转会话 —— 故 RELAY_FORWARD 处理器只由
  * {@link #registerDispatcher} 注册<b>一次</b>（客户端引导阶段对中转连接调用），
  * 实例在构造时挂入静态会话表、close 时摘除。
  * <p>
- * <b>加密说明（Phase 1 取舍）</b>：中转路径载荷对中转端明文可见（中转端本就
- * 是受信基础设施，与 MC 原版"服务器可见一切流量"一致）。Phase 2 预同步走
- * 中转时可在上层先经 {@link SessionCrypto} 加密再 send，实现端到端保密。
+ * 初次走中转时在本类用独立的会话上下文保护业务帧。直连的备用路径只传已经封装的
+ * 数据报，由 DirectFallback 使用其原会话验证。中转端仍能看到路由和长度。
  * <p>
  * <b>线程模型</b>：send 任意线程可调（Netty 出站自带线程安全）；receiver
  * 回调在 Netty 事件循环线程上执行，禁止阻塞，重活转交 ThreadPools。
@@ -65,6 +64,8 @@ public final class RelayClient implements P2PTransport {
     private final boolean initiator;
     private final RelayUpgrade upgrade;
     private final int payloadLimit;
+    /** 只有 forDatagrams 私有通路已经由直连传输完成加密和认证。 */
+    private final RelayFrames protection;
 
     private final AtomicReference<Consumer<byte[]>> receiver = new AtomicReference<>();
     private final AtomicBoolean open = new AtomicBoolean(true);
@@ -79,24 +80,27 @@ public final class RelayClient implements P2PTransport {
      * @param selfClientId   本机 clientId
      * @param targetClientId 对端 clientId
      * @param sessionId      服务端分配的会话 ID
+     * @param crypto         本次中转专用的会话，不能与 UDP 升级通道共用
      */
-    public RelayClient(ControlConnection relayConn, UUID selfClientId,
-                       UUID targetClientId, String sessionId) {
-        this(relayConn, selfClientId, targetClientId, sessionId, false, false);
+    public RelayClient(ControlConnection relayConn, UUID selfClientId, UUID targetClientId,
+                       String sessionId, SessionCrypto crypto) {
+        this(relayConn, selfClientId, targetClientId, sessionId, false, false, new RelayFrames(crypto));
+    }
+
+    /** 只接收外层已经封装的密文，不接收游戏载荷。业务帧上限保持不变。 */
+    static RelayClient forDatagrams(ControlConnection relay, UUID self, UUID peer, String id) {
+        return new RelayClient(relay, self, peer, id, false, false, null, RelayFrames.MAX_ENVELOPE);
     }
 
     RelayClient(ControlConnection relayConn, UUID selfClientId, UUID targetClientId, String sessionId,
-                boolean initiator, boolean canUpgrade) {
-        this(relayConn, selfClientId, targetClientId, sessionId, initiator, canUpgrade, MAX_PAYLOAD_BYTES);
-    }
-
-    /** 备用通道转发完整的加密数据报，额外空间只留给封装。普通业务帧上限保持不变。 */
-    static RelayClient forDatagrams(ControlConnection relay, UUID self, UUID peer, String id) {
-        return new RelayClient(relay, self, peer, id, false, false, 65_535);
+                boolean initiator, boolean canUpgrade, RelayFrames protection) {
+        this(relayConn, selfClientId, targetClientId, sessionId, initiator, canUpgrade,
+                java.util.Objects.requireNonNull(protection), MAX_PAYLOAD_BYTES);
     }
 
     private RelayClient(ControlConnection relayConn, UUID selfClientId, UUID targetClientId, String sessionId,
-                        boolean initiator, boolean canUpgrade, int payloadLimit) {
+                        boolean initiator, boolean canUpgrade, RelayFrames protection, int payloadLimit) {
+        this.protection = protection;
         this.payloadLimit = payloadLimit;
         this.relayConn = relayConn;
         this.selfClientId = selfClientId;
@@ -174,8 +178,9 @@ public final class RelayClient implements P2PTransport {
         json.addProperty("targetClientId", targetClientId.toString());
         json.addProperty("fromClientId", selfClientId.toString());
         json.addProperty("sessionId", sessionId);
-        if (recheck) json.addProperty("recheck", true);
-        relayConn.send(ControlMessage.of(MessageType.RELAY_FORWARD, json, data));
+        // 换路标记置于已认证载荷中，不能根据中转端可改写的路由头决定回退。
+        byte[] envelope = protection == null ? data : protection.seal(data, recheck);
+        relayConn.send(ControlMessage.of(MessageType.RELAY_FORWARD, json, envelope));
     }
 
     @Override
@@ -221,9 +226,16 @@ public final class RelayClient implements P2PTransport {
             LOGGER.debug("中转帧来源不符: session={}, from={}", sessionId, from);
             return;
         }
+        if (client.protection == null) {
+            // 本地直连备用路径。后续 DirectFallback.receive 会用原会话验证同一数据报。
+            if (msg.binary().length <= RelayFrames.MAX_ENVELOPE) client.receive(msg.binary());
+            return;
+        }
+        var packet = client.protection.open(msg.binary());
+        if (packet == null) return;
         // 让本次重传的累计 ACK 也从中转返回，避免单向断网时仍把应答发往失效的 UDP 路径。
-        if (client.upgrade != null && JsonUtil.getBoolean(json, "recheck", false)) client.upgrade.recheck();
-        client.receive(msg.binary());
+        if (client.upgrade != null && packet.request()) client.upgrade.recheck();
+        client.receive(packet.data());
     }
 
     /** 换路前后的两个收包线程可短暂重叠，可靠层按原序号排序、去重并确认。 */

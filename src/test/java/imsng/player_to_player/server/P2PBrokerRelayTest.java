@@ -1,6 +1,8 @@
 package imsng.player_to_player.server;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.p2p.SessionCrypto;
+import imsng.player_to_player.p2p.KeyFingerprint;
 import imsng.player_to_player.compute.ComputeTable;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.env.EnvironmentSnapshotManager;
@@ -199,11 +201,10 @@ class P2PBrokerRelayTest {
         try (Peer first = new Peer(); Peer second = new Peer()) {
             // HELLO 先于 NAT 检测。发起方补报后立刻请求连接，接待方必须拿到新端点。
             var key = new JsonObject();
-            key.addProperty("fingerprint", "a".repeat(64));
             key.addProperty("relayBarrier", true);
             key.add("nat", new NatInfo(NatType.PORT_RESTRICTED_CONE, host, 12345, 12345).toJson());
-            first.connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
-            second.connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            first.sendKey(key);
+            second.sendKey(key);
             // 控制通道的有序往返，保证接待方的能力协商已结束。
             second.confirm(UUID.randomUUID().toString());
             String id = first.connect(second);
@@ -399,13 +400,80 @@ class P2PBrokerRelayTest {
         }
     }
 
+    @Test
+    void expiredKeyReportRejectsInsteadOfStartingAnUnverifiedConnection(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer requester = new Peer(); Peer silent = new Peer(false)) {
+            String id = requester.connect(silent);
+            var refusal = requester.received.poll(7, TimeUnit.SECONDS);
+            assertNotNull(refusal);
+            assertEquals(MessageType.P2P_USE_RELAY, refusal.type());
+            assertEquals(id, refusal.json().get("sessionId").getAsString());
+            assertTrue(refusal.json().get("rejected").getAsBoolean());
+            assertTrue(silent.received.isEmpty());
+        } finally {
+            center.stop();
+        }
+    }
+
+    @Test
+    void onlyPublicKeysFromThisExchangeMayEnableRelay(@TempDir Path temp) throws Exception {
+        start(new GlobalConfig(), temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            String id = first.connect(second);
+            first.exchange(id);
+            second.exchange(id);
+            first.failure(id);
+            var dial = first.received.poll(3, TimeUnit.SECONDS);
+            var host = second.received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(dial);
+            assertNotNull(host);
+            assertArrayEquals(second.publicKey, dial.binary());
+            assertArrayEquals(first.publicKey, host.binary());
+            assertEquals(KeyFingerprint.ofEncoded(first.publicKey), host.json().get("peerKeyFingerprint").getAsString());
+            assertEquals(KeyFingerprint.ofEncoded(second.publicKey), dial.json().get("peerKeyFingerprint").getAsString());
+            assertEquals(host.json().get("relayContext"), dial.json().get("relayContext"));
+            assertNotEquals(id, UUID.fromString(host.json().get("relayContext").getAsString()).toString());
+            assertTrue(dial.json().get("initiator").getAsBoolean());
+            assertFalse(host.json().get("initiator").getAsBoolean());
+
+            // 只有指纹的旧报告不能成为中转密文通道。未就绪时只通知拒绝，不能发出裸流量指示。
+            JsonObject legacy = new JsonObject();
+            legacy.addProperty("fingerprint", KeyFingerprint.ofEncoded(second.publicKey));
+            second.connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, legacy));
+            second.connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
+            String missing = first.connect(second);
+            first.exchange(missing);
+            second.exchange(missing);
+            first.failure(missing);
+            var refusal = first.received.poll(3, TimeUnit.SECONDS);
+            assertNotNull(refusal);
+            assertTrue(refusal.json().get("rejected").getAsBoolean());
+            assertEquals(0, refusal.binary().length);
+            assertTrue(second.received.isEmpty());
+        } finally {
+            center.stop();
+        }
+    }
+
     private final class Peer implements AutoCloseable {
+        final byte[] publicKey = SessionCrypto.encodePublicKey(SessionCrypto.generateKeyPair());
+
+        void sendKey(JsonObject capabilities) {
+            JsonObject key = capabilities.deepCopy();
+            key.addProperty("fingerprint", KeyFingerprint.ofEncoded(publicKey));
+            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key, publicKey));
+        }
+
         final UUID id = UUID.randomUUID();
         final ControlClient client = new ControlClient(host, center.boundPort());
         final LinkedBlockingQueue<ControlMessage> received = new LinkedBlockingQueue<>();
         final ControlConnection connection;
 
-        Peer() throws Exception {
+        Peer() throws Exception { this(true); }
+
+        Peer(boolean report) throws Exception {
+            client.on(MessageType.P2P_KEY_REQUEST, (c, m) -> { });
             client.on(MessageType.P2P_ENDPOINT_EXCHANGE, (c, m) -> received.add(m));
             client.on(MessageType.P2P_USE_RELAY, (c, m) -> received.add(m));
             connection = client.connect();
@@ -415,14 +483,13 @@ class P2PBrokerRelayTest {
             hello.addProperty("clientId", id.toString());
             assertTrue(connection.request(ControlMessage.of(MessageType.HELLO, hello))
                     .get(5, TimeUnit.SECONDS).json().get("accepted").getAsBoolean());
-            reportKey(true);
+            if (report) reportKey(true);
         }
 
         void reportKey(boolean accelerated) {
             JsonObject key = new JsonObject();
-            key.addProperty("fingerprint", "a".repeat(64));
             if (accelerated) key.addProperty("relayPreparation", true);
-            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            sendKey(key);
         }
 
         void enableSessionEndpoint() throws Exception {
@@ -431,11 +498,10 @@ class P2PBrokerRelayTest {
 
         void enableCandidates(boolean extra) throws Exception {
             var key = new JsonObject();
-            key.addProperty("fingerprint", "a".repeat(64));
             key.addProperty("sessionEndpoint", true);
             key.addProperty("lan", true);
             key.addProperty("extraMapping", extra);
-            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            sendKey(key);
             connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
         }
 
@@ -447,11 +513,10 @@ class P2PBrokerRelayTest {
             var key = new JsonObject();
             if (upgrade) key.addProperty("relayUpgrade", true);
             if (ipv6) key.addProperty("ipv6", true);
-            key.addProperty("fingerprint", "a".repeat(64));
             key.addProperty("sessionEndpoint", true);
             key.addProperty("relayBarrier", true);
             key.add("nat", new NatInfo(NatType.SYMMETRIC, host, 30000, 30000).toJson());
-            connection.send(ControlMessage.of(MessageType.P2P_KEY_REPORT, key));
+            sendKey(key);
             connection.request(ControlMessage.of(MessageType.PING)).get(3, TimeUnit.SECONDS);
         }
 

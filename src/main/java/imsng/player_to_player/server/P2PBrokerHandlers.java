@@ -58,8 +58,7 @@ import java.util.concurrent.TimeUnit;
  *       <b>对方</b>的 {@code peerKeyFingerprint}；任一方缺失 → 先发
  *       {@link MessageType#P2P_KEY_REQUEST} 按需索要，等上报到达再下发
  *       （"未就绪 → 索取 → 下发"这段纯逻辑在 {@link P2PKeyGate} 里，可脱离 Netty 单测）；</li>
- *   <li>超时兜底 {@value #KEY_WAIT_TIMEOUT_MILLIS} 毫秒：到点仍未就绪就按"无指纹"降级下发并记
- *       warn —— 可用性优先，绝不永久卡住撮合（旧客户端/降级场景仍能打通，只是没有认证）。</li>
+ *   <li>等待 {@value #KEY_WAIT_TIMEOUT_MILLIS} 毫秒仍缺少指纹，通知请求端本次撮合失败。</li>
  * </ul>
  * <p>
  * 线程模型：全部在 Netty 事件循环上完成（纯内存查表 + 发消息，无阻塞）；
@@ -74,11 +73,11 @@ public final class P2PBrokerHandlers {
     private static final long SESSION_MAX_AGE_MILLIS = 120_000;
 
     /**
-     * 撮合时等待双方指纹上报的上限（毫秒）：到点按"无指纹"降级下发，绝不永久卡住撮合。
+     * 撮合时等待双方指纹上报的上限（毫秒）：到点复查，并结束仍缺少指纹的撮合。
      * <p>
      * 取值理由：指纹上报是"控制连接上的一次往返 + 客户端一次密钥对生成"，正常在毫秒级；
      * 3 秒已覆盖极端网络抖动，又不会让打洞失败判定（上层 5 秒打洞超时 + 中转降级）
-     * 明显变慢。超时只是"少一层认证"，不影响连通性。
+     * 明显变慢。超时可以重新发起撮合，不能省略身份检查。
      */
     private static final long KEY_WAIT_TIMEOUT_MILLIS = 3_000;
 
@@ -103,6 +102,9 @@ public final class P2PBrokerHandlers {
         // 只信双方本次成功请求的能力。不能用一次旧的撮合结果替当前连接决定是否预备中转。
         final java.util.Set<UUID> backups = new java.util.HashSet<>();
         volatile boolean relayPreparation;
+        // 固定到本次撮合选出的公钥副本，不能在打洞超时后临时改用重登者的公钥。
+        volatile byte[] requesterKey;
+        volatile byte[] targetKey;
 
         PunchSession(ControlConnection first, ControlConnection second, GlobalConfig config) {
             this(first, second, config, null, 0);
@@ -187,7 +189,7 @@ public final class P2PBrokerHandlers {
         accepted.addProperty("sessionId", sessionId.toString());
         connection.send(message.reply(MessageType.P2P_CONNECT_REQUEST, accepted, null));
 
-        // ---- 指纹门控：双方指纹齐备才下发；缺失先索要，超时降级（见类 Javadoc）----
+        // ---- 指纹门控：双方指纹齐备才下发；缺失先索要，超时则拒绝（见类 Javadoc）----
         // 先冲刷一次超时项：定时器万一被调度线程挤住，新请求也能把旧撮合推进下去
         long now = System.currentTimeMillis();
         deliverExpired(now);
@@ -212,7 +214,7 @@ public final class P2PBrokerHandlers {
                 deliverExchange(ready, false);
             }
             // 超时兜底：客户端不支持指纹上报 / 上报帧丢失 / 上报来自已断连连接时，
-            // 撮合不能在"等指纹"里永久停住 —— 3 秒后按无指纹降级下发（记 warn）
+            // 撮合不能在"等指纹"里永久停住 —— 3 秒后复核并通知结果
             scheduleKeyTimeout(sessionId);
         }
 
@@ -224,9 +226,7 @@ public final class P2PBrokerHandlers {
      * 组装 P2P_ENDPOINT_EXCHANGE：告诉收信方"对方"是谁、公网 endpoint 在哪、
      * NAT 类型如何（收信方据此判断打洞策略，见 NatType.punchLikely）。
      *
-     * @param peerKeyFingerprint <b>对方</b>公钥的 SHA-256 指纹（64 位 hex）；
-     *                           null = 未登记（旧客户端/超时降级）→ 不写字段，
-     *                           接收方按"无指纹"继续握手并记 warn（向后兼容）
+     * @param peerKeyFingerprint 已经确认的<b>对方</b>公钥指纹（64 位 hex）
      */
     private static ControlMessage exchangeMessage(UUID sessionId, UUID peerClientId,
                                                   NatInfo peerNat, boolean initiator,
@@ -239,10 +239,7 @@ public final class P2PBrokerHandlers {
         json.addProperty("natType", peerNat.type().name());
         if (relayPreparation) json.addProperty("relayPreparation", true);
         json.addProperty("initiator", initiator);
-        if (peerKeyFingerprint != null) {
-            // 字段存在即为权威：客户端打洞时据此校验对端公钥，不匹配即握手失败
-            json.addProperty("peerKeyFingerprint", peerKeyFingerprint);
-        }
+        json.addProperty("peerKeyFingerprint", peerKeyFingerprint);
         return ControlMessage.of(MessageType.P2P_ENDPOINT_EXCHANGE, json);
     }
 
@@ -317,8 +314,17 @@ public final class P2PBrokerHandlers {
             }
             return;
         }
-        var host = useRelay(session.requester, sessionId, session.relayInfo, false);
-        var dialer = useRelay(session.target, sessionId, session.relayInfo, true);
+        if (session.requesterKey == null || session.targetKey == null) {
+            // 只有指纹无法建立首次中转的加密通道。失败通知不含任何可供业务发送的公钥。
+            var rejected = useRelay(session.target, sessionId, session.relayInfo, true);
+            rejected.json().addProperty("rejected", true);
+            session.first.send(rejected);
+            LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=relay_key_unavailable", sessionId);
+            return;
+        }
+        UUID context = UUID.randomUUID();
+        var host = protectedRelay(session.requester, sessionId, session.relayInfo, false, context, session.requesterKey);
+        var dialer = protectedRelay(session.target, sessionId, session.relayInfo, true, context, session.targetKey);
         boolean upgrade = session.canUpgrade();
         if (upgrade) {
             host.json().addProperty("relayUpgrade", true);
@@ -409,6 +415,15 @@ public final class P2PBrokerHandlers {
         return ControlMessage.of(MessageType.P2P_USE_RELAY, json);
     }
 
+    /** 仅转交对端登记的公钥。使用独立于同次 UDP 尝试的新上下文，业务会话号仍用于路由。 */
+    private static ControlMessage protectedRelay(UUID peer, UUID sessionId, JsonObject relayInfo,
+                                                 boolean initiator, UUID context, byte[] key) {
+        JsonObject json = useRelay(peer, sessionId, relayInfo, initiator).json();
+        json.addProperty("relayContext", context.toString());
+        json.addProperty("peerKeyFingerprint", imsng.player_to_player.p2p.KeyFingerprint.ofEncoded(key));
+        return ControlMessage.of(MessageType.P2P_USE_RELAY, json, key);
+    }
+
     // ------------------------------------------------------------ 公钥指纹门控
 
     /**
@@ -431,8 +446,8 @@ public final class P2PBrokerHandlers {
                     clientId, claimed.length());
             return;
         }
-        if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.reportCapabilities(clientId, message.json()))) {
-            LOGGER.warn("P2P 公钥指纹非法（应为 64 位 hex，实收长度 {}），忽略: client={}",
+        if (!HelloHandler.withCurrentSession(connection, () -> KEY_GATE.reportCapabilities(clientId, message.json(), message.binary()))) {
+            LOGGER.warn("P2P 公钥或指纹无效（指纹长度 {}），忽略: client={}",
                     JsonUtil.getString(message.json(), "fingerprint", "").length(), clientId);
             return;
         }
@@ -475,14 +490,14 @@ public final class P2PBrokerHandlers {
     }
 
     /**
-     * 冲刷所有已过指纹等待截止时刻的待定撮合：按"缺失指纹 = 不下发该字段"降级下发。
+     * 领取所有已过指纹等待截止时刻的待定撮合，交由统一的下发路径复查身份。
      * <p>
      * 触发路径有两条且都是幂等的：本次撮合自己的定时任务，以及任意新的
      * P2P_CONNECT_REQUEST（防止调度线程被挤住时撮合无限期悬挂）。
      */
     private static void deliverExpired(long nowMillis) {
         for (P2PKeyGate.Pending expired : KEY_GATE.takeExpired(nowMillis)) {
-            LOGGER.warn("撮合指纹等待超时 {}ms，按无指纹降级下发: session={} 请求方={} 目标={}",
+            LOGGER.warn("撮合指纹等待超时 {}ms，复查登记: session={} 请求方={} 目标={}",
                     KEY_WAIT_TIMEOUT_MILLIS, expired.sessionId(),
                     expired.requester(), expired.target());
             deliverExchange(expired, true);
@@ -496,7 +511,7 @@ public final class P2PBrokerHandlers {
      * {@link P2PKeyGate#takeExpired(long)} / {@link P2PKeyGate#complete(UUID)} 之一），
      * 取出即移除的语义保证每个撮合只下发一次。
      *
-     * @param degraded true = 指纹等待超时后的降级下发（仅用于日志定性）
+     * @param degraded 是否由超时检查触发
      */
     private static void deliverExchange(P2PKeyGate.Pending pending, boolean degraded) {
         UUID sessionId = pending.sessionId();
@@ -514,14 +529,24 @@ public final class P2PBrokerHandlers {
         }
         String requesterFingerprint = KEY_GATE.fingerprintOf(pending.requester());
         String targetFingerprint = KEY_GATE.fingerprintOf(pending.target());
+        if (requesterFingerprint == null || targetFingerprint == null) {
+            if (SESSIONS.remove(sessionId, session) && session.upgradeOf == null && session.active()) {
+                var refusal = useRelay(session.target, sessionId, session.relayInfo, true);
+                refusal.json().addProperty("rejected", true);
+                session.first.send(refusal);
+                LOGGER.warn("[P2P-DIAG] event=broker_failed session={} reason=missing_identity", sessionId);
+            }
+            return;
+        }
+        session.requesterKey = KEY_GATE.relayKeyFor(pending.requester(), requesterFingerprint);
+        session.targetKey = KEY_GATE.relayKeyFor(pending.target(), targetFingerprint);
         int port = JsonUtil.getInt(session.relayInfo, "relayPort", 0);
         session.relayPreparation = port > 0 && port <= 65535
                 && KEY_GATE.supportsRelayPreparation(pending.requester())
                 && KEY_GATE.supportsRelayPreparation(pending.target());
         // 预同步和游戏隧道可以同时建连，两个 socket 即使属于同一玩家也可能有不同映射。
         // 双方都支持时，先取本轮端点再一起放行。混用旧端时保留原来的单次通知。
-        if (requesterFingerprint != null && targetFingerprint != null
-                && KEY_GATE.supportsSessionEndpoint(session.requester)
+        if (KEY_GATE.supportsSessionEndpoint(session.requester)
                 && KEY_GATE.supportsSessionEndpoint(session.target)) {
             // 中心的控制连接本身可以走 IPv4，双栈探测只在三方都允许的撮合中启用。
             boolean ipv6 = session.config.p2pIpv6 && KEY_GATE.supportsIpv6(session.requester)
@@ -547,11 +572,7 @@ public final class P2PBrokerHandlers {
                     new PunchEndpoints(HelloHandler.natOf(session.target), null),
                     requesterFingerprint, targetFingerprint, false);
         }
-        if (requesterFingerprint == null || targetFingerprint == null) {
-            LOGGER.warn("撮合 {} 下发时仍有指纹缺失（请求方指纹={} 目标指纹={}），缺失侧握手不做公钥认证",
-                    sessionId, requesterFingerprint != null, targetFingerprint != null);
-        }
-        LOGGER.debug("P2P 撮合下发: session={} 请求方={} 目标={} 降级={}",
+        LOGGER.debug("P2P 撮合下发: session={} 请求方={} 目标={} 超时复查={}",
                 sessionId, pending.requester(), pending.target(), degraded);
     }
 
