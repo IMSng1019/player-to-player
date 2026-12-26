@@ -92,6 +92,8 @@ public final class WorldSession {
     private static int sessionControlPort;
     private static UUID sessionPlayerId;
     private static String sessionPlayerName;
+    /** 只在中心已确认关联原版登录后保存。仅用于本代退出重连，不写磁盘、不复制到计算服。 */
+    private static UUID sessionExitBinding;
     /** 由登录预检绑定版本的中心游戏设置，只供独立 worker 生成受控 server.properties。 */
     private static volatile java.util.Map<String, String> runtimeProperties = java.util.Map.of();
 
@@ -406,13 +408,13 @@ public final class WorldSession {
         }
         PortSyncClient.beginJoin();
         // 只在有预检结果的原版物理服 JOIN 时配对一次。两条消息可按任意顺序到达；
-        // 登录和切换游戏不会等待管理功能，也不会把配对信息交给计算子进程。
+        // 启用 PLAY 核验时中心也用它确认控制连接身份。切换组时绝不交给计算子进程。
         UUID binding = UUID.randomUUID();
         try {
             net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.send(
                     new imsng.player_to_player.netproto.MonitorLoginPacket(binding));
         } catch (RuntimeException unavailable) {
-            LOGGER.debug("本次登录未能启用管理面板");
+            LOGGER.debug("本次物理服登录配对未发送，要求配对的中心将拒绝 HELLO");
         }
         SwitchTelemetry.begin("join", Long.toString(myGeneration));
         client.setScreen(new JoinProgressScreen());
@@ -485,6 +487,7 @@ public final class WorldSession {
             sessionControlPort = 0;
             sessionPlayerId = null;
             sessionPlayerName = null;
+            sessionExitBinding = null;
             runtimeProperties = java.util.Map.of();
             if (cc != null) {
                 cc.close();
@@ -600,6 +603,7 @@ public final class WorldSession {
                     sessionControlPort = controlPort;
                     sessionPlayerId = playerId;
                     sessionPlayerName = playerName;
+                    sessionExitBinding = null;
                 }
             }
             if (expired) {
@@ -614,8 +618,7 @@ public final class WorldSession {
 
             JsonObject hello = buildHello(playerId, playerName, ctx);
             hello.addProperty("monitorBinding", binding.toString());
-            ControlMessage ack = conn.request(ControlMessage.of(MessageType.HELLO, hello))
-                    .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            ControlMessage ack = requestHello(conn, hello);
             JsonObject ackJson = ack.json();
             if (!JsonUtil.getBoolean(ackJson, "accepted", false)) {
                 LOGGER.warn("[P2P-DIAG] event=hello_rejected generation={} client={} type={}", myGeneration, playerId, ack.type());
@@ -623,6 +626,12 @@ public final class WorldSession {
                 transitionFailed(null,
                         "服务端拒绝连接：" + JsonUtil.getString(ackJson, "reason", "请检查两端版本与配置"), myGeneration);
                 return;
+            }
+            if (JsonUtil.getBoolean(ackJson, "playBound", false)) {
+                synchronized (SESSION_LOCK) {
+                    if (myGeneration != generation || cc != controlClient) return;
+                    sessionExitBinding = binding;
+                }
             }
             String worldName = JsonUtil.getString(ackJson, "worldName", "world");
             if (!worldName.equals(preflight.info().worldName()))
@@ -734,6 +743,22 @@ public final class WorldSession {
             // 未过期时摘除发布引用再关闭，避免半初始化连接悬挂
             closeLocalConnection(cc);
             transitionFailed(null, "连接或准备组世界失败，请检查日志后重试。", myGeneration);
+        }
+    }
+
+    /** 仅运行于加入或退出的后台工作线程。只对中心明确给出的配对等待状态重发，
+     * 使用总超时预算。普通拒绝、断线或结果未知都不能盲目重登。 */
+    private static ControlMessage requestHello(ControlConnection connection, JsonObject hello) throws Exception {
+        long started = System.nanoTime();
+        long budget = TimeUnit.MILLISECONDS.toNanos(Protocol.REQUEST_TIMEOUT_MILLIS);
+        for (int attempt = 0; ; attempt++) {
+            long left = budget - (System.nanoTime() - started);
+            if (left <= 0 || !connection.isOpen()) throw new IOException("登录配对超时或连接已关闭");
+            var reply = connection.request(ControlMessage.of(MessageType.HELLO, hello.deepCopy()))
+                    .get(left, TimeUnit.NANOSECONDS);
+            if (reply.type() != MessageType.HELLO_ACK) throw new IOException("控制连接未返回 HELLO_ACK");
+            if (!JsonUtil.getBoolean(reply.json(), "playBindingPending", false) || attempt >= 24) return reply;
+            TimeUnit.MILLISECONDS.sleep(Math.min(250, 25L << Math.min(attempt, 4)));
         }
     }
 
@@ -1083,12 +1108,14 @@ public final class WorldSession {
         String host;
         UUID playerId;
         String playerName;
+        UUID binding;
         int controlPort;
         synchronized (SESSION_LOCK) {
             existing = controlClient;
             host = sessionHost;
             playerId = sessionPlayerId;
             playerName = sessionPlayerName;
+            binding = sessionExitBinding;
             controlPort = sessionControlPort;
         }
         if (existing != null) {
@@ -1107,11 +1134,11 @@ public final class WorldSession {
         ControlClient replacement = new ControlClient(host, reconnectPort);
         try {
             ControlConnection connection = replacement.connect();
-            ControlMessage ack = connection.request(ControlMessage.of(
-                            MessageType.HELLO, buildHello(playerId, playerName, ctx)))
-                    .get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            if (ack.type() != MessageType.HELLO_ACK
-                    || !JsonUtil.getBoolean(ack.json(), "accepted", false)) {
+            JsonObject hello = buildHello(playerId, playerName, ctx);
+            if (binding != null) hello.addProperty("exitBinding", binding.toString());
+            ControlMessage ack = requestHello(connection, hello);
+            if (!JsonUtil.getBoolean(ack.json(), "accepted", false)
+                    || binding != null && !JsonUtil.getBoolean(ack.json(), "exitOnly", false)) {
                 throw new IllegalStateException("退出重连 HELLO 被物理服务端拒绝");
             }
             // 新连接只恢复退出事务及其世界字段核对，旧模拟组的其他请求仍绑定断开的连接。

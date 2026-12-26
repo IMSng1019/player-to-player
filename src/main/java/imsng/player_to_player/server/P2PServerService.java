@@ -189,7 +189,7 @@ public final class P2PServerService {
         PermissionRelay permissions = new PermissionRelay(server, groups);
         permissions.start();
         control.on(MessageType.HELLO,
-                new HelloHandler(config, computes, snapshots, worldName, players, permissions));
+                new HelloHandler(config, computes, snapshots, worldName, players, permissions, server.usesAuthentication()));
         EnvSyncServerHandlers.register(control, snapshots, config);
         // 使用实际磁盘存档路径；显示名可能与 level-name 完全不同。
         String worldRelativePath = serverRoot.toAbsolutePath().normalize()

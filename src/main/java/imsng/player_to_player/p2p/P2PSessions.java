@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link MessageType#P2P_USE_RELAY}，本类经 {@link RelayConnector} 建立
  * {@link RelayClient} 中转会话（同 sessionId）——上层拿到的传输对直连/中转透明。
  * <p>
- * <b>公钥指纹绑定（Phase 2 收口，消除 UDP 中间人）</b>：
+ * <b>公钥指纹登记和核对</b>：
  * <ol>
  *   <li>本类持有<b>本次控制会话唯一的</b> X25519 密钥对（惰性生成，见
  *       {@link #sessionKeyPair()}），世界会话拆除时弃用；</li>

@@ -34,6 +34,7 @@ import java.util.function.BooleanSupplier;
  * <ol>
  *   <li>校验协议版本 {@link Protocol#VERSION}，不符则回 accepted=false 的 HELLO_ACK 并关闭连接
  *       （避免新旧节点混连产生隐性协议错误）；</li>
+ *   <li>开启原版认证或离线强制配对时，先核对物理服 PLAY 连接上的本次登录档案；</li>
  *   <li>把 clientId 写入连接（{@link ControlConnection#setPeerId}），并登记
  *       clientId → 连接 的静态并发映射，供 {@link P2PBrokerHandlers} 查找打洞双方、
  *       供 {@link P2PServerService} 断连清理；</li>
@@ -76,6 +77,7 @@ public final class HelloHandler implements MessageHandler {
     }
 
     private final GlobalConfig config;
+    private final boolean requirePlay;
     private final ComputeTable computeTable;
     /** 不可变环境快照管理器：首轮快照未发布时 current() 返回 null。 */
     private final EnvironmentSnapshotManager snapshots;
@@ -94,6 +96,13 @@ public final class HelloHandler implements MessageHandler {
     public HelloHandler(GlobalConfig config, ComputeTable computeTable,
                         EnvironmentSnapshotManager snapshots, String worldName,
                         PlayerTable players, PermissionRelay permissions) {
+        this(config, computeTable, snapshots, worldName, players, permissions, false);
+    }
+
+    /** 认证模式取自物理服实例，不接受 HELLO 自报的模式作为豁免条件。 */
+    HelloHandler(GlobalConfig config, ComputeTable computeTable, EnvironmentSnapshotManager snapshots,
+                 String worldName, PlayerTable players, PermissionRelay permissions, boolean authenticatedServer) {
+        this.requirePlay = authenticatedServer || config.requirePlayBindingOffline;
         this.config = config;
         this.computeTable = computeTable;
         this.snapshots = snapshots;
@@ -134,12 +143,25 @@ public final class HelloHandler implements MessageHandler {
                 ? NatInfo.fromJson(json.getAsJsonObject("nat"))
                 : NatInfo.UNKNOWN;
 
-        connection.setPeerId(clientId);
+        boolean exiting = json.has("exitBinding");
+        if (exiting && !requirePlay) {
+            // 原先要求配对的控制连接不能在重启或配置变化后无验证地升级为普通登录。
+            reject(connection, message, "原登录凭据不可用，请重新加入物理服");
+            return;
+        }
+        // 兼容离线模式仍可先标识连接，写入和在线表发布始终等上一代断连转换完成。
+        // 严格模式在验证前必须保持未握手状态，连排队等待时也不能获得玩家权限。
+        if (!requirePlay) connection.setPeerId(clientId);
         ControlConnection previous;
         synchronized (sessionLock(clientId)) {
+            if (requirePlay) {
+                if (!admitPlay(connection, message, clientId, playerName, mode, exiting)) return;
+                connection.setPeerId(clientId);
+                if (exiting) connection.restrictToExit();
+            }
             // 新会话只有在已经开始的旧权威写完成后才发布；发布之后，旧排队任务
             // 会在 withCurrentSession 中看到连接身份不符并被拒绝。
-            if (score != null) {
+            if (!exiting && score != null) {
                 computeTable.report(clientId, score);
             } else {
                 // 跑分超时重登时不能继承上一条连接的内存值、预热进程或接管意愿。
@@ -156,7 +178,7 @@ public final class HelloHandler implements MessageHandler {
             // 玩家表只登记玩家客户端：proxy_server 的连接也走 HELLO（名字固定为
             // proxy_server），登记进去会让 /list 把中转端算成在线玩家、
             // 并让 /tp proxy_server 把玩家传到建行默认坐标 (0,0,0)
-            if ("client".equals(mode)) {
+            if (!exiting && "client".equals(mode)) {
                 players.declare(clientId, playerName);
             }
             // P2P 公钥指纹必须随新会话重新上报：同一个 clientId 可能来自重启后的新进程
@@ -166,7 +188,7 @@ public final class HelloHandler implements MessageHandler {
             P2PKeyGate.SERVER.forget(clientId);
             previous = ONLINE.put(clientId, connection);
             if (previous != null) MonitorAccess.SERVER.forget(previous);
-            if ("client".equals(mode) && json.has("monitorBinding")) {
+            if (!requirePlay && "client".equals(mode) && json.has("monitorBinding")) {
                 try {
                     UUID key = UUID.fromString(JsonUtil.getString(json, "monitorBinding", ""));
                     MonitorAccess.SERVER.control(connection, clientId, playerName, key);
@@ -184,6 +206,8 @@ public final class HelloHandler implements MessageHandler {
         EnvironmentSnapshot current = snapshots.current();
         JsonObject ack = new JsonObject();
         ack.addProperty("accepted", true);
+        ack.addProperty("playBound", requirePlay);
+        ack.addProperty("exitOnly", exiting);
         // 环境扫描未完成时 envHash 为空串 + envReady=false：客户端应等待后重发 ENV_MANIFEST_REQUEST
         ack.addProperty("envHash", current != null ? current.snapshotId() : "");
         ack.addProperty("envReady", current != null);
@@ -198,9 +222,12 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("durableTickCommits", config.durableTickCommits);
         ack.addProperty("prestageMergeCheckpoints", config.prestageMergeCheckpoints);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
+        if (requirePlay) {
+            LOGGER.info("[P2P-DIAG] event=play_bound exit_only={}", exiting);
+        }
 
         // 重连的客户端可能带着空权限名单：按其所在组强制重推一次（未入组则等待角色指派）
-        if (permissions != null) {
+        if (!exiting && permissions != null) {
             permissions.pushForClient(clientId);
         }
 
@@ -242,6 +269,38 @@ public final class HelloHandler implements MessageHandler {
         }
         ack.addProperty("relayAddress", relayAddress);
         ack.addProperty("relayPort", relayPort);
+    }
+
+    /**
+     * 正式声明身份前校验该次物理服登录。两条 TCP 连接没有到达顺序保证，PLAY 暂未到达时
+     * 只通知客户端重试，不能在 Netty 等待主线程，更不能先替换已在线的旧连接。
+     */
+    private boolean admitPlay(ControlConnection connection, ControlMessage message, UUID id,
+                               String name, String mode, boolean exiting) {
+        JsonObject json = message.json();
+        UUID proof;
+        try {
+            proof = UUID.fromString(JsonUtil.getString(json, exiting ? "exitBinding" : "monitorBinding", ""));
+        } catch (IllegalArgumentException missing) {
+            reject(connection, message, "需要本次物理服登录配对");
+            return false;
+        }
+        if (!"client".equals(mode) || connection.peerId() != null || exiting && json.has("monitorBinding")) {
+            reject(connection, message, "控制连接身份或用途不符");
+            return false;
+        }
+        var admission = MonitorAccess.SERVER.admit(connection, id, name, proof, exiting);
+        if (admission == MonitorAccess.Admission.ACCEPTED) return true;
+        if (admission == MonitorAccess.Admission.WAITING) {
+            JsonObject ack = new JsonObject();
+            ack.addProperty("accepted", false);
+            ack.addProperty("playBindingPending", true);
+            ack.addProperty("reason", "正在等待原版登录或上一条控制连接关闭");
+            connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
+        } else {
+            reject(connection, message, "本次登录配对已失效或游戏档案不符");
+        }
+        return false;
     }
 
     /** 拒绝握手：回 accepted=false 的 HELLO_ACK，随后关闭连接。 */

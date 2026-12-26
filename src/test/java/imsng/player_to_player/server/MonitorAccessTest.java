@@ -60,6 +60,45 @@ class MonitorAccessTest {
     }
 
     @Test
+    void bindingIsOneUseAndExitGraceOnlyStartsWhenTheRightConnectionCloses() {
+        assertEquals(MonitorAccess.Admission.WAITING, access.admit(control, id, "Operator", nonce, false));
+        access.play(profile, nonce, true);
+        assertEquals(MonitorAccess.Admission.ACCEPTED, access.admit(control, id, "Operator", nonce, false));
+        var reconnect = new Object();
+        assertEquals(MonitorAccess.Admission.REJECTED, access.admit(reconnect, id, "Operator", nonce, false));
+        now.addAndGet(TimeUnit.HOURS.toNanos(5));
+        access.forget(new Object());
+        assertEquals(MonitorAccess.Admission.WAITING, access.admit(reconnect, id, "Operator", nonce, true));
+        access.forget(control);
+        assertEquals(MonitorAccess.Admission.REJECTED, access.admit(reconnect, id, "Wrong", nonce, true));
+        assertEquals(MonitorAccess.Admission.ACCEPTED, access.admit(reconnect, id, "Operator", nonce, true));
+        assertNull(access.profile(reconnect));
+        access.forget(reconnect);
+        now.addAndGet(TimeUnit.SECONDS.toNanos(91));
+        assertEquals(MonitorAccess.Admission.REJECTED, access.admit(control, id, "Operator", nonce, true));
+    }
+
+    @Test
+    void newLoginSupersedesUnconsumedProofsAndExitGrantsAreNotPersisted() {
+        UUID replacement = UUID.randomUUID();
+        access.play(profile, nonce, true);
+        access.play(profile, replacement, true);
+        assertEquals(MonitorAccess.Admission.ACCEPTED, access.admit(control, id, "Operator", replacement, false));
+        assertNotEquals(MonitorAccess.Admission.ACCEPTED, access.admit(new Object(), id, "Operator", nonce, false));
+        access.forget(control);
+        access.clear();
+        assertEquals(MonitorAccess.Admission.REJECTED, access.admit(new Object(), id, "Operator", replacement, true));
+    }
+
+    @Test
+    void strictOfflineLoginRequiresActualProfileAndDoesNotAcceptANameOnly() {
+        UUID offline = ConnectionIdentity.offlineUuid("Operator");
+        access.play(new GameProfile(offline, "Operator"), nonce, false);
+        assertEquals(MonitorAccess.Admission.REJECTED, access.admit(control, id, "Operator", nonce, false));
+        assertEquals(MonitorAccess.Admission.ACCEPTED, access.admit(control, offline, "Operator", nonce, false));
+    }
+
+    @Test
     void offlineUsesThePhysicalServerProfileForPermissions() {
         var local = new GameProfile(ConnectionIdentity.offlineUuid("Operator"), "Operator");
         access.play(local, nonce, false);

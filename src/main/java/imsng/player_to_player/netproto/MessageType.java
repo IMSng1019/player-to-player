@@ -25,9 +25,9 @@ import java.util.Map;
 public enum MessageType {
 
     // ---------------------------------------------------------- 连接管理 1-9
-    /** C→S 握手：协议版本、玩家 UUID/名字、模式、算力摘要、NAT 信息和可选的 directChat 能力。 */
+    /** C→S 握手。玩家身份和算力信息之外，正式登录带 monitorBinding，受限退出重连带 exitBinding。 */
     HELLO(1),
-    /** S→C 握手应答：clientId 确认、服务端全局环境哈希、控制面配置摘要。 */
+    /** S→C 握手应答。playBindingPending 只表示等待，playBound 和 exitOnly 表明配对和用途。 */
     HELLO_ACK(2),
     /** 双向心跳请求。 */
     PING(3),
@@ -113,17 +113,18 @@ public enum MessageType {
     P2P_CONNECT_REQUEST(40),
     /** S→C 向双方下发对方公网 endpoint（json: peerClientId, ip, port, natType, sessionId）。 */
     P2P_ENDPOINT_EXCHANGE(41),
-    /** C→S 打洞结果回报（json: sessionId, success），失败时服务端决定是否启用中转。 */
+    /** C→S 打洞结果。双方成功时通过 directFallback 协商是否给该直连预备中转。 */
     P2P_RESULT(42),
     /**
      * S→C 中转降级指示（Phase 2）：某次打洞会话至少一方回报失败且中转可用时，
      * 服务端向<b>双方</b>下发本消息（json: sessionId, peerClientId, relayAddress,
      * relayPort；relayAddress 空串 = 复用服务端主机地址）。双方各自与中转端建立
-     * {@code RelayClient} 会话（同 sessionId），上层拿到的传输对直连/中转透明。
+     * {@code RelayClient} 会话。成功指示含独立 relayContext、对端指纹和二进制公钥；
+     * rejected=true 表示无法交付业务通道。
      */
     P2P_USE_RELAY(43),
     /**
-     * C→S P2P 公钥指纹上报（json: clientId, fingerprint）。
+     * C→S P2P 公钥指纹上报。JSON 附带身份与能力，二进制附件为同一把公钥的 X.509 编码。
      * <p>
      * 客户端把本次控制会话所用 X25519 公钥的 SHA-256 指纹（64 位小写十六进制）
      * 报给服务端；服务端在撮合时把该指纹作为 {@link #P2P_ENDPOINT_EXCHANGE}
@@ -146,7 +147,7 @@ public enum MessageType {
     // -------------------------------------------------------------- 中转 50-59
     /** C→Relay 在中转端注册自己（json: clientId），建立可被寻址的中转会话。 */
     RELAY_REGISTER(50),
-    /** 双向：经中转端转发的数据（json: targetClientId, sessionId；binary: 载荷原文）。 */
+    /** 双向中转。JSON 提供路由头，二进制附件为两端封装的密文。 */
     RELAY_FORWARD(51),
 
     // -------------------------------------------------------------- 日志 60-69

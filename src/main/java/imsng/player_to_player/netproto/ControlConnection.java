@@ -46,6 +46,11 @@ public interface ControlConnection {
         throw new UnsupportedOperationException("此连接不支持登录前环境下载");
     }
 
+    /** 已验证的旧主在退出时重连，只允许完成退出事务和所需的世界字段核验。 */
+    default void restrictToExit() {
+        throw new UnsupportedOperationException("此连接不支持退出重连");
+    }
+
     /** 连接是否仍然可用。 */
     boolean isOpen();
 

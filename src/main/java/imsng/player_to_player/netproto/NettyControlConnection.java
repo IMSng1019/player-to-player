@@ -78,6 +78,19 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
             MessageType.ENV_FILE_REQUEST, MessageType.MOD_LIST_REQUEST,
             MessageType.PING, MessageType.PONG, MessageType.ERROR);
     private volatile boolean environmentOnly;
+    /** 关闭前不可撤销，不能把退出重连用作在线控制入口。 */
+    private volatile boolean exitOnly;
+
+    /** 与 WorkerProcess 的退出桥使用同一组有限能力，禁止以重连凭据取得新角色或加载区块。 */
+    private static boolean exitRequest(ControlMessage message) {
+        return switch (message.type()) {
+            case PING, PONG, ERROR, EXIT_BEGIN, EXIT_PLAYER_DATA, EXIT_CHUNK_DATA, EXIT_CHUNK_BATCH,
+                    EXIT_COMMIT, EXIT_STATUS, METADATA_SNAPSHOT_REQUEST -> true;
+            case METADATA_CHANGE -> "fields".equals(imsng.player_to_player.util.JsonUtil.getString(
+                    message.json(), "action", ""));
+            default -> false;
+        };
+    }
 
     /** 消息类型 → 处理器（由 ControlServer/客户端连接器共享持有，本类只读）。 */
     private final Map<MessageType, MessageHandler> handlers;
@@ -114,6 +127,12 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     /** 事件循环独占写，组调度线程只读。按实际收到的空闲事件计数，避免 JVM 暂停后一次判死。 */
     private volatile int silentIntervals;
     private volatile long lastReadNanos = System.nanoTime();
+
+    @Override
+    public void restrictToExit() {
+        if (!requireHandshake || environmentOnly || peerId == null) throw new IllegalStateException("退出通路尚未绑定玩家");
+        exitOnly = true;
+    }
 
     @Override
     public void restrictToEnvironment() {
@@ -224,7 +243,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
 
     @Override
     public boolean isResponsive() {
-        return isOpen() && silentIntervals < 2;
+        return !exitOnly && isOpen() && silentIntervals < 2;
     }
 
     @Override
@@ -308,13 +327,14 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
         // 3. 握手门控（仅服务端/中转端接受的连接）：未认证（peerId 未设置）时只放行
         //    白名单类型，其余一律回 ERROR 不进处理器分发 —— 否则未握手连接可伪造
         //    groupId 申请区块、下载环境文件（各业务处理器天然受保护，无需逐个加守卫）
-        if (requireHandshake && (environmentOnly
-                ? !ENVIRONMENT_READ_TYPES.contains(msg.type())
+        if (requireHandshake && (exitOnly ? !exitRequest(msg)
+                : environmentOnly ? !ENVIRONMENT_READ_TYPES.contains(msg.type())
                 : peerId == null && !PRE_AUTH_TYPES.contains(msg.type()))) {
-            LOGGER.warn("[P2P-DIAG] event=control_rejected conn={} type={} environment_only={}", connectionId, msg.type(), environmentOnly);
+            LOGGER.warn("[P2P-DIAG] event=control_rejected conn={} type={} environment_only={} exit_only={}",
+                    connectionId, msg.type(), environmentOnly, exitOnly);
             JsonObject err = new JsonObject();
             err.addProperty("code", "not_authenticated");
-            err.addProperty("message", "须先完成 HELLO 握手: " + msg.type());
+            err.addProperty("message", (exitOnly ? "退出通路不允许该操作: " : "须先完成 HELLO 握手: ") + msg.type());
             // reply 会把 _rid 原样回带，让对端 request() 快速失败而非傻等超时
             send(msg.reply(MessageType.ERROR, err, null));
             return;

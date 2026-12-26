@@ -67,6 +67,9 @@ public final class GlobalConfig {
     /** 首次直连成功后为这一条可靠流预登记加密备用路径。中心和任一端均可禁用。 */
     public boolean p2pDirectFallback = true;
 
+    /** 启用原版登录验证的中心总是核对 PLAY 档案。离线服可显式要求名字及 UUID 也完全一致。 */
+    public boolean requirePlayBindingOffline = false;
+
     /** 仅用于受信任的局域网。中心和两端都开启才允许交换控制连接所用的单个私网 IPv4。 */
     public boolean p2pLan = false;
 
