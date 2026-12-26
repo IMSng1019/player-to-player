@@ -58,7 +58,7 @@ public final class MetadataService implements AutoCloseable {
     private volatile long ticks;
     private volatile boolean closed;
     private boolean executingRequest;
-    private String topology = "";
+    private volatile long topology = -1;
     private UUID dragonOwner;
     private boolean traderPending;
     private UUID commandPlayer;
@@ -90,7 +90,10 @@ public final class MetadataService implements AutoCloseable {
                 enqueue(c, m, () -> globalChange(c, m, authority));
             } else enqueue(c, m, () -> change(c, m));
         });
-        handlers.on(MessageType.METADATA_EVENT, (c, m) -> enqueue(c, m, () -> event(c, m)));
+        handlers.on(MessageType.METADATA_EVENT, (c, m) -> {
+            var authority = groups.primaryAuthority(c.peerId());
+            enqueue(c, m, () -> event(c, m, authority));
+        });
     }
 
     /**
@@ -354,31 +357,38 @@ public final class MetadataService implements AutoCloseable {
         c.send(request.reply(MessageType.METADATA_ACK, reply, null));
     }
 
-    private void event(ControlConnection connection, ControlMessage request) throws Exception {
+    private void event(ControlConnection connection, ControlMessage request,
+                       java.util.function.BooleanSupplier authority) throws Exception {
         checkWorld(request.json(), false);
         UUID group = primaryGroup(connection);
         CompoundTag report = MetadataWire.decode(request.binary());
         byte[] spawnReply = null;
         if ("state".equals(JsonUtil.getString(request.json(), "action", ""))) {
-            // 与安全报告同序处理，中心只依据当前主端集合分配，拒绝从第三方传入的成员名单。
-            if (report.contains("NaturalSpawns", Tag.TAG_COMPOUND)) {
-                var config = imsng.player_to_player.core.NodeContext.get().config();
-                var allocation = config != null && !config.coordinateNaturalSpawns
-                        ? SpawnLedger.Grant.VANILLA
-                        : naturalSpawns.allocate(group, groups.primariesSnapshot().keySet(), publishedSnapshot.term(),
-                                System.nanoTime(), SpawnLedger.read(report.getCompound("NaturalSpawns")));
-                spawnReply = MetadataWire.encode(allocation.encode());
-            }
+            var samples = report.contains("NaturalSpawns", Tag.TAG_COMPOUND)
+                    ? SpawnLedger.read(report.getCompound("NaturalSpawns")) : null;
             List<MetadataSleepConsensus.Player> players = new ArrayList<>();
             for (Tag entry : report.getList("Players", Tag.TAG_COMPOUND)) {
                 CompoundTag p = (CompoundTag) entry;
                 UUID id = p.hasUUID("uuid") ? p.getUUID("uuid") : UUID.fromString(p.getString("uuid"));
-                if (!groups.membersOf(group).contains(id)) continue;
                 players.add(new MetadataSleepConsensus.Player(id, p.getString("dimension"),
                         p.getBoolean("eligible"), p.getBoolean("deep"), p.getBoolean("canSkip")));
             }
-            sleepReports.put(group, new SleepReport(ticks, List.copyOf(players)));
-            transferSafety.put(group, new SafetyReport(ticks, publishedSnapshot.term(), report.getBoolean("transferSafe")));
+            // 在同一任期内核对入队时权限、成员归属和当前主端集合。组表已换代而世界任期尚未
+            // 发布时不发额度，也不接受旧安全报告。解压、回执编码和世界保存均在短锁之外。
+            var allocation = groups.commitAsPrimary(authority, () -> {
+                if (groups.primaryRevision() != topology) throw new StaleTerm();
+                var members = groups.membersOf(group);
+                players.removeIf(player -> !members.contains(player.id()));
+                var config = imsng.player_to_player.core.NodeContext.get().config();
+                var grant = samples == null ? null : config != null && !config.coordinateNaturalSpawns
+                        ? SpawnLedger.Grant.VANILLA
+                        : naturalSpawns.allocate(group, groups.primariesSnapshot().keySet(), publishedSnapshot.term(),
+                                System.nanoTime(), samples);
+                sleepReports.put(group, new SleepReport(ticks, List.copyOf(players)));
+                transferSafety.put(group, new SafetyReport(ticks, publishedSnapshot.term(), report.getBoolean("transferSafe")));
+                return grant;
+            });
+            if (allocation != null) spawnReply = MetadataWire.encode(allocation.encode());
             if (group.equals(dragonOwner) && report.contains("DragonFight", Tag.TAG_COMPOUND)
                     && !Objects.equals(report.get("DragonFight"), publishedSnapshot.data().get("DragonFight"))) {
                 CompoundTag data = collect();
@@ -401,15 +411,15 @@ public final class MetadataService implements AutoCloseable {
         ticks++;
         try {
             finishCheckpoints(false);
-            String view = groups.primariesSnapshot().toString();
-            if (!view.equals(topology)) {
+            long view = groups.primaryRevision();
+            if (view != topology) {
                 finishCheckpoints(true);
-                topology = view;
                 store.advanceTerm();
                 acknowledgements.clear();
                 sleepReports.clear();
                 transferSafety.clear();
                 broadcastSnapshot();
+                topology = view;
             }
             boolean wasRaining = server.getWorldData().overworldData().isRaining();
             boolean wasThundering = server.getWorldData().overworldData().isThundering();
@@ -436,6 +446,7 @@ public final class MetadataService implements AutoCloseable {
     }
 
     private void decideSleep() throws IOException {
+        if (groups.primaryRevision() != topology) return;
         List<MetadataSleepConsensus.Player> all = new ArrayList<>();
         // 任一在线组缺失新鲜报告时不跳夜，避免网络延迟将醒着的人从分母抹掉。
         for (UUID group : groups.primariesSnapshot().keySet()) {
@@ -630,7 +641,8 @@ public final class MetadataService implements AutoCloseable {
     public static boolean transferAllowed(UUID group) {
         var service = current;
         if (service == null) return true;
-        if (service.closed || service.checkpoints.isPending()) return false;
+        if (service.closed || service.checkpoints.isPending() || service.groups.primaryRevision() != service.topology)
+            return false;
         SafetyReport report = service.transferSafety.get(group);
         return report != null && report.safe() && report.term() == service.publishedSnapshot.term()
                 && service.ticks - report.tick() <= 60;

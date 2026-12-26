@@ -54,6 +54,11 @@ public final class GroupTable {
 
     /** 写路径互斥锁。 */
     private final Object lock = new Object();
+    // 只在组表事务锁内变更。组解散后可在同一 Tick 内按相同 UUID 重建，
+    // 比较主端名单会漏掉这种换代，旧任期的额度、睡眠与安全报告必须同时失效。
+    private volatile long primaryRevision;
+
+    public long primaryRevision() { return primaryRevision; }
 
     /** 仅在已提交合并后给让出方原连接一次有界停服收尾机会，随组表生命周期回收。 */
     final EnvironmentTails environmentTails = new EnvironmentTails();
@@ -155,6 +160,7 @@ public final class GroupTable {
             info.members().add(primaryClientId);
             groups.put(primaryClientId, info);
             memberToGroup.put(primaryClientId, newMembership(primaryClientId));
+            ++primaryRevision;
             LOGGER.info("组已创建: groupId={} (主客户端)", primaryClientId);
             return info;
         }
@@ -212,6 +218,7 @@ public final class GroupTable {
         if (info.primaryClientId().equals(clientId)) {
             // 主客户端离线：整组解散，成员反向索引一并清理
             groups.remove(groupId);
+            ++primaryRevision;
             for (UUID member : info.members()) {
                 if (groupId.equals(groupOf(member))) memberToGroup.remove(member);
             }
@@ -254,6 +261,7 @@ public final class GroupTable {
      * 申请也不能得到授权。调用方须在区块注册表的写锁内复核，和合并使用相同锁序。
      */
     public BooleanSupplier primaryAuthority(UUID primary) {
+        if (primary == null) return () -> false;
         synchronized (lock) {
             GroupInfo expected = groups.get(primary);
             if (expected == null || !primary.equals(expected.primaryClientId())) return () -> false;
@@ -324,6 +332,7 @@ public final class GroupTable {
                     memberToGroup.put(member, newMembership(newPrimary));
                 }
             }
+            ++primaryRevision;
             LOGGER.info("组已合并: {} + {} → {} (主客户端 {}, {} 名成员)",
                     groupA, groupB, newPrimary, newPrimary, merged.members().size());
             return new GroupInfo(newPrimary, newPrimary, members);
@@ -386,6 +395,7 @@ public final class GroupTable {
             for (UUID member : departing) {
                 memberToGroup.put(member, newMembership(newPrimary));
             }
+            ++primaryRevision;
             LOGGER.info("组已分离: {} 名成员离开组 {} 组成新组 {}（主客户端 {}）",
                     departing.size(), groupId, newPrimary, newPrimary);
             return fresh;
@@ -461,6 +471,7 @@ public final class GroupTable {
     /** 清空全表（服务停止时调用）。 */
     public void clear() {
         synchronized (lock) {
+            if (!groups.isEmpty()) ++primaryRevision;
             groups.clear();
             memberToGroup.clear();
         }

@@ -196,6 +196,13 @@ class MetadataProcessSmokeTest {
             EnvironmentPreflightInfo environment = preflight(controlPort);
             first = new WorkerNode("first", controlPort, environment, fixture);
             second = new WorkerNode("second", controlPort, environment, fixture);
+            // 无图形玩家的夹具不会自动产生首次落点。让两个独立组使用真实的远端玩家存档，
+            // 不以绕开相邻冷启动协调的方式强制创建两个占用同一出生点的组。
+            var location = net.minecraft.nbt.TagParser.parseTag(
+                    "{Dimension:\"minecraft:overworld\",Pos:[8192.5d,74.0d,8192.5d]}");
+            location.putUUID("UUID", second.id);
+            var playerFiles = Files.createDirectories(centerRoot.resolve("world/playerdata"));
+            net.minecraft.nbt.NbtIo.writeCompressed(location, playerFiles.resolve(second.id + ".dat"));
             first.start();
             second.start();
             WorkerNode a = first, b = second;
@@ -228,16 +235,23 @@ class MetadataProcessSmokeTest {
                     () -> globalBalance(a) == 61 && globalBalance(b) == 61);
             report.addProperty("modLedgerBalance", 61);
 
-            // 只替换统计输入，额度计算、回执传输和计算服 NaturalSpawner 的两层 Mixin 均使用真实实现。
-            a.fixtureMonsters = 155;
-            b.fixtureMonsters = 0;
+            // 在计算服执行原版计数，检查线上采样，不允许测试代理替换 METADATA_EVENT 的任何字段。
+            Files.createFile(a.working.resolve("many-zombies"));
+            Files.createFile(a.working.resolve("sample-spawns"));
+            Files.createFile(b.working.resolve("sample-spawns"));
+            waitUntil("原版采样排除了持久实体，且两个计算进程都已上报", Duration.ofSeconds(18),
+                    () -> a.observedMonsters == 155 && b.observedMonsters == 0);
             Files.createFile(b.working.resolve("require-spawn-limit"));
             waitUntil("另一组超额后本组主世界不能继续生成怪物", Duration.ofSeconds(18),
                     () -> Files.exists(b.working.resolve("spawn-limited")));
-            a.fixtureMonsters = 0;
+            Files.delete(a.working.resolve("many-zombies"));
+            waitUntil("本轮重新计数后只剩不占自然上限的持久实体", Duration.ofSeconds(18),
+                    () -> a.observedMonsters == 0);
             waitUntil("释放额度后能重新自然生成", Duration.ofSeconds(18),
                     () -> Files.exists(b.working.resolve("spawn-restored")));
-            a.fixtureMonsters = b.fixtureMonsters = -1;
+            Files.delete(a.working.resolve("sample-spawns"));
+            Files.delete(b.working.resolve("sample-spawns"));
+            report.addProperty("spawnCountedZombies", 155);
             report.addProperty("spawnQuotaChecked", true);
             waitUntil("两端首次强加载清单", Duration.ofSeconds(20), () -> a.ticketsReady && b.ticketsReady);
             center.getOutputStream().write("forceload query -1 -17\n".getBytes(StandardCharsets.UTF_8));
@@ -646,20 +660,19 @@ class MetadataProcessSmokeTest {
         final AtomicBoolean dropNextPatch = new AtomicBoolean();
         final WorkerRpc rpc;
         final BlockingQueue<ControlMessage> mergeEvents = new LinkedBlockingQueue<>();
-        volatile int fixtureMonsters = -1;
+        volatile int observedMonsters = -1;
 
-        private ControlMessage withSpawnSample(ControlMessage request) {
-            int monsters = fixtureMonsters;
-            if (monsters < 0 || request.type() != MessageType.METADATA_EVENT
-                    || !"state".equals(JsonUtil.getString(request.json(), "action", ""))) return request;
+        private void observeSpawnSample(ControlMessage request) {
+            if (request.type() != MessageType.METADATA_EVENT
+                    || !"state".equals(JsonUtil.getString(request.json(), "action", ""))) return;
             try {
                 var state = MetadataWire.decode(request.binary());
-                if (!state.contains("NaturalSpawns")) throw new IllegalStateException("真实计算服没有发送自然生成样本");
-                state.put("NaturalSpawns", SpawnLedger.write(java.util.Map.of(
-                        "minecraft:overworld", new SpawnLedger.Sample(289,
-                                java.util.Map.of(net.minecraft.world.entity.MobCategory.MONSTER, monsters)),
-                        "minecraft:the_nether", new SpawnLedger.Sample(289, java.util.Map.of()))));
-                return ControlMessage.of(request.type(), request.json(), MetadataWire.encode(state));
+                if (!state.contains("NaturalSpawns")) return;
+                var dimensions = SpawnLedger.read(state.getCompound("NaturalSpawns"));
+                var over = dimensions.get("minecraft:overworld");
+                var nether = dimensions.get("minecraft:the_nether");
+                if (over != null && nether != null && over.chunks() == 289 && nether.chunks() == 289)
+                    observedMonsters = over.get(net.minecraft.world.entity.MobCategory.MONSTER);
             } catch (IOException failure) { throw new UncheckedIOException(failure); }
         }
         volatile java.net.Socket stream;
@@ -690,7 +703,8 @@ class MetadataProcessSmokeTest {
                     } catch (IOException error) { throw new UncheckedIOException(error); }
                 });
                 if (op.equals("remote_request")) {
-                    ControlMessage request = withSpawnSample(WorkerEnvelope.unwrap(message));
+                    ControlMessage request = WorkerEnvelope.unwrap(message);
+                    observeSpawnSample(request);
                     trace("worker_request", request);
                     if (request.type() == MessageType.METADATA_SNAPSHOT_REQUEST) snapshotRequests.incrementAndGet();
                     if (request.type() == MessageType.METADATA_CATCHUP) catchupRequests.incrementAndGet();
@@ -927,6 +941,7 @@ class MetadataProcessSmokeTest {
                     private final net.minecraft.resources.ResourceLocation ledger =
                             new net.minecraft.resources.ResourceLocation("testmod", "balance");
                     // 在真实模拟进程内创建只用于生成判断的计数器，不发新票也不实际生成实体。
+                    /* SPAWN_COUNTING */
                     private void checkSpawns(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
                             throws Exception {
                         if (!java.nio.file.Files.exists(root.resolve("require-spawn-limit"))
@@ -999,6 +1014,7 @@ class MetadataProcessSmokeTest {
                         imsng.player_to_player.api.GlobalData.register(ledger, 1, (group, before, after) ->
                                 after.isPresent() && after.get().getInt("balance") >= 0);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(this::loginColumn);
+                        net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(this::prepareSpawnSample);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             try {
                                 var root = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
@@ -1139,7 +1155,7 @@ class MetadataProcessSmokeTest {
                         }
                     }
                 }
-                """, StandardCharsets.UTF_8);
+                """.replace("/* SPAWN_COUNTING */", SpawnCountingProbe.SOURCE), StandardCharsets.UTF_8);
         Path classes = root.resolve("fixture-classes"); Files.createDirectories(classes);
         int code = ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "17", "-encoding", "UTF-8",
                 "-classpath", development.classpath(), "-d", classes.toString(), source.toString());
