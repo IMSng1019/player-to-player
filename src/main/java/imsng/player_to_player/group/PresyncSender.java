@@ -226,7 +226,12 @@ public final class PresyncSender {
             // 在读取任何最终态之前用主线程验证，避免提交后丢失或重复物品。
             CompletableFuture.runAsync(source::validateFrozen, source.executor())
                     .get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            source.pauseUploads().get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            timing.mark("frozen_validated");
+            // pauseUploads 返回前已在发送入口封住普通上行。已发出的请求只剩回执和落盘，
+            // 可以同时采集冻结后的列。此时两端得到的只是候选，接收方尚不能安装或取得写权。
+            long drainStarted = System.nanoTime();
+            CompletableFuture<Void> uploads = source.pauseUploads();
+            if (uploads.isCompletedExceptionally()) uploads.join();
             // 不能调用 saveAllChunks(true)：它等待 holder.chunkToSave，其中含等待
             // 他组归属的加载链；只有 COMMIT 才能解开该链，COMMIT 又在尾部之后。
             // 先发送旧存盘事件，再重采集内存最终态，避免旧 NBT 覆盖未保存修改。
@@ -235,12 +240,18 @@ public final class PresyncSender {
                 writeEncoded(out, encode(e.getKey(), e.getValue(), false), null);
             }
             SnapshotTiming tailTiming = new SnapshotTiming();
-            sendFinalChunks(out, tailTiming, checkpoint);
+            sendFinalChunks(out, tailTiming, checkpoint, uploads);
             timing.mark("final_chunks_captured");
             LOGGER.info("预同步 {} 尾部统计: batches={} main_queue_ms={} main_capture_ms={} compress_wait_ms={} channel_write_ms={}",
                     label, tailTiming.batches, tailTiming.queueNanos / 1_000_000,
                     tailTiming.captureNanos / 1_000_000, tailTiming.compressNanos / 1_000_000,
                     tailTiming.writeNanos / 1_000_000);
+            // 回执失败时不得发出玩家最终版本或 TAIL_DONE。超时预算从封住上行开始计算，
+            // 采集花掉的时间不能再次用于等待；若提前完成则立即取得结果。
+            long remaining = TimeUnit.MILLISECONDS.toNanos(ACK_TIMEOUT_MILLIS) - (System.nanoTime() - drainStarted);
+            uploads.get(Math.max(0L, remaining), TimeUnit.NANOSECONDS);
+            if (!channel.isOpen()) throw new IOException("上传排空期间预同步连接已关闭");
+            timing.mark("uploads_drained");
             sendPlayerData(out, checkpoint);
             // B 能看到 TAIL_DONE 时，中心已收齐全部最终快照，A 的普通上行仍保持暂停。
             int checkpointChunks = checkpoint.finish();
@@ -279,13 +290,16 @@ public final class PresyncSender {
     }
 
     /** 冻结后重新取占用集合，覆盖初始快照期间新加载的区块；仍按批次限制内存。 */
-    private void sendFinalChunks(DataOutputStream out, SnapshotTiming timing, PresyncCheckpoint checkpoint)
+    private void sendFinalChunks(DataOutputStream out, SnapshotTiming timing, PresyncCheckpoint checkpoint,
+                                 CompletableFuture<Void> uploads)
             throws Exception {
         var collector = new SnapshotBatchCollector<>(source.claimedChunks().iterator(),
                 source.executor(), this::captureChunkOnMainThread,
                 SNAPSHOT_BATCH_CHUNKS, FROZEN_BATCH_NANOS, System::nanoTime,
                 CompoundTag::sizeInBytes, FROZEN_BATCH_BYTES);
         collector.pipeline(ACK_TIMEOUT_MILLIS, batch -> {
+            // 可以提前察觉失败，不为已经取消的交接继续压缩整片区域。
+            if (uploads.isCompletedExceptionally()) uploads.join();
             timing.batches++;
             timing.queueNanos += batch.queueNanos();
             timing.captureNanos += batch.captureNanos();
@@ -464,6 +478,7 @@ public final class PresyncSender {
         Map<String, CompoundTag> capturePlayers();
         void setFrozen(boolean frozen);
         default void validateFrozen() { }
+        /** 同步阻止新上行，返回值只等待已在途的普通区块、玩家和逐刻提交完成。 */
         CompletableFuture<Void> pauseUploads();
         CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame);
     }

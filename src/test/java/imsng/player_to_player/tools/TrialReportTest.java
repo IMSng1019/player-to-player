@@ -84,6 +84,44 @@ class TrialReportTest {
             assertThrows(IllegalArgumentException.class, () -> TrialReport.summarize(bad, log));
     }
 
+    @Test void separateSuccessfulSplitsAndCompletedOverlapFromAbortsOrOldLogs() throws Exception {
+        Path worker = Files.writeString(root.resolve("overlap.log"), """
+                [INFO]: [P2P-DIAG] event=freeze_stage phase=split_rollback elapsed_ms=123
+                [INFO]: freeze.total_ms=124
+                [INFO]: [P2P-DIAG] event=freeze_stage phase=split_commit elapsed_ms=177
+                [INFO]: freeze.total_ms=178
+                [INFO]: freeze.total_ms=730
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=freeze_begin phase_ms=0 total_ms=10
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=frozen_validated phase_ms=5 total_ms=15
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=final_chunks_captured phase_ms=32 total_ms=47
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=b phase=uploads_drained phase_ms=700 total_ms=747
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=uploads_drained phase_ms=2 total_ms=49
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=checkpoint_staged phase_ms=10 total_ms=59
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=tail_ack phase_ms=7 total_ms=66
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=old phase=freeze_begin total_ms=410
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=old phase=final_chunks_captured phase_ms=54 total_ms=464
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=old phase=tail_ack phase_ms=3 total_ms=467
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=failed phase=freeze_begin total_ms=140
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=failed phase=frozen_validated phase_ms=15 total_ms=155
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=failed phase=uploads_drained phase_ms=42 total_ms=197
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=failed phase=failed phase_ms=1 total_ms=198
+                [INFO]: [P2P-DIAG] event=relay_ready session=secret sealed=true
+                [INFO]: [P2P-DIAG] event=relay_ready session=early
+                """);
+        String output = TrialReport.summarize(worker);
+        assertTrue(output.contains("split_freeze_ms n=1 p50=178 p95=178 max=178 under_300=1"), output);
+        assertFalse(output.contains("merge_freeze_ms"), output);
+        assertTrue(output.contains("merge_tail_ms n=2 p50=56 p95=57"), output);
+        assertTrue(output.contains("merge_frozen_validation_ms n=1 p50=5"), output);
+        assertTrue(output.contains("merge_frozen_columns_ms n=1 p50=32"), output);
+        assertTrue(output.contains("merge_upload_wait_ms n=1 p50=2"), output);
+        assertTrue(output.contains("merge_final_stage_ms n=1 p50=10"), output);
+        assertTrue(output.contains("merge_peer_ack_ms n=1 p50=7"), output);
+        assertTrue(output.contains("relay_ready=2"), output);
+        assertTrue(output.contains("relay_sealed=1"), output);
+        assertFalse(output.contains("secret"));
+    }
+
     @Test void neverPairTwoMergesOrTreatAnUnfinishedRunAsZeroLatency() throws Exception {
         Path worker = Files.writeString(root.resolve("mixed.log"), """
                 [INFO]: [P2P-DIAG] event=timing workflow=presync id=before phase=freeze_begin total_ms=15

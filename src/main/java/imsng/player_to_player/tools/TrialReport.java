@@ -25,7 +25,7 @@ public final class TrialReport {
     private static final Set<String> EVENTS = Set.of(
             "punch_ready", "punch_timeout", "punch_failed", "punch_skipped", "punch_rejected",
             "relay_ready", "relay_failed", "upgrade_direct", "upgrade_fallback", "control_exception",
-            "direct_backup_ready", "direct_fallback", "direct_restored",
+            "direct_backup_ready", "direct_fallback", "direct_restored", "play_bound",
             "worker_prewarm_hit", "worker_prewarm_fallback", "worker_prewarm_failed",
             "merge_committed", "merge_withdrawn", "merge_aborted", "merge_drain_incomplete",
             "split_committed", "split_cancelled", "split_resume_timeout", "recovery_prepare",
@@ -80,7 +80,7 @@ public final class TrialReport {
                     .append(" p50=").append(nearestRank(values, 50))
                     .append(" p95=").append(nearestRank(values, 95))
                     .append(" max=").append(values.get(values.size() - 1));
-            if ("merge_freeze_ms".equals(key))
+            if ("merge_freeze_ms".equals(key) || "split_freeze_ms".equals(key))
                 result.append(" under_300=").append(values.stream().filter(v -> v < 300).count());
             result.append('\n');
         });
@@ -119,10 +119,15 @@ public final class TrialReport {
         private String transfer = "";
         private long started = -1;
         private long retired = -1;
+        private long split = -1;
+        // 只有同一笔从 freeze_begin 到 tail_ack 的完整记录才能进入分项统计。
+        private final TreeMap<String, Long> phases = new TreeMap<>();
 
         void finish() {
             if (retired >= 0) increment("incomplete_retirement", 1);
-            retired = started = -1;
+            if (split >= 0) increment("incomplete_split_freeze", 1);
+            split = retired = started = -1;
+            phases.clear();
             transfer = "";
         }
 
@@ -142,9 +147,12 @@ public final class TrialReport {
             }
             int at = line.indexOf(MARKER);
             if (at < 0) {
-                if (retired >= 0 && line.contains("freeze.total_ms=")) {
+                if ((retired >= 0 || split >= 0) && line.contains("freeze.total_ms=")) {
                     long duration = number(line, "freeze.total_ms");
-                    if (duration >= retired) {
+                    if (split >= 0 && duration >= split) {
+                        sample("split_freeze_ms", duration);
+                        split = -1;
+                    } else if (retired >= 0 && duration >= retired) {
                         sample("merge_freeze_ms", duration);
                         sample("merge_authority_retired_ms", retired);
                         sample("merge_after_retirement_ms", duration - retired);
@@ -159,6 +167,9 @@ public final class TrialReport {
             if (EVENTS.contains(event)) increment(event, 1);
             switch (event) {
                 case "worker_init" -> finish();
+                case "relay_ready" -> {
+                    if ("true".equals(field(data, "sealed"))) increment("relay_sealed", 1);
+                }
                 case "timing" -> {
                     String name = field(data, "workflow");
                     String phase = field(data, "phase");
@@ -168,18 +179,36 @@ public final class TrialReport {
                     if (!"presync".equals(name)) return;
                     if ("freeze_begin".equals(phase)) {
                         transfer = field(data, "id");
+                        phases.clear();
                         started = elapsed;
-                    } else if ("tail_ack".equals(phase) && started >= 0 && !transfer.isEmpty()
-                            && transfer.equals(field(data, "id"))) {
-                        sample("merge_tail_ms", elapsed - started);
-                        started = -1;
+                    } else if (started >= 0 && !transfer.isEmpty() && transfer.equals(field(data, "id"))) {
+                        String key = switch (phase) {
+                            case "frozen_validated" -> "merge_frozen_validation_ms";
+                            case "final_chunks_captured" -> "merge_frozen_columns_ms";
+                            case "uploads_drained" -> "merge_upload_wait_ms";
+                            case "checkpoint_staged" -> "merge_final_stage_ms";
+                            case "tail_ack" -> "merge_peer_ack_ms";
+                            default -> null;
+                        };
+                        if (key != null) phases.put(key, number(data, "phase_ms"));
+                        if ("tail_ack".equals(phase)) {
+                            sample("merge_tail_ms", elapsed - started);
+                            // 旧日志缺少两段屏障标记，不能把整个等待算成区块序列化耗时。
+                            if (elapsed >= started && phases.size() == 5 && phases.values().stream().allMatch(v -> v >= 0))
+                                phases.forEach(TrialReport.this::sample);
+                            started = -1;
+                        } else if ("failed".equals(phase)) started = -1;
                     }
                 }
                 case "freeze_stage" -> {
-                    if ("authority_retired".equals(field(data, "phase"))) {
+                    String phase = field(data, "phase");
+                    if ("authority_retired".equals(phase)) {
                         finish();
                         retired = number(data, "elapsed_ms");
-                    }
+                    } else if ("split_commit".equals(phase)) {
+                        finish();
+                        split = number(data, "elapsed_ms");
+                    } else if ("split_rollback".equals(phase)) finish();
                 }
                 case "tick_mode_end" -> {
                     increment("ended_worker_commits", number(data, "commits"));

@@ -301,6 +301,61 @@ class PresyncSenderTest {
     }
 
     @Test
+    void frozenColumnsCanStageDuringUploadDrainButNeverPublishPlayersOrFinishEarly() throws Exception {
+        verifyDrainBarrier(false);
+    }
+
+    @Test
+    void failedUploadDrainAbortsEvenAfterTheLastFrozenColumnWasStaged() throws Exception {
+        verifyDrainBarrier(true);
+    }
+
+    private void verifyDrainBarrier(boolean fail) throws Exception {
+        var world = new TestWorld();
+        var key = new ChunkKey("minecraft:overworld", 7, 5);
+        world.chunks.put(key, tag(key, 8));
+        world.drain = new CompletableFuture<>();
+        try (Pair pair = new Pair()) {
+            var received = receive(pair, world);
+            var sender = new PresyncSender(pair.a, world, "drain-overlap", phase -> { });
+            var sent = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return sender.run();
+                } catch (Exception error) {
+                    throw new CompletionException(error);
+                }
+            });
+            try {
+                world.columnStaged.get(4, TimeUnit.SECONDS);
+                assertTrue(world.frozen && world.paused);
+                assertFalse(sent.isDone());
+                assertFalse(received.isDone(), "排空前不得发送 TAIL_DONE");
+                assertFalse(world.checkpoints.containsKey(world.playerId), "玩家要在所有在途回执之后再封口");
+                assertFalse(Files.exists(players.resolve(world.playerId + ".dat")));
+                if (fail) {
+                    world.drain.completeExceptionally(new java.io.IOException("模拟未确认的普通上行"));
+                    assertThrows(java.util.concurrent.ExecutionException.class, () -> sent.get(5, TimeUnit.SECONDS));
+                    assertFalse(world.frozen);
+                    assertFalse(received.isDone());
+                    assertFalse(world.checkpoints.containsKey(world.playerId));
+                    pair.b.abort();
+                    assertThrows(java.util.concurrent.ExecutionException.class, () -> received.get(5, TimeUnit.SECONDS));
+                } else {
+                    world.drain.complete(null);
+                    var proof = sent.get(5, TimeUnit.SECONDS);
+                    var receiver = received.get(5, TimeUnit.SECONDS);
+                    assertTrue(world.frozen);
+                    assertEquals(Set.of(key.asString(), world.playerId), world.checkpoints.keySet());
+                    receiver.commit(Set.of(key), proof.tailDigest());
+                    assertEquals(world.chunks.get(key), PresyncStore.take(key));
+                }
+            } finally {
+                world.drain.completeExceptionally(new java.io.IOException("测试结束"));
+            }
+        }
+    }
+
+    @Test
     void checkpointFailureUnfreezesAndCannotAcknowledgeTail() throws Exception {
         TestWorld world = new TestWorld();
         ChunkKey key = new ChunkKey("minecraft:overworld", -3, 4);
@@ -528,6 +583,8 @@ class PresyncSenderTest {
         boolean paused;
         boolean rejectCheckpoint;
         boolean failFrozenCapture;
+        CompletableFuture<Void> drain = CompletableFuture.completedFuture(null);
+        final CompletableFuture<Void> columnStaged = new CompletableFuture<>();
         CompoundTag player;
         boolean boundary;
         boolean early;
@@ -541,7 +598,7 @@ class PresyncSenderTest {
         public CompletableFuture<Void> pauseUploads() {
             assertTrue(frozen);
             paused = true;
-            return CompletableFuture.completedFuture(null);
+            return drain;
         }
         public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
             if (center != null) return center.request(frame);
@@ -560,7 +617,10 @@ class PresyncSenderTest {
                     assertEquals(imsng.player_to_player.util.Sha256.hex(drafts.get(key)),
                             frame.json().get("basis").getAsString());
                     reject = ++references == 1;
-                } else checkpoints.put(key, frame.binary());
+                } else {
+                    checkpoints.put(key, frame.binary());
+                    if ("chunk".equals(kind)) columnStaged.complete(null);
+                }
             }
             JsonObject ack = new JsonObject();
             ack.addProperty("accepted", !reject);

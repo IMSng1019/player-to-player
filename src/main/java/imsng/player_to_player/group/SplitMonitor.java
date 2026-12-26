@@ -825,7 +825,11 @@ public final class SplitMonitor {
 
     private static void finishSplit(SplitOperation operation, boolean committed, boolean resetCandidates) {
         if (operation.drainStarted) operation.claims.cancelSplitDrain();
-        if (operation.ownsTickFreeze && !GroupRuntime.isExitDraining()) GroupRuntime.setTickFrozen(false);
+        if (operation.ownsTickFreeze && !GroupRuntime.isExitDraining()) {
+            // 先标记原因，再由统一解冻点记录完整时长。回滚、停服与成功交接不能混合统计。
+            GroupRuntime.markFreezeStage(committed ? "split_commit" : "split_rollback");
+            GroupRuntime.setTickFrozen(false);
+        }
         activeSplit = null;
         if (operation.sourceReloadConfirmed && resetCandidates && !GroupRuntime.isExitDraining()) {
             pendingSourceResume = operation;
