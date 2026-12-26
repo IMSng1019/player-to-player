@@ -41,6 +41,14 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	// 仅在显式的 Worker 冒烟中生成合成模组。测试不自动安装、下载或修改现场整合包。
+	if (providers.gradleProperty('p2pSyntheticMods').isPresent()) {
+		if (!providers.gradleProperty('p2pWorkerSmoke').isPresent() &&
+				!providers.gradleProperty('p2pWorkerProductionEnvironment').isPresent()) {
+			throw new GradleException('合成模组测试需要同时启用 Worker 冒烟。')
+		}
+		systemProperty 'p2p.worker.syntheticMods', providers.gradleProperty('p2pSyntheticMods').get()
+	}
 	// 仅读取显式指定的临时世界 region 目录，未指定时回放使用合成区块。
 	if (providers.gradleProperty('p2pMergeReplay').isPresent()) {
 		systemProperty 'p2p.merge.replay', file(providers.gradleProperty('p2pMergeReplay').get()).absolutePath

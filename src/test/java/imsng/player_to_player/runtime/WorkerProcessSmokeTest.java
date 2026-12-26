@@ -100,6 +100,8 @@ class WorkerProcessSmokeTest {
         prepareProductionEnvironment(environment);
         Files.writeString(environment.resolve("config/worker-fixture.txt"), "authority-config-17", StandardCharsets.UTF_8);
         createServerOnlyFixture(environment.resolve("mods/worker-fixture.jar"));
+        var synthetic = SyntheticModPack.requested();
+        synthetic.generate(temporary, environment);
         Path folder = temporary.resolve("world-session");
         Files.createDirectories(folder);
         NodeContext context = NodeContext.get();
@@ -115,7 +117,7 @@ class WorkerProcessSmokeTest {
         AtomicInteger claims = new AtomicInteger();
         var returnTickets = new java.util.concurrent.atomic.AtomicBoolean();
         var attempted = new CompletableFuture<JsonObject>();
-        MetadataSnapshot metadata = metadataFixture();
+        MetadataSnapshot metadata = metadataFixture(synthetic);
         MetadataLineage lineage = MetadataLineage.require(metadata.data());
         byte[] metadataBytes = MetadataWire.encode(MetadataWire.snapshotToTag(metadata));
         AtomicInteger metadataAcks = new AtomicInteger();
@@ -266,6 +268,7 @@ class WorkerProcessSmokeTest {
                 assertEquals("initial-data", Files.readString(environment.resolve(customPath)));
             }
             assertTrue(WorkerProcess.isManagedWorld());
+            synthetic.verify(WorkerProcess.currentDirectory());
             assertTrue(metadataAcks.get() > 0, "子服启动后必须应用快照并完成元数据版本确认");
             assertEquals(metadata.version(), WorkerProcess.metadataVersion());
             assertEquals(metadata.term(), WorkerProcess.metadataTerm());
@@ -474,6 +477,10 @@ class WorkerProcessSmokeTest {
 
     /** 不借用本机真实世界：fixture包含1.20.4三维度原版生成器与字段类型。 */
     static MetadataSnapshot metadataFixture() throws Exception {
+        return metadataFixture(new SyntheticModPack(0));
+    }
+
+    private static MetadataSnapshot metadataFixture(SyntheticModPack synthetic) throws Exception {
         var data = net.minecraft.nbt.TagParser.parseTag("""
                 {DataVersion:3700,version:19133,Version:{Id:3700,Name:"1.20.4",Snapshot:0b,Series:"main"},
                  LevelName:"metadata-smoke",GameType:0,Difficulty:2b,hardcore:0b,allowCommands:1b,
@@ -511,6 +518,7 @@ class WorkerProcessSmokeTest {
                 enabled.subList(2, enabled.size()).sort(java.util.Comparator.comparing(net.minecraft.nbt.Tag::getAsString));
             }
         }
+        synthetic.addBuiltinPacks(data.getCompound("DataPacks").getList("Enabled", 8));
         new MetadataLineage(UUID.randomUUID(), UUID.randomUUID()).putInto(data);
         var root = new net.minecraft.nbt.CompoundTag(); root.put("Data", data);
         return new MetadataSnapshot(imsng.player_to_player.world.WorldIdentity.ofLevelData(root).orElseThrow(), 4, 2, data);
