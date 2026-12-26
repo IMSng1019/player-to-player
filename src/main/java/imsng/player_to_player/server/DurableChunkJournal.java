@@ -782,6 +782,7 @@ public final class DurableChunkJournal implements AutoCloseable {
                             + offset + " length=" + length);
                 }
                 if (fileSize - offset - Integer.BYTES < length) {
+                    verifyTornFrame(channel, offset + Integer.BYTES, fileSize, length);
                     incompleteTail = true;
                     break;
                 }
@@ -803,6 +804,10 @@ public final class DurableChunkJournal implements AutoCloseable {
             truncateAt = Math.min(truncateAt, orphanStart);
         }
         if (truncateAt < fileSize) {
+            // 首次封段之前必有至少一条已确认记录。如果连一条都读不出，既可能是目录头
+            // 损坏，也可能只还原了部分文件。禁止清零原文件或继续清理现场。
+            if (truncateAt == 0 && ChunkJournalCatalog.hasCompactionFiles(wal))
+                throw new IOException("已有区块日志段，但无法确认活动日志的有效前缀");
             try (FileChannel channel = FileChannel.open(wal, StandardOpenOption.WRITE)) {
                 channel.truncate(truncateAt);
                 channel.force(true);
@@ -810,7 +815,45 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
-    /** 返回 false 表示损坏记录，调用者会截断到上一条完整记录。 */
+    /**
+     * 外层长度位于 CRC 保护范围之外。单凭该长度超过剩余文件大小，不能认定最后一次
+     * 追加中断。先与实际能读到的帧头逐项核对，尤其是内层载荷长度。两者相矛盾时
+     * 必须保留整份文件，防止删掉这一条和后面已经确认的记录。
+     */
+    private static void verifyTornFrame(FileChannel file, long bodyStart, long fileSize, int length)
+            throws IOException {
+        int available = (int) Math.min(fileSize - bodyStart, TYPED_RECORD_HEADER_BYTES - DIGEST_BYTES);
+        int minimum = TYPED_RECORD_HEADER_BYTES - 1 + Integer.BYTES;
+        if (length <= minimum) throw new IOException("WAL 尾帧长度小于最小帧长");
+        if (available == 0) return;
+        var header = ByteBuffer.allocate(available);
+        readFully(file, header, bodyStart);
+        header.flip();
+        for (int i = 0; i < Integer.BYTES; i++) {
+            if (!header.hasRemaining()) return;
+            if (header.get() != (byte) (MAGIC >>> (24 - 8 * i)))
+                throw new IOException("WAL 尾帧标识损坏，拒绝截断");
+        }
+        if (!header.hasRemaining()) return;
+        int version = Byte.toUnsignedInt(header.get());
+        int headerBytes;
+        if (version == FORMAT_VERSION) headerBytes = TYPED_RECORD_HEADER_BYTES - 1;
+        else if (version == TYPED_FORMAT_VERSION) {
+            headerBytes = TYPED_RECORD_HEADER_BYTES;
+            if (header.hasRemaining()) {
+                int type = Byte.toUnsignedInt(header.get());
+                if (type < RECORD_BATCH || type > RECORD_PLAYERS_APPLIED)
+                    throw new IOException("WAL 尾帧类型无效，拒绝截断");
+            }
+        } else throw new IOException("WAL 尾帧版本不支持，拒绝截断");
+        int sizeOffset = headerBytes - DIGEST_BYTES - Integer.BYTES;
+        if (available < sizeOffset + Integer.BYTES) return;
+        int payloadLength = header.getInt(sizeOffset);
+        if (payloadLength <= 0 || (long) headerBytes + payloadLength + Integer.BYTES != length)
+            throw new IOException("WAL 内外长度不一致，拒绝截断");
+    }
+
+    /** 返回 false 表示完整记录损坏，调用者必须拒绝启动，不允许自动截断。 */
     private boolean decodeRecord(
             byte[] body,
             long recordOffset,

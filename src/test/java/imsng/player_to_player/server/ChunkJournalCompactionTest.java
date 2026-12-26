@@ -132,6 +132,110 @@ class ChunkJournalCompactionTest {
     }
 
     @Test
+    void damagedCatalogMagicIsNeverMistakenForAnIncompleteLegacyFrame() throws Exception {
+        try (var wal = new DurableChunkJournal(root)) {
+            wal.append(owner, version(1));
+            assertTrue(wal.compact(1));
+            wal.append(owner, version(2));
+        }
+        Path active = root.resolve("chunks.wal");
+        Path pending = root.resolve("chunks.wal.next");
+        byte[] complete = Files.readAllBytes(active);
+        // 第一字节损坏会把 PTCG 变成约 5 MiB 的合法旧帧长度，旧的尾部恢复会把文件清零。
+        byte[] damaged = complete.clone();
+        damaged[0] = 0;
+        Files.write(active, damaged);
+        Files.write(pending, complete);
+        assertThrows(IllegalStateException.class, () -> new DurableChunkJournal(root));
+        assertArrayEquals(damaged, Files.readAllBytes(active));
+        assertArrayEquals(complete, Files.readAllBytes(pending));
+        Files.write(active, complete);
+        try (var reopened = new DurableChunkJournal(root)) {
+            assertEquals(2, reopened.latest(key).orElseThrow().version());
+        }
+    }
+
+    @Test
+    void sealedSegmentAndUnrecognizableShortPrefixCannotBeTruncatedToZero() throws Exception {
+        try (var wal = new DurableChunkJournal(root)) {
+            wal.append(owner, version(1));
+            assertTrue(wal.compact(1));
+        }
+        Path active = root.resolve("chunks.wal");
+        byte[] damaged = {0, 0, 1, 0, 0x50, 0x54};
+        Files.write(active, damaged);
+        assertThrows(IllegalStateException.class, () -> new DurableChunkJournal(root));
+        assertArrayEquals(damaged, Files.readAllBytes(active));
+    }
+
+    @Test
+    void inflatedRecordLengthMustNotDeleteAnAcknowledgedBatchOrItsSuccessors() throws Exception {
+        Path active = root.resolve("chunks.wal");
+        int offset;
+        try (var wal = new DurableChunkJournal(root)) {
+            wal.append(owner, version(1));
+            offset = (int) Files.size(active);
+            wal.append(owner, version(2));
+            wal.append(owner, version(3));
+        }
+        byte[] valid = Files.readAllBytes(active);
+        var damaged = valid.clone();
+        java.nio.ByteBuffer.wrap(damaged).putInt(offset, valid.length + 1024);
+        Files.write(active, damaged);
+        assertThrows(IllegalStateException.class, () -> new DurableChunkJournal(root));
+        assertArrayEquals(damaged, Files.readAllBytes(active));
+        Files.write(active, valid);
+        try (var reopened = new DurableChunkJournal(root)) {
+            assertEquals(3, reopened.latest(key).orElseThrow().version());
+        }
+    }
+
+    @Test
+    void genuineTornHeaderAndPayloadCanBeRemovedForBothFrameFormats() throws Exception {
+        // 同时覆盖第一种普通批次和带类型的退出帧。每次从全新的尾片启动，必须只回收未提交部分。
+        for (boolean typed : List.of(false, true)) {
+            Path folder = root.resolve(typed ? "exit" : "batch");
+            Path active = folder.resolve("chunks.wal");
+            byte[] prefix;
+            try (var wal = new DurableChunkJournal(folder)) {
+                wal.append(owner, version(1));
+                assertTrue(wal.compact(1));
+                prefix = Files.readAllBytes(active);
+                if (typed) wal.appendExitCommit(payload());
+                else wal.append(owner, version(2));
+            }
+            byte[] valid = Files.readAllBytes(active);
+            int firstLength = java.nio.ByteBuffer.wrap(valid).getInt(prefix.length);
+            for (int cut : List.of(1, 3, 4, 5, 8, 9, 10, 33, 37, 38, 70, firstLength + 3)) {
+                Files.write(active, java.util.Arrays.copyOf(valid, prefix.length + cut));
+                try (var wal = new DurableChunkJournal(folder)) {
+                    assertEquals(1, wal.latest(key).orElseThrow().version());
+                    assertArrayEquals(prefix, Files.readAllBytes(active));
+                }
+            }
+        }
+    }
+
+    @Test
+    void interruptedFirstSealWithValidLegacyPrefixCanStillRecoverATornAppend() throws Exception {
+        Path active = root.resolve("chunks.wal");
+        try (var wal = new DurableChunkJournal(root)) {
+            wal.append(owner, version(1));
+        }
+        byte[] complete = Files.readAllBytes(active);
+        // 首次生成新段但未发布时，旧的 chunks.wal 仍是唯一有效来源。
+        Path orphan = root.resolve("chunks-" + UUID.randomUUID() + ".segment");
+        Files.write(orphan, new byte[]{1});
+        Files.write(root.resolve("chunks.wal.next"), new byte[]{2});
+        Files.write(active, java.util.Arrays.copyOf(complete, 90), StandardOpenOption.APPEND);
+        try (var reopened = new DurableChunkJournal(root)) {
+            assertEquals(1, reopened.latest(key).orElseThrow().version());
+            assertArrayEquals(complete, Files.readAllBytes(active));
+            assertFalse(Files.exists(orphan));
+        }
+    }
+
+    @Test
     void damagedOrMissingSegmentRefusesRecoveryWithoutTruncatingTheAcknowledgedTail() throws Exception {
         try (var wal = new DurableChunkJournal(root)) {
             wal.append(owner, version(2));

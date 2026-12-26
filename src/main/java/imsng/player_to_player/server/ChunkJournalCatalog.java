@@ -30,13 +30,19 @@ record ChunkJournalCatalog(List<ChunkJournalSegment> segments, long epoch, int h
     private static final HexFormat HEX = HexFormat.of();
     static final ChunkJournalCatalog EMPTY = new ChunkJournalCatalog(List.of(), 0, 0);
 
+    /** 还存在段文件或待发布清单时，不允许把无法识别的原文件当成全新世界。 */
+    static boolean hasCompactionFiles(Path wal) throws IOException {
+        if (!Files.notExists(wal.resolveSibling("chunks.wal.next"), LinkOption.NOFOLLOW_LINKS)) return true;
+        try (var files = Files.newDirectoryStream(wal.getParent(), "chunks-*.segment")) {
+            return files.iterator().hasNext();
+        }
+    }
+
     static ChunkJournalCatalog recover(Path wal) throws IOException {
         if (Files.isSymbolicLink(wal)) throw new IOException("拒绝打开链接日志");
         if (Files.notExists(wal) || Files.size(wal) < 4) {
             // 没有清单就无法判明段文件属于哪个已提交版本，更不能当作全新世界。
-            try (var files = Files.newDirectoryStream(wal.getParent(), "chunks-*.segment")) {
-                if (files.iterator().hasNext()) throw new IOException("缺少区块日志段目录，不允许跳过已有数据");
-            }
+            if (hasCompactionFiles(wal)) throw new IOException("缺少区块日志段目录，不允许跳过已有数据");
             return EMPTY;
         }
         try (var file = FileChannel.open(wal, StandardOpenOption.READ)) {
