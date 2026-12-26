@@ -39,6 +39,8 @@ public final class P2PBootstrap {
 
     /** 模组主入口（ModInitializer.onInitialize）调用，双端均执行。 */
     public static void onCommonInit() {
+        // 计算进程和无人接管的中心均会持有模组区块状态，必须在角色分流前登记清理。
+        ServerLifecycleEvents.SERVER_STOPPED.register(imsng.player_to_player.group.ChunkDataRegistry::stopped);
         if (imsng.player_to_player.runtime.WorkerBootstrap.initializeIfWorker()) return;
         FabricLoader loader = FabricLoader.getInstance();
         EnvType envType = loader.getEnvironmentType();

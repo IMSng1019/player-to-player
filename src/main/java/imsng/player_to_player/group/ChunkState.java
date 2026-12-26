@@ -163,6 +163,7 @@ public final class ChunkState {
         if (!events.isEmpty()) state.put(EVENTS, events);
         ChunkTickets.capture(level, pos, state);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
+        ChunkDataRegistry.INSTANCE.save(level, pos, state);
         terrain.put(KEY, state);
         if (GroupRuntime.isManagedLevel(level)) ChunkTimestamps.shift(terrain, MetadataClient.centerTimeOffset());
         return terrain;
@@ -245,6 +246,7 @@ public final class ChunkState {
         if (!terrain.contains(KEY)) return;
         CompoundTag state = terrain.getCompound(KEY);
         if (state.getInt("version") != 1) throw new IllegalArgumentException("未知区块附属状态版本");
+        ChunkDataRegistry.validate(state);
         ChunkTickets.read(pos, state);
         if (state.contains(ENTITIES)) {
             CompoundTag column = state.getCompound(ENTITIES);
@@ -335,6 +337,7 @@ public final class ChunkState {
         events.removeIf(event -> inside(pos, event.pos()));
         events.addAll(pending);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.install(level, pos, state);
+        ChunkDataRegistry.INSTANCE.load(level, pos, state);
         terrain.ifPresent(tag -> tag.remove(KEY));
     }
 
@@ -354,6 +357,7 @@ public final class ChunkState {
     }
 
     public static void forget(ServerLevel level, long key) {
+        ChunkDataRegistry.INSTANCE.forget(level, key);
         entityCache(level).player_to_player$forget(key);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.forget(level, key);
     }

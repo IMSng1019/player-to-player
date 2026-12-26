@@ -582,7 +582,8 @@ class SplitMonitorProcessSmokeTest {
         Files.createDirectories(source.getParent());
         Files.writeString(source, """
                 package splitfixture;
-                public final class SplitProbe implements net.fabricmc.api.ModInitializer {
+                public final class SplitProbe implements net.fabricmc.api.ModInitializer,
+                        imsng.player_to_player.api.ChunkDataAdapter {
                     /* IMPOSTER_PROBE */
                     /* DIRECTION_PROBE */
                     /* RESPAWN_PROBE */
@@ -602,7 +603,30 @@ class SplitMonitorProcessSmokeTest {
                     private static final net.minecraft.core.BlockPos JOB =
                             new net.minecraft.core.BlockPos(INITIAL_X * 16 + 3, 140, INITIAL_Z * 16 + 3);
                     private boolean seeded;
+                    // 仅保存在测试模组内存的机器状态，第二个 JVM 只能通过区块交接恢复。
+                    private int energy;
+                    private boolean machine(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.ChunkPos pos) {
+                        if (!level.getServer().isSameThread()) throw new IllegalStateException("模组数据回调不在主线程");
+                        return level == level.getServer().overworld() && pos.x == INITIAL_X && pos.z == INITIAL_Z;
+                    }
+                    public java.util.Optional<net.minecraft.nbt.CompoundTag> save(net.minecraft.server.level.ServerLevel level,
+                            net.minecraft.world.level.ChunkPos pos) {
+                        if (!machine(level, pos) || energy == 0) return java.util.Optional.empty();
+                        var tag = new net.minecraft.nbt.CompoundTag();
+                        tag.putInt("energy", energy);
+                        return java.util.Optional.of(tag);
+                    }
+                    public void load(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.ChunkPos pos,
+                            int version, java.util.Optional<net.minecraft.nbt.CompoundTag> tag) {
+                        if (!machine(level, pos)) return;
+                        if (tag.isPresent() && version != 3) throw new IllegalStateException("错误的模组数据版本");
+                        energy = tag.map(value -> value.getInt("energy")).orElse(0);
+                    }
+                    public void unload(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.ChunkPos pos) {
+                        if (machine(level, pos)) energy = 0;
+                    }
                     private void prepareTransfer(net.minecraft.server.level.ServerLevel level) {
+                        energy = 2718;
                         var cart = new net.minecraft.world.entity.vehicle.MinecartChest(level,
                                 JOB.getX() + 1.5, JOB.getY() + 1.0, JOB.getZ() + 0.5);
                         cart.setUUID(CART);
@@ -613,6 +637,7 @@ class SplitMonitorProcessSmokeTest {
                         seeded = true;
                     }
                     private void verifyTransfer(net.minecraft.server.level.ServerLevel level) {
+                        if (energy != 2718) throw new IllegalStateException("模组机器状态在交接时丢失 " + energy);
                         if (!(level.getEntity(CART) instanceof net.minecraft.world.entity.vehicle.MinecartChest cart)
                                 || !cart.getItem(0).is(net.minecraft.world.item.Items.DIAMOND)
                                 || cart.getItem(0).getCount() != 7)
@@ -635,6 +660,8 @@ class SplitMonitorProcessSmokeTest {
                     private final java.util.List<net.minecraft.server.level.ServerPlayer> probePlayers = new java.util.ArrayList<>();
                     private final java.util.List<io.netty.channel.embedded.EmbeddedChannel> probeChannels = new java.util.ArrayList<>();
                     public void onInitialize() {
+                        if (MOVE_HOST) imsng.player_to_player.api.ChunkDataAdapter.register(
+                                new net.minecraft.resources.ResourceLocation("p2p_split_probe", "machine"), 3, this);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(server -> {
                             if (installed && moved && !removed) {
                                 coverageBeforeTick = ordinaryFullCoverage(server);

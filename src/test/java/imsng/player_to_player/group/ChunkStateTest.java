@@ -21,6 +21,26 @@ class ChunkStateTest {
     }
 
     @Test
+    void malformedAdapterPayloadCannotEnterTheWorldJournal() {
+        var chunk = terrain(null, null);
+        var adapters = new CompoundTag();
+        var envelope = new CompoundTag();
+        envelope.putInt("version", 1);
+        envelope.put("data", new CompoundTag());
+        adapters.put("test:machines", envelope);
+        chunk.getCompound(ChunkState.KEY).put("adapters", adapters);
+        assertDoesNotThrow(() -> ChunkState.validate(pos, chunk));
+        envelope.putInt("version", 0);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, chunk));
+        envelope.putInt("version", 1);
+        envelope.putString("data", "broken");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, chunk));
+        envelope.put("data", new CompoundTag());
+        adapters.put("Bad Prefix", envelope.copy());
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, chunk));
+    }
+
+    @Test
     void delayedFullChunkKeepsItsOwnPendingDataWithoutConsumingOrSharingIt() {
         var source = new CompoundTag();
         source.put("block_entities", list(chest(-17, "未加载")));
