@@ -167,6 +167,13 @@ public final class GroupHost {
             JsonObject header = JsonUtil.parseObject(headerJson);
             String op = JsonUtil.getString(header, "op", "");
             switch (op) {
+                case "standby" -> {
+                    var standby = WorkerProcess.standby(WorkerProcess.connection());
+                    if (standby != null && standby.accept(UUID.fromString(peer), header, channel,
+                            HOST_SESSION_SLOTS::release)) {
+                        tunnelHandedOff = true;
+                    } else channel.abort();
+                }
                 case "tunnel_prepare" -> {
                     // 等待激活的长驻读取不能占接待池；名额仍随准备/隧道生命周期保留。
                     ThreadPools.startBlocking("tunnel-prepared", () ->

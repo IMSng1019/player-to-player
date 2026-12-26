@@ -248,7 +248,7 @@ public final class ChunkDataHandlers {
                         if (durable.isPresent() && terrain.getNow(Optional.empty()).orElse(null) == opt.get()) {
                             // 只有补读旧附属列时才创建一份新的地形对象。新 WAL 的压缩字节可直接发送。
                             out.addProperty("exists", true);
-                            conn.send(msg.reply(MessageType.CHUNK_DATA, out, durable.get().payload()));
+                            conn.send(replyFromJournal(msg, out, durable.get()));
                             return;
                         }
                         ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
@@ -262,6 +262,15 @@ public final class ChunkDataHandlers {
                         conn.send(error(msg, "serialize_failed", e.toString()));
                     }
                 }, ThreadPools.io());
+    }
+
+    /** 请求方不能用缓存跳过归属和存档校验。只有完整权威列命中时才省略二进制部分。 */
+    static ControlMessage replyFromJournal(ControlMessage request, JsonObject response, DurableChunkJournal.Entry entry) {
+        if (entry.sha256().equals(JsonUtil.getString(request.json(), "cachedSha256", ""))) {
+            response.addProperty("reuseSha256", entry.sha256());
+            return request.reply(MessageType.CHUNK_DATA, response, null);
+        }
+        return request.reply(MessageType.CHUNK_DATA, response, entry.payload());
     }
 
     // ------------------------------------------------------------ 数据上行

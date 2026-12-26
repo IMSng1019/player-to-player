@@ -110,6 +110,11 @@ public final class GlobalConfig {
     /** 当前组所有在线副端均有已确认的落点和玩家存档时，允许中心服在主端异常掉线后组织重连。 */
     public boolean automaticPrimaryRecovery = true;
 
+    /** 本机作为副端可用于已确认区块副本的内存上限。0 禁用本机接收。 */
+    public int standbyCacheMiB = 32;
+    /** 本机作为主端给选定副端发送只读预取流的速率，0 禁用本机发送。 */
+    public int standbyUploadKiBPerSecond = 256;
+
     /** 是否启用 Geekbench 非官方 API 查询单核算力（失败自动降级为本地跑分）。 */
     public boolean geekbenchLookupEnabled = true;
 
@@ -227,6 +232,9 @@ public final class GlobalConfig {
      * 在加载入口就 clamp 并告警，把问题暴露在配置层而不是网络层。
      */
     private void sanitize() {
+        standbyCacheMiB = Math.max(0, Math.min(256, standbyCacheMiB));
+        standbyUploadKiBPerSecond = standbyUploadKiBPerSecond <= 0
+                ? 0 : Math.max(64, Math.min(16_384, standbyUploadKiBPerSecond));
         primaryScoreMarginPercent = Math.max(0, Math.min(100, primaryScoreMarginPercent));
         chunkJournalSegmentMiB = Math.max(0, Math.min(4096, chunkJournalSegmentMiB));
         if (envFileChunkBytes < MIN_ENV_FILE_CHUNK_BYTES

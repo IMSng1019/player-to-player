@@ -36,6 +36,11 @@ public final class ComputeHandlers {
      * @param table 服务端算力表
      */
     public static void register(HandlerRegistry reg, ComputeTable table) {
+        register(reg, table, (peer, load) -> null);
+    }
+
+    public static void register(HandlerRegistry reg, ComputeTable table,
+                                java.util.function.BiFunction<UUID, RuntimeLoad, com.google.gson.JsonObject> standby) {
         reg.on(MessageType.COMPUTE_REPORT, (connection, message) -> {
             // 入站数据不可信：clientId 缺失或非法 UUID 一律丢弃并记日志，绝不抛异常打崩事件循环
             String rawClientId = JsonUtil.getString(message.json(), "clientId", null);
@@ -53,6 +58,8 @@ public final class ComputeHandlers {
             if (accepted && message.hasRid()) {
                 var ack = new com.google.gson.JsonObject();
                 ack.addProperty("accepted", true);
+                var plan = standby.apply(clientId, load);
+                if (plan != null) ack.add("standby", plan);
                 connection.send(message.reply(MessageType.COMPUTE_REPORT, ack, null));
             }
         });

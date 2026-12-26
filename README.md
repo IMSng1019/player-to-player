@@ -80,7 +80,7 @@
 客户端运行期角色：
 
 - **主客户端（PRIMARY）**：运行本组已加载区块的世界 tick，向服务端上传区块、玩家状态和日志，并向副客户端提供组世界连接。
-- **副客户端（SECONDARY）**：负责渲染和输入，保持热备状态，通过 P2P/中转隧道接入主客户端；合并或分离后可晋升为主客户端。
+- **副客户端（SECONDARY）** 负责渲染和输入，通过 P2P 或中转隧道接入主客户端。符合条件时预热计算进程，每组最多一名副端接收已确认的压缩区块副本。副本不执行世界 Tick，晋升后仍由中心逐列授权和校验。
 - **未定级（UNASSIGNED）**：尚未进入世界或正在切换角色。
 
 组客户端由一个主客户端和其副客户端组成。原版加载未知区块时，中心对目标格及四邻检查归属。旧地形在能够复用存档时跳过多余的生成邻区申请。真实冲突才会启动预连接，传输就绪后再次确认是否仍需要合并。满足分离条件时，优先让离组玩家单独重连。实际生成范围仍相连时，保留整组写回重载的退路。
@@ -110,6 +110,8 @@
   "minFreeMemoryBytes": 536870912,
   "primaryScoreMarginPercent": 15,
   "automaticPrimaryRecovery": true,
+  "standbyCacheMiB": 32,
+  "standbyUploadKiBPerSecond": 256,
   "workerPrewarmMinFreeBytes": 4294967296,
   "geekbenchLookupEnabled": true,
   "nonEnvironmentPaths": [],
@@ -137,6 +139,7 @@
 - `controlPort` / `relayPort`：控制面和中转面端口，均独立于 Minecraft 原版端口。客户端侧的这两个值只在收不到服务端端口同步时作为回退。
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
 - `automaticPrimaryRecovery` 默认开启。主端异常失联后，中心服在组成员、玩家文件和落点都能确认时组织接管，使用最近已确认的存档。未上传的修改可能丢失。见[自动接管条件与测试](docs/verification/2026-12-26-primary-recovery.md)。
+- `standbyCacheMiB` 是本机作为备用副端接收的区块缓存容量，默认 32 MiB，设为 0 关闭接收。`standbyUploadKiBPerSecond` 是作为主端给备用副端的发送限速，默认 256 KiB/s，设为 0 关闭发送。该链路可走中转，会消耗额外带宽，详见[只读备用副本](docs/verification/2026-12-26-primary-recovery.md#只读备用副本)。
 - `primaryScoreMarginPercent` 控制玩家加入在线组时主动换主需要的额外优势，默认 15%，设为 0 恢复原有决胜规则。现任未满足内存门槛时优先考虑能达标者。必须选出主端的合并、分离和正常退出不使用这个优势门槛。
 - 登录时采集可用物理内存，进入组世界后约每 5 秒刷新一次。计算服平均 Tick 超过 40 ms、控制往返超过 60 ms、待确认区块超过 16 个时按超额扣分，三项分别最多扣基础分的 30%、15%、10%。动态报告超过 20 秒视为失效。数据由客户端报告，仅用于调度和诊断。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。

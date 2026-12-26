@@ -11,7 +11,13 @@ import java.util.UUID;
  */
 public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
                           boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
-                          int replicaChunks, long replicaBytes) {
+                          int replicaChunks, long replicaBytes, boolean replication) {
+    public RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int direct, int relayed,
+                       boolean prewarmed, UUID groupId, boolean recoveryReady, boolean frozen,
+                       int replicaChunks, long replicaBytes) {
+        this(tickMicros, pendingChunks, rttMillis, direct, relayed, prewarmed, groupId,
+                recoveryReady, frozen, replicaChunks, replicaBytes, false);
+    }
     public RuntimeLoad {
         tickMicros = Math.max(-1, Math.min(10_000_000, tickMicros));
         pendingChunks = Math.max(0, Math.min(1_000_000, pendingChunks));
@@ -36,6 +42,7 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
         json.addProperty("frozen", frozen);
         json.addProperty("replicaChunks", replicaChunks);
         json.addProperty("replicaBytes", replicaBytes);
+        json.addProperty("replication", replication);
         return json;
     }
 
@@ -49,7 +56,8 @@ public record RuntimeLoad(int tickMicros, int pendingChunks, int rttMillis, int 
                 JsonUtil.getInt(json, "direct", 0), JsonUtil.getInt(json, "relayed", 0),
                 JsonUtil.getBoolean(json, "prewarmed", false), group,
                 JsonUtil.getBoolean(json, "recoveryReady", false), JsonUtil.getBoolean(json, "frozen", false),
-                JsonUtil.getInt(json, "replicaChunks", 0), JsonUtil.getLong(json, "replicaBytes", 0));
+                JsonUtil.getInt(json, "replicaChunks", 0), JsonUtil.getLong(json, "replicaBytes", 0),
+                JsonUtil.getBoolean(json, "replication", false));
     }
 
     /**

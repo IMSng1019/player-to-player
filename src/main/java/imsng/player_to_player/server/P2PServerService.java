@@ -204,7 +204,8 @@ public final class P2PServerService {
         MergeCheckpointStore checkpoints = new MergeCheckpointStore(durableJournal,
                 server.getWorldPath(LevelResource.PLAYER_DATA_DIR), chunkData);
         chunkData.materializeRecovered();
-        ComputeHandlers.register(control, computes);
+        var standby = new StandbyElection(config, groups, computes);
+        ComputeHandlers.register(control, computes, standby::plan);
         LogCollector.register(control, paths.logsDir());
         P2PBrokerHandlers.register(control, config);
         // 合并/分离协调器（Phase 3）：MERGE_REQUEST/PROGRESS + SPLIT_REQUEST
@@ -435,6 +436,7 @@ public final class P2PServerService {
                     }
                     players.remove(peerId);
                     computes.remove(peerId);
+                    standby.forget(peerId);
                 })) {
                     LOGGER.info("客户端 {} 的旧连接断开，新连接已接管，跳过全局状态清理", peerId);
                     return;

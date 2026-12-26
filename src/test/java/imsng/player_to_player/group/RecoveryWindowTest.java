@@ -48,6 +48,24 @@ class RecoveryWindowTest {
     }
 
     @Test
+    void standbyNeverCreatesClaimsOrDisplacesTheAnchorBudget() {
+        var pump = new RecoveryAnchorSampler();
+        var a = new ChunkKey("minecraft:overworld", 8, -3);
+        var b = new ChunkKey("minecraft:the_end", 8, -3);
+        var keys = List.of(a, b);
+        var east = new ChunkKey(a.dimension(), 9, -3);
+        var west = new ChunkKey(b.dimension(), 7, -3);
+        assertEquals(a, pump.next(1, keys, k -> true, true));
+        assertEquals(b, pump.next(5, keys, k -> true, true));
+        assertNull(pump.next(9, keys, k -> false, true));
+        assertNull(pump.next(13, keys, k -> true, false), "备用连接断开时不额外采集邻区");
+        assertEquals(east, pump.next(17, keys, east::equals, true));
+        assertNull(pump.next(21, keys, west::equals, true), "额外邻区采样每秒至多一格");
+        assertEquals(west, pump.next(37, keys, west::equals, true));
+        assertEquals(a, pump.next(81, keys, k -> true, true));
+    }
+
+    @Test
     void samplerBoundsMainThreadWorkDeduplicatesSharedAnchorsAndRotatesPlayers() {
         var pump = new RecoveryAnchorSampler();
         var a = new ChunkKey("minecraft:overworld", 0, 0);

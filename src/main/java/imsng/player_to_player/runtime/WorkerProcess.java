@@ -45,6 +45,7 @@ public final class WorkerProcess {
     private static volatile JsonObject permissions;
     private static volatile ControlConnection registeredRemote;
     private static volatile ControlConnection recoveryRemote;
+    private static volatile StandbyMirror standby;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
     private static final Object MEMBER_LOCK = new Object();
@@ -109,6 +110,8 @@ public final class WorkerProcess {
         synchronized (MEMBER_LOCK) {
             registeredRemote = remote;
             recoveryRemote = recover ? remote : null;
+            if (standby != null) standby.close();
+            standby = recover ? createMirror(remote) : null;
             permissions = null;
             members = Map.of();
             PlayerDirectory.SESSION.reset();
@@ -120,6 +123,8 @@ public final class WorkerProcess {
                 if (connection == remote && registeredRemote == remote) {
                     registeredRemote = null;
                     recoveryRemote = null;
+                    if (standby != null) standby.close();
+                    standby = null;
                     permissions = null;
                     members = Map.of();
                     PlayerDirectory.SESSION.reset();
@@ -151,6 +156,32 @@ public final class WorkerProcess {
             }
         });
     }
+    private static StandbyMirror createMirror(ControlConnection remote) {
+        var context = NodeContext.get();
+        var config = context.config();
+        return new StandbyMirror(context.clientId(), config.standbyCacheMiB * 1024L * 1024L,
+                config.standbyUploadKiBPerSecond * 1024L, peer -> new ReliableChannel(
+                imsng.player_to_player.p2p.P2PSessions.connect(remote, peer), "standby"),
+                peer -> {
+                    // 两端都复查中心下发的本组名单。退组、撤销当前进程或换服会使在途流失效。
+                    var permission = permissions;
+                    UUID group = context.groupId();
+                    if (remote != registeredRemote || !remote.isOpen() || group == null || permission == null
+                            || !group.toString().equals(JsonUtil.getString(permission, "groupId", ""))
+                            || !members.containsKey(peer)) return false;
+                    if (group.equals(context.clientId())) {
+                        return config.standbyUploadKiBPerSecond > 0 && isManagedWorld() && connection() == remote;
+                    }
+                    return group.equals(peer) && config.standbyCacheMiB > 0;
+                });
+    }
+
+    public static StandbyMirror standby(ControlConnection connection) {
+        synchronized (MEMBER_LOCK) {
+            return connection != null && registeredRemote == connection ? standby : null;
+        }
+    }
+
     private static boolean cachePermissions(ControlConnection expectedRemote, JsonObject json) {
         Map<UUID, GameProfile> next = new HashMap<>();
         if (json.has("members")) for (var value : json.getAsJsonArray("members")) {
@@ -504,7 +535,17 @@ public final class WorkerProcess {
                     ControlMessage nested = session.uploads.forCenter(message);
                     if (session.retired && nested.type() == MessageType.PLAYER_DATA_UPLOAD)
                         throw new IOException("已交接的子进程不能继续上传玩家");
-                    return session.remote.request(nested).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
+                    StandbyMirror mirror = standby(session.remote);
+                    var offered = mirror == null ? null : mirror.cache().offer(nested);
+                    return session.remote.request(nested).thenApply(reply -> {
+                        var effective = offered == null ? reply : offered.restore(reply);
+                        // 只旁路已确认的压缩区块，队列丢弃、撤销或不可用不改变权威应答。
+                        if (mirror != null && current == session && !session.retired && !session.closing)
+                            mirror.confirmed(nested, effective);
+                        var envelope = WorkerEnvelope.wrap("remote_reply", effective);
+                        if (mirror != null && mirror.sending()) envelope.json().addProperty("standby", true);
+                        return envelope;
+                    });
                 }
                 case "exit_metadata" -> {
                     ControlMessage nested = WorkerEnvelope.unwrap(message);

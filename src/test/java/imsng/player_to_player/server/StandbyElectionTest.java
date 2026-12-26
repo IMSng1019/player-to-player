@@ -1,0 +1,64 @@
+package imsng.player_to_player.server;
+
+import imsng.player_to_player.compute.ComputeScore;
+import imsng.player_to_player.compute.ComputeTable;
+import imsng.player_to_player.compute.RuntimeLoad;
+import imsng.player_to_player.config.GlobalConfig;
+import org.junit.jupiter.api.Test;
+
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class StandbyElectionTest {
+    private final GroupTable groups = new GroupTable();
+    private final ComputeTable computes = new ComputeTable();
+    private final GlobalConfig config = new GlobalConfig();
+    private final StandbyElection election = new StandbyElection(config, groups, computes);
+    private final UUID host = UUID.randomUUID(), fast = UUID.randomUUID(), slow = UUID.randomUUID();
+
+    private RuntimeLoad update(UUID member, UUID group, int score) {
+        RuntimeLoad stats = new RuntimeLoad(-1, 0, 25, 1, 0, true,
+                group, !member.equals(group), false, 0, 0, true);
+        computes.update(member, new ComputeScore("cpu", score, 0, "unknown", 2L << 30, 8L << 30), stats);
+        return stats;
+    }
+
+    @Test
+    void onlyOneMemberAndItsPrimaryObtainTheSameLiveRoute() {
+        groups.createGroup(host);
+        groups.addSecondary(host, fast);
+        groups.addSecondary(host, slow);
+        var a = update(fast, host, 1500);
+        var b = update(slow, host, 1000);
+        assertNull(election.plan(fast, a));
+        var plan = election.plan(host, update(host, host, 2000));
+        assertEquals(fast.toString(), plan.get("backup").getAsString());
+        assertEquals(plan, election.plan(fast, a));
+        assertNull(election.plan(slow, b));
+        assertNull(election.plan(UUID.randomUUID(), a));
+        // 更换组归属，即使进入原本同名组也必须重新得到中心许可。
+        groups.removeClient(fast);
+        groups.addSecondary(host, fast);
+        assertNull(election.plan(fast, a));
+        assertNotEquals(plan, election.plan(host, update(host, host, 2000)));
+        election.forget(fast);
+        assertNull(election.plan(fast, a));
+        config.automaticPrimaryRecovery = false;
+        assertNull(election.plan(host, update(host, host, 2000)));
+    }
+
+    @Test
+    void ineligibleOrStaleCandidateIsNeverSelectedByRelaxingMemory() {
+        groups.createGroup(host);
+        groups.addSecondary(host, fast);
+        update(fast, host, 1000);
+        config.minFreeMemoryBytes = 4L << 30;
+        assertNull(election.plan(host, update(host, host, 1500)));
+        config.minFreeMemoryBytes = 1;
+        assertNotNull(election.plan(host, update(host, host, 1500)));
+        update(fast, UUID.randomUUID(), 1000);
+        assertNull(election.plan(host, update(host, host, 1500)));
+        assertNull(election.plan(fast, update(fast, host, 1000)));
+    }
+}

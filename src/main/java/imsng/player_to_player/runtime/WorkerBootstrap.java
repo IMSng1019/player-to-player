@@ -40,6 +40,13 @@ public final class WorkerBootstrap {
     private static volatile boolean retired;
     private static CompletableFuture<ControlMessage> stopFuture;
     private static volatile boolean remoteConnected = true;
+    private static volatile long lastStandby;
+
+    /** 父进程只随正常 IPC 应答附带复制通道状态，不为后台采样单独发网络包。 */
+    public static boolean hasStandby() {
+        long last = lastStandby;
+        return last != 0 && System.nanoTime() - last < TimeUnit.SECONDS.toNanos(8);
+    }
     private static volatile UUID adoptedExit;
     private static Path bundlePath;
     private static final CountDownLatch RELEASE = new CountDownLatch(1);
@@ -549,7 +556,10 @@ public final class WorkerBootstrap {
             if (!isOpen()) return CompletableFuture.failedFuture(new IOException("中心控制通路已断开"));
             var envelope = WorkerEnvelope.wrap(shutdown == null ? "remote_request" : "exit_metadata", message);
             if (shutdown != null) envelope.json().addProperty("shutdownId", shutdown.toString());
-            return rpc.request(envelope).thenApply(WorkerEnvelope::unwrap);
+            return rpc.request(envelope).thenApply(reply -> {
+                lastStandby = JsonUtil.getBoolean(reply.json(), "standby", false) ? System.nanoTime() : 0;
+                return WorkerEnvelope.unwrap(reply);
+            });
         }
         @Override public SocketAddress remoteAddress() { return rpc.connection() == null ? null : rpc.connection().remoteAddress(); }
         @Override public UUID peerId() { return NodeContext.get().clientId(); }

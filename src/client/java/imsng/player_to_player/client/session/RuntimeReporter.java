@@ -47,11 +47,15 @@ final class RuntimeReporter {
                 var paths = P2PSessions.activePaths(connection);
                 var worker = WorkerProcess.connection() == connection ? WorkerProcess.sample() : null;
                 boolean secondary = role == ClientRole.SECONDARY;
+                var mirror = WorkerProcess.standby(connection);
+                boolean replication = mirror != null && (secondary ? context.config().standbyCacheMiB > 0
+                        : context.config().standbyUploadKiBPerSecond > 0);
                 var load = new RuntimeLoad(worker == null ? -1 : worker.tickMicros(),
                         worker == null ? 0 : worker.pendingChunks(), rttMillis, paths.direct(), paths.relayed(),
                         secondary && WorkerProcess.hasPrewarm(connection), group,
                         secondary && WorldSession.recoveryReady(connection, group),
-                        worker != null && worker.frozen(), 0, 0);
+                        worker != null && worker.frozen(), mirror == null ? 0 : mirror.size(),
+                        mirror == null ? 0 : mirror.bytes(), replication);
                 JsonObject json = score.toJson();
                 json.addProperty("clientId", player.toString());
                 json.add("load", load.toJson());
@@ -69,6 +73,13 @@ final class RuntimeReporter {
                                 rttMillis = rttMillis < 0 ? elapsed : (3 * rttMillis + elapsed) / 4;
                             } else rttMillis = -1;
                             pending.set(false);
+                            if (mirror != null && WorldSession.isCurrentConnection(connection)
+                                    && group.equals(context.groupId()) && role == context.clientRole()) {
+                                boolean assigned = replication && failure == null && reply != null
+                                        && reply.type() == MessageType.COMPUTE_REPORT
+                                        && reply.json().has("standby") && reply.json().get("standby").isJsonObject();
+                                mirror.plan(group, secondary, assigned ? reply.json().getAsJsonObject("standby") : null);
+                            }
                         });
             } catch (RuntimeException error) {
                 pending.set(false);
