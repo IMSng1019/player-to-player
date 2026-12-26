@@ -263,6 +263,17 @@ public final class GroupTable {
         }
     }
 
+    /**
+     * 在已完成的会话检查内提交一次依赖当前主任期的短事务。事务内不能重新进入区块注册表写锁，
+     * 防止与合并持有的锁序相反。排队期间同 UUID 重建的组也不得提交上一轮的修改。
+     */
+    public <T> T commitAsPrimary(BooleanSupplier authority, java.util.concurrent.Callable<T> action) throws Exception {
+        synchronized (lock) {
+            if (!authority.getAsBoolean()) throw new IllegalStateException("提交时主端任期已改变");
+            return action.call();
+        }
+    }
+
     /** 组成员快照（防御性拷贝）；组不存在返回空集。 */
     public Set<UUID> membersOf(UUID groupId) {
         synchronized (lock) {

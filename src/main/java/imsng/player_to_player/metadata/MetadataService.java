@@ -83,7 +83,12 @@ public final class MetadataService implements AutoCloseable {
         handlers.on(MessageType.METADATA_SNAPSHOT_REQUEST, (c, m) -> enqueue(c, m, () -> snapshot(c, m)));
         handlers.on(MessageType.METADATA_CATCHUP, (c, m) -> enqueue(c, m, () -> catchup(c, m)));
         handlers.on(MessageType.METADATA_ACK, (c, m) -> enqueue(c, m, () -> acknowledge(c, m)));
-        handlers.on(MessageType.METADATA_CHANGE, (c, m) -> enqueue(c, m, () -> change(c, m)));
+        handlers.on(MessageType.METADATA_CHANGE, (c, m) -> {
+            if ("global".equals(JsonUtil.getString(m.json(), "action", ""))) {
+                var authority = groups.primaryAuthority(c.peerId());
+                enqueue(c, m, () -> globalChange(c, m, authority));
+            } else enqueue(c, m, () -> change(c, m));
+        });
         handlers.on(MessageType.METADATA_EVENT, (c, m) -> enqueue(c, m, () -> event(c, m)));
     }
 
@@ -213,6 +218,28 @@ public final class MetadataService implements AutoCloseable {
         UUID group = groups.groupOf(client);
         if (group == null || !client.equals(groups.primaryOf(group))) throw new IllegalStateException("当前会话不是模拟组写入者");
         return group;
+    }
+
+    /** 模组文档与时钟、天气、命令共享耐久顺序。回执重放和冲突都不广播历史值。 */
+    private void globalChange(ControlConnection connection, ControlMessage request,
+                              java.util.function.BooleanSupplier authority) throws Exception {
+        checkWorld(request.json(), false);
+        UUID group = primaryGroup(connection);
+        UUID operation = UUID.fromString(JsonUtil.getString(request.json(), "operationId", ""));
+        var outcome = groups.commitAsPrimary(authority, () -> {
+            if (registry.isExitFrozen(group)) throw new IllegalStateException("旧组正在交还世界");
+            return GlobalTransactions.process(store, group, request, operation);
+        });
+        if (outcome.patch() != null) {
+            MetadataRuntime.setCommittedData(server, store.snapshot().data());
+            publish(outcome.patch());
+        }
+        var response = header(publishedSnapshot);
+        response.addProperty("status", outcome.result().status().name());
+        response.addProperty("channel", JsonUtil.getString(request.json(), "channel", ""));
+        response.addProperty("operationId", operation.toString());
+        connection.send(request.reply(MessageType.METADATA_CHANGE, response,
+                MetadataWire.encode(GlobalTransactions.encode(outcome.result().snapshot()))));
     }
 
     private void change(ControlConnection connection, ControlMessage request) throws Exception {

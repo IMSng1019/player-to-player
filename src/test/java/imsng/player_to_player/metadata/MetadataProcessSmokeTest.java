@@ -208,6 +208,25 @@ class MetadataProcessSmokeTest {
             a.command("gamerule doDaylightCycle false");
             a.command("time set 1000");
             waitUntil("两组初始昼夜一致", Duration.ofSeconds(20), () -> a.dayTime() == 1000 && b.dayTime() == 1000);
+            // 两个真实 worker 从版本 0 竞争一次余额转移，先后顺序不固定，但只能有一个成功。
+            UUID left = UUID.randomUUID(), right = UUID.randomUUID();
+            String firstWrite = globalOperation(a, left, 0, 43);
+            String secondWrite = globalOperation(b, right, 0, 75);
+            String outcomeA = globalResult(a, firstWrite);
+            String outcomeB = globalResult(b, secondWrite);
+            assertEquals(Set.of("COMMITTED", "CONFLICT"), Set.of(outcomeA, outcomeB));
+            boolean firstWon = outcomeA.equals("COMMITTED");
+            WorkerNode loser = firstWon ? b : a;
+            int balance = firstWon ? 43 : 75;
+            waitUntil("两个计算服都应用了同一份全局文档", Duration.ofSeconds(15),
+                    () -> globalBalance(a) == balance && globalBalance(b) == balance);
+            String duplicate = globalOperation(loser, firstWon ? left : right, 0, balance);
+            assertEquals("REPLAYED", globalResult(loser, duplicate));
+            String updated = globalOperation(loser, UUID.randomUUID(), 1, 61);
+            assertEquals("COMMITTED", globalResult(loser, updated));
+            waitUntil("输掉竞争的一方可以在最新版本提交新值", Duration.ofSeconds(15),
+                    () -> globalBalance(a) == 61 && globalBalance(b) == 61);
+            report.addProperty("modLedgerBalance", 61);
             waitUntil("两端首次强加载清单", Duration.ofSeconds(20), () -> a.ticketsReady && b.ticketsReady);
             center.getOutputStream().write("forceload query -1 -17\n".getBytes(StandardCharsets.UTF_8));
             center.getOutputStream().flush();
@@ -340,6 +359,31 @@ class MetadataProcessSmokeTest {
     }
 
     /** 从真实停服产生的档案验证离线修改，并复现同实例旧备份配上新日志的冲突。 */
+    private static String globalOperation(WorkerNode node, UUID operation, long revision, int balance) throws Exception {
+        var body = new JsonObject();
+        String id = UUID.randomUUID().toString();
+        body.addProperty("id", id);
+        body.addProperty("operation", operation.toString());
+        body.addProperty("revision", revision);
+        body.addProperty("balance", balance);
+        JsonUtil.writeFileAtomic(node.working.resolve("mod-ledger.json"), body);
+        return id;
+    }
+
+    private static String globalResult(WorkerNode node, String id) throws Exception {
+        Path response = node.working.resolve(id + ".result");
+        waitUntil("等待模组事务回执", Duration.ofSeconds(20),
+                () -> Files.isRegularFile(response));
+        return Files.readString(response);
+    }
+
+    private static int globalBalance(WorkerNode node) {
+        Path file = node.working.resolve("mod-value.json");
+        try {
+            return !Files.isRegularFile(file) ? -1 : JsonUtil.readFile(file, JsonObject.class).get("balance").getAsInt();
+        } catch (java.io.IOException pending) { return -1; }
+    }
+
     private void verifyRecoveryAfterStop(Path center) throws Exception {
         Path level = center.resolve("world/level.dat");
         byte[] backup = Files.readAllBytes(level);
@@ -852,12 +896,55 @@ class MetadataProcessSmokeTest {
                         }
                     }
 
+                    private final net.minecraft.resources.ResourceLocation ledger =
+                            new net.minecraft.resources.ResourceLocation("testmod", "balance");
+                    private String handled = "";
+                    private int reported = -1;
+
+                    private void ledgerTick(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
+                            throws Exception {
+                        if (!imsng.player_to_player.group.GroupRuntime.isManagedServer(server)
+                                || !imsng.player_to_player.group.GroupRuntime.canSimulate()
+                                || imsng.player_to_player.group.GroupRuntime.isExitDraining()) return;
+                        var snapshot = imsng.player_to_player.api.GlobalData.snapshot(server, ledger);
+                        if (snapshot.value().isPresent()) {
+                            int value = snapshot.value().orElseThrow().getInt("balance");
+                            if (value != reported) {
+                                var update = new com.google.gson.JsonObject();
+                                update.addProperty("balance", value);
+                                imsng.player_to_player.util.JsonUtil.writeFileAtomic(root.resolve("mod-value.json"), update);
+                                reported = value;
+                            }
+                        }
+                        var input = root.resolve("mod-ledger.json");
+                        if (!java.nio.file.Files.isRegularFile(input)) return;
+                        var req = imsng.player_to_player.util.JsonUtil.readFile(input, com.google.gson.JsonObject.class);
+                        String key = req.get("id").getAsString();
+                        if (handled.equals(key)) return;
+                        handled = key;
+                        var value = new net.minecraft.nbt.CompoundTag();
+                        value.putInt("balance", req.get("balance").getAsInt());
+                        imsng.player_to_player.api.GlobalData.compareAndSet(server, ledger,
+                                req.get("revision").getAsLong(), java.util.UUID.fromString(req.get("operation").getAsString()),
+                                java.util.Optional.of(value)).whenComplete((receipt, failure) -> {
+                            try {
+                                var temp = root.resolve(key + ".pending");
+                                java.nio.file.Files.writeString(temp,
+                                        failure == null ? receipt.status().name() : failure.toString());
+                                java.nio.file.Files.move(temp, root.resolve(key + ".result"));
+                            } catch (Exception e) { throw new IllegalStateException(e); }
+                        });
+                    }
+
                     public void onInitialize() {
+                        imsng.player_to_player.api.GlobalData.register(ledger, 1, (group, before, after) ->
+                                after.isPresent() && after.get().getInt("balance") >= 0);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(this::loginColumn);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                             try {
                                 var root = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                                 splitCheckpointProbe(root);
+                                ledgerTick(server, root);
                                 if (java.nio.file.Files.exists(root.resolve("dead-player"))
                                         && !java.nio.file.Files.exists(root.resolve("dead-ready"))) {
                                     var context = imsng.player_to_player.core.NodeContext.get();
