@@ -151,8 +151,12 @@ public final class ChunkState {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程捕获状态");
         CompoundTag state = columns(captureEntities(level, pos), capturePoi(level, pos));
         var events = new ListTag();
+        var order = new ArrayList<Integer>();
+        int ordinal = 0;
         for (BlockEventData event : ((LevelStateAccess) level).player_to_player$blockEvents()) {
+            int rank = ordinal++;
             if (!inside(pos, event.pos())) continue;
+            order.add(rank);
             CompoundTag encoded = new CompoundTag();
             encoded.putLong("pos", event.pos().asLong());
             encoded.putString("block", BuiltInRegistries.BLOCK.getKey(event.block()).toString());
@@ -161,6 +165,7 @@ public final class ChunkState {
             events.add(encoded);
         }
         if (!events.isEmpty()) state.put(EVENTS, events);
+        RedstoneOrder.attach(level, terrain, state, order.stream().mapToInt(Integer::intValue).toArray());
         ChunkTickets.capture(level, pos, state);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
         ChunkDataRegistry.INSTANCE.save(level, pos, state);
@@ -247,6 +252,7 @@ public final class ChunkState {
         CompoundTag state = terrain.getCompound(KEY);
         if (state.getInt("version") != 1) throw new IllegalArgumentException("未知区块附属状态版本");
         ChunkDataRegistry.validate(state);
+        RedstoneOrder.validate(pos, terrain, state);
         ChunkTickets.read(pos, state);
         if (state.contains(ENTITIES)) {
             CompoundTag column = state.getCompound(ENTITIES);
@@ -335,7 +341,7 @@ public final class ChunkState {
                 terrain.map(tag -> tag.getLong("LastUpdate")).orElse(0L));
         var events = ((LevelStateAccess) level).player_to_player$blockEvents();
         events.removeIf(event -> inside(pos, event.pos()));
-        events.addAll(pending);
+        RedstoneOrder.install(level, terrain.orElse(null), state, events, pending);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.install(level, pos, state);
         ChunkDataRegistry.INSTANCE.load(level, pos, state);
         terrain.ifPresent(tag -> tag.remove(KEY));

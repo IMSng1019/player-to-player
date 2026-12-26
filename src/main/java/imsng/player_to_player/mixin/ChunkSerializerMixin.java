@@ -4,6 +4,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RedstoneOrder;
+import net.minecraft.world.entity.ai.village.poi.PoiManager;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import imsng.player_to_player.server.IdleSimulation;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
@@ -44,6 +49,17 @@ public abstract class ChunkSerializerMixin {
         if (chunk instanceof LevelChunk full && full.getLevel() == level) {
             var processor = ((LevelChunkAccess) full).player_to_player$postLoad();
             if (processor != null) ChunkState.restorePostLoad(processor, result.getReturnValue());
+            if (GroupRuntime.isManagedLevel(level) || IdleSimulation.owns(level))
+                RedstoneOrder.serialize(full, result.getReturnValue());
         }
+    }
+
+    /** 原版 read 对已有 FULL 区块返回包装器，计划刻必须跟随其中真实的 LevelChunk。 */
+    @Inject(method = "read", at = @At("RETURN"))
+    private static void player_to_player$loadOrder(ServerLevel level, PoiManager poi, ChunkPos pos,
+                                                  CompoundTag tag, CallbackInfoReturnable<ProtoChunk> result) {
+        if ((GroupRuntime.isManagedLevel(level) || IdleSimulation.owns(level))
+                && result.getReturnValue() instanceof ImposterProtoChunk wrapper)
+            RedstoneOrder.decoded(wrapper.getWrapped(), tag);
     }
 }

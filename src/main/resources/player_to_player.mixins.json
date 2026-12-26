@@ -11,6 +11,8 @@
 		"ChunkStorageMixin",
 		"ChunkSerializerMixin",
 		"LevelChunkAccess",
+		"LevelChunkTicksMixin",
+		"LevelClockAccess",
 		"DistanceManagerAccess",
 		"TicketAccess",
 		"TicketClockAccess",

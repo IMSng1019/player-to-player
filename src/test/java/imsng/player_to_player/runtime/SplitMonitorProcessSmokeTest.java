@@ -486,6 +486,8 @@ class SplitMonitorProcessSmokeTest {
                     assertEquals(reloadSource.get() ? side * side : 0, loadCounts[1][0], "源组重载不应重新扩展世代外圈");
                     assertEquals(side * side, loadCounts[2][0], "新组重载不应重新扩展世代外圈");
                     request.addProperty("followerLoadedWithoutClaimConflict", true);
+                    request.addProperty("redstoneOrder", Files.readString(followerReady.resolveSibling("redstone-order.txt")));
+                    request.addProperty("crossChunkStickyPiston", true);
                     request.addProperty("retainedClaims", retainedClaims.size());
                     request.addProperty("followerClaims", registry.claimsOf(member).size());
                 }
@@ -625,7 +627,99 @@ class SplitMonitorProcessSmokeTest {
                     public void unload(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.ChunkPos pos) {
                         if (machine(level, pos)) energy = 0;
                     }
+                    private int machineTicks;
+                    private final net.minecraft.core.BlockPos start =
+                            new net.minecraft.core.BlockPos(INITIAL_X * 16 + 13, 178, INITIAL_Z * 16 + 8);
+                    private void prepareMechanism(net.minecraft.server.level.ServerLevel level) {
+                        var facing = net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING;
+                        var repeater = net.minecraft.world.level.block.Blocks.REPEATER.defaultBlockState()
+                                .setValue(facing, net.minecraft.core.Direction.WEST);
+                        var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+                        for (int i = 0; i <= 6; ++i) {
+                            level.setBlockAndUpdate(start.east(i).below(), stone);
+                            level.setBlockAndUpdate(start.east(i), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+                        }
+                        level.setBlockAndUpdate(start.east(), repeater);
+                        level.setBlockAndUpdate(start.east(2), repeater);
+                        level.setBlockAndUpdate(start.east(3), net.minecraft.world.level.block.Blocks.STICKY_PISTON
+                                .defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,
+                                        net.minecraft.core.Direction.EAST));
+                        level.setBlockAndUpdate(start.east(4), stone);
+
+                        // 在另外一行交错放入 A、B、A 三个同刻同优先级的计划任务。
+                        for (int i : new int[]{2, 3, 1}) {
+                            var p = start.east(i).south(3);
+                            level.setBlockAndUpdate(p.below(), stone);
+                            level.setBlockAndUpdate(p, repeater);
+                            level.getBlockTicks().schedule(new net.minecraft.world.ticks.ScheduledTick<>(
+                                    net.minecraft.world.level.block.Blocks.REPEATER, p, level.getGameTime() + 6000,
+                                    net.minecraft.world.ticks.TickPriority.HIGH, level.nextSubTickCount()));
+                        }
+                        for (int i : new int[]{3, 1}) {
+                            level.getFluidTicks().schedule(new net.minecraft.world.ticks.ScheduledTick<>(
+                                    net.minecraft.world.level.material.Fluids.WATER, start.east(i).south(4),
+                                    level.getGameTime() + 6000, net.minecraft.world.ticks.TickPriority.NORMAL,
+                                    level.nextSubTickCount()));
+                        }
+                    }
+                    private boolean verifyMechanism(net.minecraft.server.level.ServerLevel level, java.nio.file.Path directory)
+                            throws java.io.IOException {
+                        if (machineTicks == 0) {
+                            var times = new java.util.ArrayList<Long>();
+                            var ranks = new java.util.ArrayList<Long>();
+                            // 复制还原后的任务，在独立的原版 LevelTicks 上驱动到到期时刻。
+                            // 不修改真实存档的计时，也不会在原世界重复执行这三条任务。
+                            var scheduler = new net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.block.Block>(
+                                    key -> true, () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+                            var fluids = new net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid>(
+                                    key -> true, () -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+                            for (int i : new int[]{1, 0}) {
+                                var column = new net.minecraft.world.level.ChunkPos(INITIAL_X + i, INITIAL_Z);
+                                scheduler.addContainer(column, new net.minecraft.world.ticks.LevelChunkTicks<>());
+                                fluids.addContainer(column, new net.minecraft.world.ticks.LevelChunkTicks<>());
+                            }
+                            for (int i : new int[]{2,3,1}) {
+                                var p = start.east(i).south(3);
+                                var loaded = level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4);
+                                if (loaded == null) return false;
+                                var ticks = (net.minecraft.world.ticks.LevelChunkTicks<net.minecraft.world.level.block.Block>)loaded.getBlockTicks();
+                                var found = ticks.getAll().filter(t -> t.pos().equals(p)).findFirst().orElseThrow();
+                                times.add(found.triggerTick());
+                                ranks.add(found.subTickOrder());
+                                scheduler.schedule(found);
+                                if (i != 2) {
+                                    var water = (net.minecraft.world.ticks.LevelChunkTicks<net.minecraft.world.level.material.Fluid>)
+                                            loaded.getFluidTicks();
+                                    fluids.schedule(water.getAll().filter(t -> t.pos().equals(p.south())).findFirst().orElseThrow());
+                                }
+                            }
+                            if (!(ranks.get(0) < ranks.get(1) && ranks.get(1) < ranks.get(2)
+                                    && ranks.get(2) < level.nextSubTickCount()) || new java.util.HashSet<>(times).size() != 1)
+                                throw new IllegalStateException("同刻次序不一致 " + ranks + " times=" + times);
+                            var sequence = new java.util.ArrayList<Integer>();
+                            scheduler.tick(times.get(0), 10, (p,t) -> sequence.add(p.getX() - start.getX()));
+                            var liquid = new java.util.ArrayList<Integer>();
+                            fluids.tick(times.get(0), 10, (p,t) -> liquid.add(p.getX() - start.getX()));
+                            if (!sequence.equals(java.util.List.of(2,3,1)) || !liquid.equals(java.util.List.of(3,1)))
+                                throw new IllegalStateException("跨列调度顺序异常 " + sequence + " / " + liquid);
+                            java.nio.file.Files.writeString(directory.resolve("redstone-order.txt"),
+                                    ranks + " " + times + " blocks=" + sequence + " fluids=" + liquid);
+                            level.setBlockAndUpdate(start, net.minecraft.world.level.block.Blocks.REDSTONE_BLOCK.defaultBlockState());
+                        }
+                        ++machineTicks;
+                        if (machineTicks == 18) {
+                            if (!level.getBlockState(start.east(5)).is(net.minecraft.world.level.block.Blocks.STONE))
+                                throw new IllegalStateException("跨区块中继器未能推动黏性活塞");
+                            level.setBlockAndUpdate(start, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+                        }
+                        if (machineTicks < 36) return false;
+                        if (!level.getBlockState(start.east(4)).is(net.minecraft.world.level.block.Blocks.STONE)
+                                || !level.getBlockState(start.east(5)).isAir())
+                            throw new IllegalStateException("跨区块中继器断电后黏性活塞未复位");
+                        return true;
+                    }
                     private void prepareTransfer(net.minecraft.server.level.ServerLevel level) {
+                        prepareMechanism(level);
                         energy = 2718;
                         var cart = new net.minecraft.world.entity.vehicle.MinecartChest(level,
                                 JOB.getX() + 1.5, JOB.getY() + 1.0, JOB.getZ() + 0.5);
@@ -776,6 +870,7 @@ class SplitMonitorProcessSmokeTest {
                                     try {
                                         verifyPlayer(host, INITIAL_X, INITIAL_Z, 23);
                                         verifyTransfer(server.overworld());
+                                        if (!verifyMechanism(server.overworld(), working)) return;
                                         java.nio.file.Files.writeString(working.resolve("split-probe-follower-ready"), "ready");
                                     } catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
                                 }
@@ -785,6 +880,7 @@ class SplitMonitorProcessSmokeTest {
                                     if (MOVE_HOST) {
                                         // FULL holder 可能先于原版实体索引完成。两端都等到该列确已可见。
                                         if (!server.overworld().areEntitiesLoaded(new net.minecraft.world.level.ChunkPos(JOB).toLong())) return;
+                                        if (server.overworld().getChunkSource().getChunkNow(INITIAL_X + 1, INITIAL_Z) == null) return;
                                         if (!seeded) { prepareTransfer(server.overworld()); return; }
                                         var poi = server.overworld().getPoiManager();
                                         if (poi.getType(JOB).isEmpty()) return;
