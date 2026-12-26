@@ -46,6 +46,21 @@ class TeleportCommandRoutingTest {
                 Component.literal("Alice"), null, null);
     }
 
+    @Test
+    void forcedQueryUsesVanillaPermissionsRelativeCoordinatesAndDimension() {
+        String relative = "forceload query ~-101 ~-217";
+        var query = ForcedLoadQuery.parse(relative, dispatcher.parse(relative, source(2)), NETHER);
+        assertNotNull(query);
+        assertEquals(new imsng.player_to_player.registry.ChunkKey(NETHER, -1, -2), query.target());
+        assertNull(ForcedLoadQuery.parse(relative, dispatcher.parse(relative, source(0)), NETHER));
+        String all = "forceload query";
+        assertNull(ForcedLoadQuery.parse(all, dispatcher.parse(all, source(2)), OVERWORLD).target());
+        for (String other : java.util.List.of("forceload query 10", "forceload remove all", "forceload query 1 2 extra",
+                "execute as @a run forceload query", "forceload add ~ ~")) {
+            assertNull(ForcedLoadQuery.parse(other, dispatcher.parse(other, source(4)), OVERWORLD));
+        }
+    }
+
     private TeleportCommandRouting.Plan plan(String command) {
         return plan(command, 3000, 70, 4000);
     }

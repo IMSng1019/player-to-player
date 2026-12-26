@@ -52,6 +52,7 @@ public final class IdleTicketClient {
     private CompletableFuture<ControlMessage> request;
     private ChunkClaimClient.InheritedReview reviewing;
     private int delay;
+    private boolean initialList;
     private boolean stopping;
 
     private IdleTicketClient(MinecraftServer server) {
@@ -73,6 +74,47 @@ public final class IdleTicketClient {
 
     static void stop(MinecraftServer server) {
         if (current != null && current.server == server) current = null;
+    }
+
+    /** 在计算世界主线程读取原版实时集合，不通过 getChunk 加载或补发任何票据。 */
+    public static void registerQueries(imsng.player_to_player.netproto.HandlerRegistry handlers) {
+        handlers.on(MessageType.FORCELOAD_QUERY, (conn, message) -> {
+            var client = current;
+            if (client == null) {
+                conn.send(message.reply(MessageType.FORCELOAD_QUERY, new JsonObject(), null));
+                return;
+            }
+            client.server.execute(() -> {
+                String dimension = JsonUtil.getString(message.json(), "dimension", "");
+                String group = JsonUtil.getString(message.json(), "groupId", "");
+                var level = client.levels.get(dimension);
+                var claims = GroupRuntime.claims();
+                boolean ready = current == client && !client.stopping && client.initialList
+                        && GroupRuntime.canSimulate() && !GroupRuntime.isExitDraining()
+                        && level != null && claims != null && group.equals(String.valueOf(GroupRuntime.activeGroupId()))
+                        && client.committed.isEmpty() && client.assignments.settled(dimension);
+                var positions = new JsonArray();
+                if (ready) {
+                    var forced = level.getForcedChunks();
+                    if (forced.size() > 65_536) ready = false;
+                    else for (long packed : forced) {
+                        if (!claims.isClaimed(key(level, new ChunkPos(packed)))) {
+                            ready = false;
+                            break;
+                        }
+                        positions.add(Long.toString(packed));
+                    }
+                }
+                var out = new JsonObject();
+                out.addProperty("ready", ready);
+                if (ready) {
+                    out.addProperty("dimension", dimension);
+                    out.addProperty("groupId", group);
+                    out.add("positions", positions);
+                }
+                conn.send(message.reply(MessageType.FORCELOAD_QUERY, out, null));
+            });
+        });
     }
 
     /** 重复轮询不会把传送门的剩余寿命一次次重置。新提交的 P2P 移交有独立的授权。 */
@@ -104,6 +146,11 @@ public final class IdleTicketClient {
         }
 
         boolean needs(ChunkKey key) { return pending.contains(key); }
+
+        boolean settled(String dimension) {
+            return pending.stream().noneMatch(key -> dimension.equals(key.dimension())
+                    && (forced.contains(key) || transferred.contains(key)));
+        }
 
         /** 旧世界的 data/chunks.dat 可能先于地形存在。这时只有中心显式授权的键能补强制票。 */
         ChunkTickets.Snapshot resolve(ChunkKey key, ChunkTickets.Snapshot snapshot) {
@@ -228,6 +275,7 @@ public final class IdleTicketClient {
             var keys = parse(reply);
             if (keys != null) {
                 assignments.receive(keys);
+                initialList = true;
                 if (reviewing != null) {
                     // 老中心不会返回此字段，缺省空集将继续保留原占用且不重复询问。
                     Set<ChunkKey> confirmed = reply.json().has("idleTerrain")

@@ -130,6 +130,18 @@ public final class IdleSimulation {
         return isRunning(level) && MetadataService.isAuthorityActive(level.getServer());
     }
 
+    /** 只在中心主线程调用。票据索引有尚未应用的更新时不提供残缺的查询结果。 */
+    static Set<ChunkKey> forcedSnapshot(MinecraftServer server, String dimension) {
+        var idle = current;
+        if (idle == null || idle.server != server || !server.isSameThread()
+                || idle.phase == Phase.DRAINING || !idle.index.refresh()) return null;
+        var keys = new HashSet<ChunkKey>();
+        idle.index.active().forEach((key, snapshot) -> {
+            if (dimension.equals(key.dimension()) && snapshot.forced()) keys.add(key);
+        });
+        return keys;
+    }
+
     /** 交回清单只是加载意向。接收端仍须逐块取得授权，由普通读链取得对应版本的 NBT。 */
     private void reply(ControlConnection conn, ControlMessage msg) {
         UUID peer = conn.peerId();

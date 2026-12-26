@@ -129,6 +129,7 @@ public final class WorkerBootstrap {
                 if (FORWARDED.putIfAbsent(type, handler) != null) throw new IllegalStateException("重复worker处理器");
             };
             CommandRelayClient.register(registry);
+            IdleTicketClient.registerQueries(registry);
             CommandRelayClient.setServerRoutingSupported(JsonUtil.getBoolean(spec, "commandRoutingSupported", true));
             ChatRelay.register(registry);
             PearlHandoff.register(registry);

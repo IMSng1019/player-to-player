@@ -42,6 +42,19 @@ class HelloSessionGuardTest {
     private final PlayerTable players = new PlayerTable();
 
     @Test
+    void incompatibleWritersCannotJoinOrReplaceACurrentSession() {
+        var sessions = handler();
+        var active = new FakeConnection();
+        sessions.handle(active, hello());
+        var old = hello();
+        old.json().addProperty("version", 13);
+        var incompatible = new FakeConnection();
+        sessions.handle(incompatible, old);
+        assertNull(incompatible.peerId());
+        assertTrue(HelloHandler.withCurrentSession(active, () -> true));
+    }
+
+    @Test
     void runtimeSamplesMustBelongToTheCurrentAuthenticatedConnection() {
         var sessions = handler();
         var old = new FakeConnection();

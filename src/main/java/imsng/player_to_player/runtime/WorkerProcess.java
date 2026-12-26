@@ -33,7 +33,7 @@ public final class WorkerProcess {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/worker");
     private static final Set<MessageType> PUSH_TYPES = Set.of(MessageType.CHUNK_OWNERSHIP_CHANGED,
             MessageType.COMMAND_RELAY, MessageType.CHAT_RELAY, MessageType.PERMISSION_RELAY,
-            MessageType.PEARL_HANDOFF, MessageType.PEARL_LANDED,
+            MessageType.PEARL_HANDOFF, MessageType.PEARL_LANDED, MessageType.FORCELOAD_QUERY,
             MessageType.METADATA_PATCH, MessageType.METADATA_SNAPSHOT, MessageType.METADATA_EVENT);
     private static volatile Session current;
     // 预热不具有世界权限，不能通过 current 暴露给命令、上传和退出处理器。

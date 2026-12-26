@@ -237,6 +237,11 @@ public final class CommandChatHandlers {
         if ("list".equals(normalized)) {
             return CompletableFuture.completedFuture(buildPlayerList());
         }
+        if (normalized.startsWith("forceload ") || normalized.startsWith("minecraft:forceload ")) {
+            var parsed = server.getCommands().getDispatcher().parse(normalized, source);
+            var query = ForcedLoadQuery.parse(normalized, parsed, source.getLevel().dimension().location().toString());
+            if (query != null) return queryForced(query);
+        }
         // 全局字段只在中心执行一次；原版最终执行节点负责耐久提交结果补丁。
         if (imsng.player_to_player.metadata.MetadataCommands.isGlobal(normalized)) return null;
         String dimension = source.getLevel().dimension().location().toString();
@@ -380,6 +385,11 @@ public final class CommandChatHandlers {
         // ---- 特例一：/list —— 玩家表直接应答（规范：玩家表如同原版统计玩家）----
         if (tokens.length == 1 && "list".equalsIgnoreCase(tokens[0])) {
             replyMessage(conn, msg, buildPlayerList());
+            return;
+        }
+        var query = ForcedLoadQuery.parse(command, parse, source.getLevel().dimension().location().toString());
+        if (query != null) {
+            queryForced(query).thenAccept(text -> replyMessage(conn, msg, text));
             return;
         }
         // ---- TP 专用路由：目的玩家可以位于其他组，执行者始终是被传送玩家的当前组 ----
@@ -744,6 +754,16 @@ public final class CommandChatHandlers {
     }
 
     // ------------------------------------------------------------ 工具
+
+    // 只读的同一条查询共用一次全服收集。此处不持有组表锁等待远端，迟到的答复会重新验权。
+    private final Map<ForcedLoadQuery, CompletableFuture<String>> forceQueries = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private CompletableFuture<String> queryForced(ForcedLoadQuery query) {
+        var result = forceQueries.computeIfAbsent(query, request -> request.request(groups, registry,
+                HelloHandler::connectionOf, () -> IdleSimulation.forcedSnapshot(server, request.dimension()), server));
+        result.whenComplete((answer, failure) -> forceQueries.remove(query, result));
+        return result;
+    }
 
     /** 维度名 → ServerLevel（非法/不存在返回 null）。 */
     private ServerLevel resolveLevel(String dimension) {

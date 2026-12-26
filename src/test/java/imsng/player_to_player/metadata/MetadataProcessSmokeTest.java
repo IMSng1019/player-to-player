@@ -97,6 +97,10 @@ class MetadataProcessSmokeTest {
             JsonObject report = JsonUtil.readFile(status, JsonObject.class);
             assertTrue(report.get("loginColumnIsolated").getAsBoolean(),
                     "挂起中心的临时实体列应在接管前卸载，不能向磁盘回写空列");
+            center.getOutputStream().write("forceload query\n".getBytes(StandardCharsets.UTF_8));
+            center.getOutputStream().flush();
+            waitUntil("控制台查询包含无人强加载区块", Duration.ofSeconds(10),
+                    () -> tail(log).contains("[57, -43]"));
             EnvironmentPreflightInfo environment = preflight(controlPort);
             try (WorkerNode joining = new WorkerNode("returning", controlPort, environment, fixture)) {
                 // 建立正式控制会话并请求角色，确认无需游戏客户端也能完成中心交回。
@@ -204,6 +208,12 @@ class MetadataProcessSmokeTest {
             a.command("gamerule doDaylightCycle false");
             a.command("time set 1000");
             waitUntil("两组初始昼夜一致", Duration.ofSeconds(20), () -> a.dayTime() == 1000 && b.dayTime() == 1000);
+            waitUntil("两端首次强加载清单", Duration.ofSeconds(20), () -> a.ticketsReady && b.ticketsReady);
+            center.getOutputStream().write("forceload query -1 -17\n".getBytes(StandardCharsets.UTF_8));
+            center.getOutputStream().flush();
+            waitUntil("控制台查询并等待两个真实计算端答复", Duration.ofSeconds(12), () ->
+                    a.queries.get() > 0 && b.queries.get() > 0
+                            && tail(centerRoot.resolve("console.log")).contains("[-1, -2]"));
 
             long started = System.nanoTime();
             ControlMessage add = a.commandRequest("time add 1000");
@@ -546,6 +556,8 @@ class MetadataProcessSmokeTest {
         final ControlServer ipc = new ControlServer("127.0.0.1", 0);
         final CompletableFuture<Void> started = new CompletableFuture<>();
         final AtomicInteger snapshotRequests = new AtomicInteger();
+        final AtomicInteger queries = new AtomicInteger();
+        volatile boolean ticketsReady;
         final AtomicInteger catchupRequests = new AtomicInteger();
         final AtomicInteger catchupReplies = new AtomicInteger();
         final AtomicInteger catchupSnapshotFallbacks = new AtomicInteger();
@@ -587,6 +599,8 @@ class MetadataProcessSmokeTest {
                     return remote.request(request).whenComplete((reply, failure) -> {
                         if (reply != null) {
                             trace("center_reply", reply);
+                            if (reply.type() == MessageType.IDLE_TICKETS
+                                    && !JsonUtil.getBoolean(reply.json(), "retry", true)) ticketsReady = true;
                             if (request.type() == MessageType.METADATA_CATCHUP) {
                                 if (reply.type() == MessageType.METADATA_CATCHUP || reply.type() == MessageType.METADATA_SNAPSHOT)
                                     catchupReplies.incrementAndGet();
@@ -609,8 +623,10 @@ class MetadataProcessSmokeTest {
             for (var type : List.of(MessageType.MERGE_START, MessageType.MERGE_COMMIT, MessageType.MERGE_ABORT))
                 control.on(type, (connection, message) -> mergeEvents.add(message));
             for (MessageType type : List.of(MessageType.METADATA_PATCH, MessageType.METADATA_SNAPSHOT,
-                    MessageType.METADATA_EVENT, MessageType.PERMISSION_RELAY, MessageType.COMMAND_RELAY)) {
+                    MessageType.METADATA_EVENT, MessageType.PERMISSION_RELAY, MessageType.COMMAND_RELAY,
+                    MessageType.FORCELOAD_QUERY)) {
                 control.on(type, (c, m) -> {
+                    if (type == MessageType.FORCELOAD_QUERY) queries.incrementAndGet();
                     trace("center_push", m);
                     if (type == MessageType.METADATA_PATCH && dropNextPatch.compareAndSet(true, false)) return;
                     if (rpc.connection() != null) rpc.request(WorkerEnvelope.wrap("remote_push", m));

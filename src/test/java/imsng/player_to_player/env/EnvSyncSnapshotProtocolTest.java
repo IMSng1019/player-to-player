@@ -75,7 +75,7 @@ class EnvSyncSnapshotProtocolTest {
                     ControlMessage.of(MessageType.ENV_FILE_REQUEST, fileRequest), connection);
             ControlMessage fileResponse = connection.take();
 
-            assertEquals(13, Protocol.VERSION);
+            assertEquals(14, Protocol.VERSION);
             assertFalse(snapshotId.isBlank());
             assertEquals(snapshotId,
                     fileResponse.json().get("snapshotId").getAsString());
