@@ -97,10 +97,13 @@ public final class WorkerBootstrap {
             context.setMode(NodeMode.CLIENT);
             context.setClientId(UUID.fromString(spec.get("clientId").getAsString()));
             context.setGroupId(UUID.fromString(spec.get("groupId").getAsString()));
-            // 父子进程日志用同一运行实例和组关联，禁止输出带 IPC 密钥的 spec。
+            // 计算 JVM 可能由重启助手重新创建，实际资源与渲染端或启动器不同。
+            // 只记录计量数值，禁止输出带 IPC 密钥的 spec、命令行或环境变量。
+            Runtime process = Runtime.getRuntime();
             org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
-                    "[P2P-DIAG] event=worker_init runtime={} group={} primary={}",
-                    spec.get("runtimeId").getAsString(), context.groupId(), context.clientId());
+                    "[P2P-DIAG] event=worker_init runtime={} group={} primary={} processors={} max_heap_mib={}",
+                    spec.get("runtimeId").getAsString(), context.groupId(), context.clientId(),
+                    process.availableProcessors(), process.maxMemory() >> 20);
             context.setPlayerName(spec.get("playerName").getAsString());
             context.setClientRole(ClientRole.PRIMARY);
             MetadataClient.initialize(MetadataWire.snapshotFromTag(MetadataWire.decode(
@@ -417,6 +420,7 @@ public final class WorkerBootstrap {
             GroupRuntime.markFreezeStage("halt_request");
             // halt(false)只请求停止，真正的save/最终bundle仍由原版生命周期完成。
             server.halt(false);
+            if (retired) java.util.concurrent.locks.LockSupport.unpark(server.getRunningThread());
             return WorkerRpc.ok();
         });
         stopFuture.whenComplete((ignored, failure) -> { if (failure != null) stopping = false; });

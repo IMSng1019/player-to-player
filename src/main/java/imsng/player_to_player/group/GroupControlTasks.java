@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BooleanSupplier;
 
 /**
  * 为预同步等必要控制操作提供服务器实例专属的主线程通道。
@@ -43,6 +44,22 @@ public final class GroupControlTasks {
             return false;
         }
         return queue.poll();
+    }
+
+    /**
+     * 1.20.4 的 halt(false) 只清除 running。此时当轮的任务已经排空，
+     * 继续等待下一次模拟的截止时刻没有收益。仅对确认交还写权的旧服缩短空等。
+     * stopServer 也会调用同一等待入口来处理保存依赖，必须原样保留那个条件。
+     */
+    public static BooleanSupplier tickWait(MinecraftServer server, BooleanSupplier elapsed) {
+        if (!isCurrent(server)) return elapsed;
+        return tickWait(elapsed, server::isRunning, GroupRuntime::writerRetired, server.isStopped());
+    }
+
+    static BooleanSupplier tickWait(BooleanSupplier elapsed, BooleanSupplier running,
+                                    BooleanSupplier retired, boolean stopping) {
+        if (stopping) return elapsed;
+        return () -> elapsed.getAsBoolean() || !running.getAsBoolean() && retired.getAsBoolean();
     }
 
     /** detach 时清理实例队列；既有 Executor 引用同样被永久关闭。 */

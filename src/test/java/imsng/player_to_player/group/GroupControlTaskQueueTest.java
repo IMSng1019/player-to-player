@@ -43,6 +43,26 @@ class GroupControlTaskQueueTest {
     }
 
     @Test
+    void onlyRetiredHaltedWorkersMayLeaveTheRegularTickSleepEarly() {
+        var elapsed = new AtomicBoolean();
+        var running = new AtomicBoolean(true);
+        var retired = new AtomicBoolean();
+        java.util.function.BooleanSupplier original = elapsed::get;
+        var gate = GroupControlTasks.tickWait(original, running::get, retired::get, false);
+        assertFalse(gate.getAsBoolean());
+        retired.set(true);
+        assertFalse(gate.getAsBoolean(), "仅交还区块时仍得等待正式停机指令");
+        running.set(false);
+        assertTrue(gate.getAsBoolean(), "已经进入 waitUntilNextTick 后收到停机也要立即生效");
+        assertSame(original, GroupControlTasks.tickWait(original, running::get, retired::get, true),
+                "stopServer 内部排空保存队列时必须原样等待");
+        retired.set(false);
+        assertFalse(gate.getAsBoolean(), "未移交的正常退出不能走快速通道");
+        elapsed.set(true);
+        assertTrue(gate.getAsBoolean());
+    }
+
+    @Test
     void chunkWaitCanCaptureSnapshotWithoutRunningQueuedGameCommand() throws Exception {
         GroupControlTaskQueue control = new GroupControlTaskQueue(Thread.currentThread(), () -> true);
         ArrayDeque<Runnable> ordinaryServerTasks = new ArrayDeque<>();

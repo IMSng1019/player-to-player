@@ -398,6 +398,9 @@ class WorkerProcessSmokeTest {
         String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
                 StandardCharsets.ISO_8859_1);
         assertTrue(console.contains("[P2P-DIAG] event=startup mode=worker"));
+        assertTrue(console.lines().anyMatch(line -> line.contains("event=worker_init ")
+                && line.matches(".* processors=[1-9][0-9]* max_heap_mib=[1-9][0-9]*.*")),
+                "记录实际计算 JVM 的资源，不能拿客户端或父进程参数代替");
         if (invalidate || customRoot) {
             assertFalse(console.contains("event=worker_unparked"));
             assertEquals(2, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());

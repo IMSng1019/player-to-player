@@ -13,6 +13,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -64,6 +65,15 @@ public abstract class MinecraftServerMixin {
         if (GroupControlTasks.poll((MinecraftServer) (Object) this)) {
             cir.setReturnValue(true);
         }
+    }
+
+    /** 只包装每 tick 执行完常规任务后的休眠条件，不打断区块等待、卸载和保存。 */
+    @ModifyArg(method = "waitUntilNextTick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;managedBlock(Ljava/util/function/BooleanSupplier;)V"),
+            index = 0)
+    private java.util.function.BooleanSupplier player_to_player$retirementWait(
+            java.util.function.BooleanSupplier elapsed) {
+        return GroupControlTasks.tickWait((MinecraftServer) (Object) this, elapsed);
     }
 
     @Unique private long player_to_player$drainWait;
