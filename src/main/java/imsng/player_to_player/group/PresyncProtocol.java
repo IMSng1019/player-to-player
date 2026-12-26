@@ -64,7 +64,6 @@ public final class PresyncProtocol {
         out.writeUTF(key);
         out.writeLong(lastUpdate);
         if (payload != null) writePayload(out, payload);
-        else out.flush();
     }
 
     /** v14 的成对时间修正，只有明确传入 null 才能发送无载荷增量。 */
@@ -76,17 +75,14 @@ public final class PresyncProtocol {
         out.writeLong(lastUpdate);
         out.writeLong(inhabitedTime);
         if (payload != null) writePayload(out, payload);
-        else {
-            out.writeInt(0);
-            out.flush();
-        }
+        else out.writeInt(0);
     }
 
     private static void writePayload(DataOutputStream out, byte[] payload) throws IOException {
         if (payload.length > MAX_RECORD_BYTES) throw new IOException("预同步记录超过单条上限");
         out.writeInt(payload.length);
+        // 小记录交给有界帧合并。只有快照、尾部及确认标记要求立即刷出。
         out.write(payload);
-        out.flush();
     }
 
     /** 写一条无载荷标记（SNAPSHOT_DONE/TAIL_DONE/ACK_*）。 */

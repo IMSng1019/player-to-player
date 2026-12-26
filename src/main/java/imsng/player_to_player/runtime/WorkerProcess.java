@@ -83,6 +83,7 @@ public final class WorkerProcess {
         volatile WorkerRuntimeLease lease;
         volatile boolean retired, exiting, closing, cancelled, localExit;
         volatile UUID retiredMerge;
+        final RetirementFence retirement = new RetirementFence();
         volatile int gamePort;
         volatile String expectedRuntimeHash;
         volatile String expectedManifestHash;
@@ -592,9 +593,11 @@ public final class WorkerProcess {
                             }
                             int length = message.json().get("length").getAsInt();
                             if (length <= 0 || length > 65536) throw new IOException("IPC流读取超限");
-                            byte[] bytes = new byte[length]; int n = channel.inputStream().read(bytes);
-                            JsonObject result = new JsonObject(); result.addProperty("eof", n < 0);
-                            return ControlMessage.of(MessageType.WORKER_EVENT, result, n < 0 ? null : Arrays.copyOf(bytes, n));
+                            // 子进程只请求当前帧的确定长度。在独立流执行器中组装，避免每片 UDP
+                            // 都产生一次 IPC 往返，绝不扩大到下一帧或下一个游戏协议阶段。
+                            byte[] bytes = new byte[length];
+                            new java.io.DataInputStream(channel.inputStream()).readFully(bytes);
+                            return ControlMessage.of(MessageType.WORKER_EVENT, new JsonObject(), bytes);
                         } catch (IOException error) { throw new CompletionException(error); }
                     }, session.streamExecutor);
                 }
@@ -719,10 +722,15 @@ public final class WorkerProcess {
         session.rpc.request("freeze", json).exceptionally(error -> { LOGGER.error("计算世界冻结操作失败", error); return null; });
     }
     /** 提交回调可异步等待此 ACK；收到之前绝不让出旧世界、也不宣布退休成功。 */
-    public static CompletableFuture<Void> retireAfterTransfer(UUID group) {
+    public static CompletableFuture<Void> retireAfterTransfer(ControlConnection remote, UUID group, UUID transaction) {
         Session session = requireSession();
+        if (session.remote != remote || !session.group.equals(group) || session.closing || session.exiting)
+            throw new IllegalStateException("旧计算进程已切换，拒绝退休");
         JsonObject json = new JsonObject(); json.addProperty("groupId", group.toString());
-        return session.rpc.request("retire", json).thenAccept(reply -> session.retired = true);
+        return session.rpc.request("retire", json).thenAccept(reply -> {
+            session.retirement.confirm(transaction);
+            session.retired = true;
+        });
     }
     /** 仅由启动后台线程调用。续票与等待分开，避免占用工作服、网络或渲染线程。 */
     public static void awaitJoinChunk(ControlConnection conn, ChunkKey key) throws Exception {
@@ -884,11 +892,15 @@ public final class WorkerProcess {
     }
 
     /** 合并退休后停止旧进程；已收到COMMIT，关闭旧子服不能触发世界会话拆除。 */
-    public static void stopRetired(UUID merge) throws Exception {
+    public static void stopRetired(ControlConnection remote, UUID merge,
+                                   java.util.function.Supplier<CompletableFuture<Void>> disconnect) throws Exception {
         Session session = requireSession();
-        if (!session.retired) throw new IllegalStateException("旧计算进程尚未退休");
-        session.rpc.request("stop", null).get();
-        session.stopped.get();
+        if (!session.retired || session.remote != remote || session.closing)
+            throw new IllegalStateException("旧计算进程尚未退休或已失效");
+        // 在渲染线程清空世界前保留 current，即使本地连接先被原版关闭，DISCONNECT 也不拆控制会话。
+        session.retirement.stop(merge, disconnect, () ->
+                session.rpc.request("stop", null).thenCompose(ignored -> session.stopped)).get();
+        if (current != session || session.closing) throw new IllegalStateException("退休等待期间会话已结束");
         session.retiredMerge = java.util.Objects.requireNonNull(merge);
         flushStopped(session).get();
         dispose(session);

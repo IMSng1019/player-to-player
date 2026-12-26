@@ -88,11 +88,13 @@ public final class WorldSwitcher {
         runSwitch(minecraft, () -> disconnectCurrentWorld(minecraft));
     }
 
-    /** 合并旧子服关停前先做编排性游戏断开，保证DISCONNECT不会拆除中心控制会话。 */
-    public static java.util.concurrent.CompletableFuture<Void> disconnectForSwitch(Minecraft minecraft) {
+    /** 仅在事务和控制会话仍有效时执行旧游戏断开，防止渲染队列中的迟到任务关掉下一个世界。 */
+    public static java.util.concurrent.CompletableFuture<Void> disconnectForSwitch(
+            Minecraft minecraft, java.util.function.BooleanSupplier current) {
         var done = new java.util.concurrent.CompletableFuture<Void>();
         minecraft.execute(() -> {
             try {
+                if (!current.getAsBoolean()) throw new IllegalStateException("合并断开已失效");
                 disconnectForSwitchNow(minecraft);
                 done.complete(null);
             } catch (Throwable error) { done.completeExceptionally(error); }

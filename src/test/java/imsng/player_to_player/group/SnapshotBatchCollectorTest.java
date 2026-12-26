@@ -12,6 +12,34 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 确认跨线程调度按批次发生，并在慢序列化、空区块和取消时保持有界。 */
 class SnapshotBatchCollectorTest {
     @Test
+    void frozenCapturePrefetchesOnlyOneAdditionalBatchAndStopsOnTransportError() throws Exception {
+        List<Integer> grabbed = new ArrayList<>();
+        List<Integer> sent = new ArrayList<>();
+        var collector = new SnapshotBatchCollector<>(List.of(1,2,3,4,5).iterator(), Runnable::run,
+                (Integer k) -> { grabbed.add(k); return k; }, 1, 100, () -> 0L);
+        assertThrows(java.io.IOException.class, () -> collector.pipeline(1000, batch -> {
+            int current = batch.values().get(0).getKey();
+            assertEquals(current + 1, grabbed.size(), "后台发前一批时主线程可抓下一批，但不允许无界超前");
+            sent.add(current);
+            if (current == 2) throw new java.io.IOException("transport interrupted");
+        }));
+        assertEquals(List.of(1,2,3), grabbed);
+        assertEquals(List.of(1,2), sent);
+    }
+
+    @Test void largeSnapshotsUseASoftByteCeilingAndDoNotPrefetchPastIt() throws Exception {
+        List<Integer> grabbed = new ArrayList<>();
+        List<Integer> sizes = new ArrayList<>();
+        var collector = new SnapshotBatchCollector<>(List.of(1,2,3,4).iterator(), Runnable::run,
+                (Integer k) -> { grabbed.add(k); return k; }, 32, 100, () -> 0L, n -> n == 1 ? 14L : 5L, 9L);
+        collector.pipeline(1000, batch -> {
+            sizes.add(batch.values().size());
+            if (sizes.size() == 1) assertEquals(1, grabbed.size(), "单个超限大列必须先完成发送");
+        });
+        assertEquals(List.of(1,2,1), sizes);
+    }
+
+    @Test
     void capturesMultipleChunksInOneScheduledTaskWithoutExceedingCountLimit() {
         ArrayDeque<Runnable> tasks = new ArrayDeque<>();
         List<Integer> captured = new ArrayList<>();

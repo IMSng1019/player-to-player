@@ -242,10 +242,11 @@ public final class MergeClient {
             merge.committed.join();
             merge.drained.join();
             SwitchTelemetry.mark("source_drained");
-            // 独立子服不随Minecraft.disconnect停止。先消费编排断开旗标，再明确停掉已
-            // 退休的旧写者；整个过程仍保留中心控制连接和预建目标隧道。
-            WorldSwitcher.disconnectForSwitch(Minecraft.getInstance()).get();
-            WorkerProcess.stopRetired(merge.id);
+            // 写权和成员均已交还。并行清空渲染世界和停止旧子服，两者完成后再切换角色。
+            WorkerProcess.stopRetired(conn, merge.id, () -> WorldSwitcher.disconnectForSwitch(
+                    Minecraft.getInstance(), () -> active == merge && !merge.aborted.get()
+                            && WorldSession.isCurrentConnection(conn)));
+            if (active != merge || !WorldSession.isCurrentConnection(conn)) return;
             NodeContext.get().setGroupId(merge.target);
             NodeContext.get().setClientRole(ClientRole.SECONDARY);
             GroupHost.reset();
@@ -341,7 +342,7 @@ public final class MergeClient {
             try {
                 // COMMIT 才是写权限终止点。不能等成员排空，更不能等 SERVER_STOPPED
                 // 才终结旧 claim：Saving worlds 正在依赖这些加载 future 收束。
-                WorkerProcess.retireAfterTransfer(merge.source).whenComplete((ignored, error) -> {
+                WorkerProcess.retireAfterTransfer(conn, merge.source, merge.id).whenComplete((ignored, error) -> {
                     if (error != null) {
                         merge.committed.completeExceptionally(error);
                         LOGGER.error("合并提交后旧计算进程退休失败，保持冻结", error);

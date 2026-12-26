@@ -518,7 +518,8 @@ class SplitMonitorProcessSmokeTest {
             hooks.close();
             if (heldClaim.get() != null && !heldClaim.get().isDone()) heldClaim.get().complete(heldReply.get());
             if (!collisions.isEmpty() && WorkerProcess.isRunning())
-                WorkerProcess.retireAfterTransfer(context.groupId()).get(15, TimeUnit.SECONDS);
+                WorkerProcess.retireAfterTransfer(WorkerProcess.connection(), context.groupId(), UUID.randomUUID())
+                        .get(15, TimeUnit.SECONDS);
             closeWorker();
         }
     }

@@ -336,6 +336,7 @@ public final class GroupRuntime {
         // 先撤销本地占用，再放行预卸载屏障；迟到的 release 回调也会看到无权写入。
         claims.forgetAllLocal();
         if (preUnloads != null) preUnloads.retireAfterTransfer();
+        markFreezeStage("authority_retired");
         LOGGER.info("合并提交后旧组运行时已退休: groupId={}，未决加载结束，等待原版停服", sourceGroup);
     }
 
@@ -362,6 +363,14 @@ public final class GroupRuntime {
         if (transferFreeze != null && transferFreeze.equals(id) && !isExitDraining()) setTickFrozen(false);
     }
     private static long freezeStartedNanos;
+
+    /** 所有阶段使用同一个子进程的冻结起点。退休、请求关停、原版排空都不提前结束计时。 */
+    public static synchronized void markFreezeStage(String phase) {
+        if (tickFrozen && freezeStartedNanos != 0) {
+            LOGGER.info("[P2P-DIAG] event=freeze_stage phase={} elapsed_ms={}", phase,
+                    (System.nanoTime() - freezeStartedNanos) / 1_000_000);
+        }
+    }
 
     /** 与解冻互斥，防止 ABORT 已恢复普通上行之后，迟到的尾部任务再次封住队列。 */
     static synchronized CompletableFuture<Void> pauseUploadsForTransfer(MinecraftServer server, ChunkClaimClient claims) {

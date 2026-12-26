@@ -66,6 +66,26 @@ public abstract class MinecraftServerMixin {
         }
     }
 
+    @Inject(method = "stopServer", at = @At("HEAD"))
+    private void player_to_player$measureStop(CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+            GroupRuntime.markFreezeStage("vanilla_stop");
+    }
+
+    @Inject(method = "stopServer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z"))
+    private void player_to_player$measureDrain(CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+            GroupRuntime.markFreezeStage("vanilla_drained");
+    }
+
+    @Inject(method = "stopServer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z", shift = At.Shift.AFTER))
+    private void player_to_player$measureSaved(CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+            GroupRuntime.markFreezeStage("vanilla_saved");
+    }
+
     /**
      * 在 prepareLevels 头部按配置整体跳过出生点常加载与等待。
      */

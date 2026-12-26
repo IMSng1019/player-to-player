@@ -67,6 +67,9 @@ public final class PresyncSender {
     private static final int SNAPSHOT_BATCH_CHUNKS = 32;
     private static final int COMPRESSION_BATCH_CHUNKS = 16;
     private static final long SNAPSHOT_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
+    // 世界已冻结，无需继续按活跃模拟的 2 ms 分片。限制主线程单次占用与超前 NBT 内存。
+    private static final long FROZEN_BATCH_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
+    private static final long FROZEN_BATCH_BYTES = 4L << 20;
 
     private final PresyncChannel channel;
     private final SnapshotSource source;
@@ -280,23 +283,14 @@ public final class PresyncSender {
             throws Exception {
         var collector = new SnapshotBatchCollector<>(source.claimedChunks().iterator(),
                 source.executor(), this::captureChunkOnMainThread,
-                SNAPSHOT_BATCH_CHUNKS, SNAPSHOT_BATCH_NANOS, System::nanoTime);
-        boolean finished = false;
-        while (!finished) {
-            var pending = collector.next();
-            SnapshotBatchCollector.Batch<ChunkKey, CompoundTag> batch;
-            try {
-                batch = pending.get(ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            } catch (Exception error) {
-                pending.cancel(false);
-                throw error;
-            }
-            finished = batch.finished();
+                SNAPSHOT_BATCH_CHUNKS, FROZEN_BATCH_NANOS, System::nanoTime,
+                CompoundTag::sizeInBytes, FROZEN_BATCH_BYTES);
+        collector.pipeline(ACK_TIMEOUT_MILLIS, batch -> {
             timing.batches++;
             timing.queueNanos += batch.queueNanos();
             timing.captureNanos += batch.captureNanos();
             writeBatch(out, batch.values(), timing, checkpoint, false);
-        }
+        });
     }
 
     /**

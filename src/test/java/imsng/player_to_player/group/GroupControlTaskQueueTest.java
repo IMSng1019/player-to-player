@@ -14,6 +14,35 @@ import static org.junit.jupiter.api.Assertions.*;
 /** 模拟区块 managedBlock 只轮询专用队列，验证迁移采集无需等待下一个世界 tick。 */
 class GroupControlTaskQueueTest {
     @Test
+    void queuingControlWorkWakesAParkedWorldWithoutRunningItOnTheSender() throws Exception {
+        var once = new java.util.concurrent.CountDownLatch(1);
+        var ran = new java.util.concurrent.CountDownLatch(1);
+        var bound = new AtomicReference<GroupControlTaskQueue>();
+        var executed = new AtomicReference<Thread>();
+        Thread world = new Thread(() -> {
+            once.countDown();
+            while (!Thread.currentThread().isInterrupted() && !bound.get().poll())
+                java.util.concurrent.locks.LockSupport.park();
+        });
+        var queue = new GroupControlTaskQueue(world, () -> true);
+        bound.set(queue);
+        world.start();
+        try {
+            assertTrue(once.await(4, java.util.concurrent.TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (world.getState() != Thread.State.WAITING && System.nanoTime() < deadline) Thread.sleep(1);
+            assertEquals(Thread.State.WAITING, world.getState());
+            queue.execute(() -> { executed.set(Thread.currentThread()); ran.countDown(); });
+            assertTrue(ran.await(1, java.util.concurrent.TimeUnit.SECONDS), "迁移任务不能等到下一次自然唤醒");
+            assertSame(world, executed.get());
+        } finally {
+            world.interrupt();
+            world.join(3000);
+            queue.close();
+        }
+    }
+
+    @Test
     void chunkWaitCanCaptureSnapshotWithoutRunningQueuedGameCommand() throws Exception {
         GroupControlTaskQueue control = new GroupControlTaskQueue(Thread.currentThread(), () -> true);
         ArrayDeque<Runnable> ordinaryServerTasks = new ArrayDeque<>();

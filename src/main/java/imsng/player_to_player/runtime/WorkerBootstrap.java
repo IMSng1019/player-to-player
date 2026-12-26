@@ -397,6 +397,7 @@ public final class WorkerBootstrap {
         CompletableFuture<?> flush = retired ? CompletableFuture.completedFuture(null)
                 : MetadataEvents.flushTransferState(server, exitConnection);
         stopFuture = flush.thenApply(ignored -> {
+            GroupRuntime.markFreezeStage("halt_request");
             // halt(false)只请求停止，真正的save/最终bundle仍由原版生命周期完成。
             server.halt(false);
             return WorkerRpc.ok();
@@ -478,6 +479,7 @@ public final class WorkerBootstrap {
                             GroupControlTasks.executor(server)).get();
                     MetadataTransferFence.of(applied).write(output, true);
                 }
+                stream.requireBoundary();
                 JsonObject confirmed = new JsonObject();
                 confirmed.addProperty("tailDigest", proof.tailDigest());
                 confirmed.addProperty("checkpointChunks", proof.checkpointChunks());

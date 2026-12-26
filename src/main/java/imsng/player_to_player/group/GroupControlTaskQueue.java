@@ -31,6 +31,9 @@ final class GroupControlTaskQueue implements Executor {
         }
         // 即使提交方恰在主线程也只入队，防止在模组/区块回调内部立即重入采集。
         tasks.addLast(task);
+        // 区块线程可能正等下一次轮询。仅唤醒所属线程，不在网络线程内联读世界，
+        // 也不碰普通命令队列。入队后的唤醒许可即使先于 park 到达也能被消费。
+        if (Thread.currentThread() != mainThread) java.util.concurrent.locks.LockSupport.unpark(mainThread);
     }
 
     synchronized boolean poll() {
