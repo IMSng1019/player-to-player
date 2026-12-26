@@ -81,4 +81,44 @@ class RuntimeElectionTest {
         table.report(faster, cpu(1100, 100));
         assertFalse(table.shouldReplace(faster, stable, GIB, 0));
     }
+
+    @Test
+    void readinessIsOnlyComparedWithinTheStrongestCandidatesMargin() {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var table = new ComputeTable(clock::get);
+        var third = new UUID(0, 3);
+        var source = new UUID(0, 4);
+        var list = List.of(stable, faster, third);
+        var cold = new RuntimeLoad(-1, 0, 30, 1, 0, false, source, true, false, 0, 0, true);
+        var ready = new RuntimeLoad(-1, 0, 30, 1, 0, true, source, true, false, 0, 0, true);
+        var replicated = new RuntimeLoad(-1, 0, 30, 1, 0, true, source, true, false, 10, 20, true);
+        table.update(faster, cpu(1150, GIB), cold);
+        table.update(stable, cpu(1000, GIB), ready);
+        table.update(third, cpu(999, GIB), replicated);
+        // 第三台只比第二台慢 1 分，但已超出第一台的门槛，逐对比较会错误地传递偏好。
+        assertEquals(stable, table.selectRecovery(source, list, GIB, 15, third));
+        assertEquals(stable, table.selectRecovery(source, List.of(third, faster, stable), GIB, 15, null));
+        assertEquals(faster, table.selectRecovery(source, list, GIB, 0, third));
+        table.update(third, cpu(1000, GIB), replicated);
+        assertEquals(third, table.selectRecovery(source, list, GIB, 15, stable));
+        table.update(third, cpu(1000, GIB - 1), replicated);
+        assertEquals(stable, table.selectRecovery(source, list, GIB, 15, third));
+        assertNull(table.selectRecovery(UUID.randomUUID(), list, 1, 15, null));
+        assertNull(table.selectRecovery(source, list, 2 * GIB, 15, null));
+        clock.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(21));
+        assertNull(table.selectRecovery(source, list, 1, 15, null));
+    }
+
+    @Test
+    void equalityAtTheConfiguredMarginCannotTriggerAReplacement() {
+        var table = new ComputeTable();
+        table.report(faster, cpu(115, GIB));
+        table.report(stable, cpu(100, GIB));
+        assertFalse(table.shouldReplace(faster, stable, GIB, 15), "恰好相差 15% 尚未超过门槛");
+        table.report(faster, cpu(116, GIB));
+        assertTrue(table.shouldReplace(faster, stable, GIB, 15));
+        table.report(faster, new ComputeScore("test", Long.MAX_VALUE, 0, "unknown", GIB, GIB));
+        table.report(stable, new ComputeScore("test", Long.MAX_VALUE / 2 + 1, 0, "unknown", GIB, GIB));
+        assertFalse(table.shouldReplace(faster, stable, GIB, 100));
+    }
 }

@@ -152,8 +152,8 @@ final class PrimaryRecovery {
     }
 
     private UUID candidate(Plan plan) {
-        var result = computes.selectPrimaryOrRelaxed(plan.members().keySet(), config.minFreeMemoryBytes);
-        return result == null || result.memoryRelaxed() ? null : result.clientId();
+        return computes.selectRecovery(plan.source(), plan.members().keySet(), config.minFreeMemoryBytes,
+                config.primaryScoreMarginPercent, null);
     }
 
     private boolean valid(Plan plan) {

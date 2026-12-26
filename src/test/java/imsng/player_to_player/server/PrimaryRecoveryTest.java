@@ -196,6 +196,22 @@ class PrimaryRecoveryTest {
     }
 
     @Test
+    void closeScoresFavorTheAlreadyReplicatedStandby(@TempDir Path root) throws Exception {
+        setup(root, true);
+        // 两个副端都已预热。丙的跑分高出 10%，仅乙有来自本组的备用区块。
+        var load = new RuntimeLoad(-1, 0, 30, 1, 0, true, primary, true, false, 41, 64000, true);
+        computes.update(backup, new ComputeScore("test", 2000, 0, "unknown", 2L << 30, 8L << 30), load);
+        computes.update(follower, new ComputeScore("test", 2200, 0, "unknown", 2L << 30, 8L << 30),
+                computes.loadOf(follower));
+        confirm.complete(true);
+        disconnect();
+        awaitRelease();
+        assertEquals(backup.toString(), assigned.get(3, TimeUnit.SECONDS).json()
+                .get("primaryClientId").getAsString());
+        assertEquals(follower, follow.get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
     void noTerrainUsesTheExistingProtectedOrphanRecovery(@TempDir Path root) throws Exception {
         setup(root, false);
         disconnect();

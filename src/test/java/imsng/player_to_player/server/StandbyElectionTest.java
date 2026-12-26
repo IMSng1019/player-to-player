@@ -49,6 +49,21 @@ class StandbyElectionTest {
     }
 
     @Test
+    void prewarmedMemberGetsTheSingleReplicaWhenRawScoresAreClose() {
+        groups.createGroup(host);
+        groups.addSecondary(host, fast);
+        groups.addSecondary(host, slow);
+        var cold = new RuntimeLoad(-1, 0, 25, 1, 0, false, host, true, false, 0, 0, true);
+        computes.update(fast, new ComputeScore("cpu", 1100, 0, "unknown", 2L << 30, 8L << 30), cold);
+        update(slow, host, 1000);
+        var plan = election.plan(host, update(host, host, 2000));
+        assertEquals(slow.toString(), plan.get("backup").getAsString());
+        // 明显更强的机器可以抢占，不能因为另一端预热就放弃显著的算力差距。
+        computes.update(fast, new ComputeScore("cpu", 1200, 0, "unknown", 2L << 30, 8L << 30), cold);
+        assertEquals(fast.toString(), election.plan(host, update(host, host, 2000)).get("backup").getAsString());
+    }
+
+    @Test
     void ineligibleOrStaleCandidateIsNeverSelectedByRelaxingMemory() {
         groups.createGroup(host);
         groups.addSecondary(host, fast);

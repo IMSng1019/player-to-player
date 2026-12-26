@@ -50,12 +50,13 @@ final class RuntimeReporter {
                 var mirror = WorkerProcess.standby(connection);
                 boolean replication = mirror != null && (secondary ? context.config().standbyCacheMiB > 0
                         : context.config().standbyUploadKiBPerSecond > 0);
+                var replicas = secondary && mirror != null ? mirror.replicaFor(group) : null;
                 var load = new RuntimeLoad(worker == null ? -1 : worker.tickMicros(),
                         worker == null ? 0 : worker.pendingChunks(), rttMillis, paths.direct(), paths.relayed(),
                         secondary && WorkerProcess.hasPrewarm(connection), group,
                         secondary && WorldSession.recoveryReady(connection, group),
-                        worker != null && worker.frozen(), mirror == null ? 0 : mirror.size(),
-                        mirror == null ? 0 : mirror.bytes(), replication, worker == null ? java.util.List.of() : worker.writes());
+                        worker != null && worker.frozen(), replicas == null ? 0 : replicas.chunks(),
+                        replicas == null ? 0 : replicas.bytes(), replication, worker == null ? java.util.List.of() : worker.writes());
                 JsonObject json = score.toJson();
                 json.addProperty("clientId", player.toString());
                 json.add("load", load.toJson());

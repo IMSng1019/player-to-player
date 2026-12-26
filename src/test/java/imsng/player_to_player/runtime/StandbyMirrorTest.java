@@ -71,11 +71,14 @@ class StandbyMirrorTest {
             while (receiver.cache().size() < 2 && System.nanoTime() < deadline) Thread.sleep(5);
             assertEquals(2, receiver.cache().size());
             assertEquals(3, receiver.cache().bytes());
+            assertEquals(new StandbyMirror.ReplicaStats(2, 3), receiver.replicaFor(host));
+            assertEquals(0, receiver.replicaFor(UUID.randomUUID()).chunks());
             assertNull(receiver.cache().offer(ControlMessage.of(MessageType.CHUNK_DATA_REQUEST, message)));
             allowed.set(false);
             assertTrue(slot.await(5, TimeUnit.SECONDS), "成员撤销后主端必须归还接待名额");
             receiver.plan(backup, false, null);
             assertEquals(2, receiver.cache().size(), "晋升后保留数据，等待中心逐列确认");
+            assertEquals(0, receiver.replicaFor(backup).chunks(), "旧组缓存不得冒充新组的备用进度");
             receiver.close();
             assertEquals(0, receiver.cache().size());
         } finally {

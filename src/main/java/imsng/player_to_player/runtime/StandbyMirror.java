@@ -35,7 +35,9 @@ public final class StandbyMirror implements AutoCloseable {
     private record Route(UUID source, UUID backup, UUID lease) { }
 
     private final UUID self;
-    private final ReplicaCache cache;
+    private final long capacity;
+    private volatile ReplicaCache cache;
+    private Route cacheOrigin;
     private final long bytesPerSecond;
     private final Dialer dialer;
     private final Predicate<UUID> authorized;
@@ -46,6 +48,7 @@ public final class StandbyMirror implements AutoCloseable {
 
     StandbyMirror(UUID self, long capacity, long bytesPerSecond, Dialer dialer, Predicate<UUID> authorized) {
         this.self = self;
+        this.capacity = capacity;
         this.cache = new ReplicaCache(capacity);
         this.bytesPerSecond = Math.max(64 * 1024, bytesPerSecond);
         this.dialer = dialer;
@@ -55,6 +58,17 @@ public final class StandbyMirror implements AutoCloseable {
     ReplicaCache cache() { return cache; }
     public int size() { return cache.size(); }
     public long bytes() { return cache.bytes(); }
+
+    public record ReplicaStats(int chunks, long bytes) { }
+
+    /**
+     * 晋升后旧组副本仍可逐列核对，但不能把它计入下一组的备用进度。
+     * 临时断线时保留同一任期的快照，以免主端刚离开就丢失已准备好的候选信息。
+     */
+    public synchronized ReplicaStats replicaFor(UUID group) {
+        if (cacheOrigin == null || !cacheOrigin.source().equals(group)) return new ReplicaStats(0, 0);
+        return cache.stats();
+    }
 
     boolean sending() {
         Link link = current;
@@ -77,6 +91,11 @@ public final class StandbyMirror implements AutoCloseable {
         if (!java.util.Objects.equals(next, route)) {
             detach();
             route = next;
+            if (secondary && next != null && !next.equals(cacheOrigin)) {
+                // 换任后另建缓存，让旧通道读到一半的帧仍只可能触及旧对象。
+                cacheOrigin = next;
+                cache = new ReplicaCache(capacity);
+            }
         }
         renewed = System.nanoTime();
         if (current == null && route != null && secondary) {
@@ -118,6 +137,7 @@ public final class StandbyMirror implements AutoCloseable {
     @Override public synchronized void close() {
         closed = true;
         route = null;
+        cacheOrigin = null;
         detach();
         cache.clear();
     }
@@ -125,6 +145,7 @@ public final class StandbyMirror implements AutoCloseable {
     private final class Link {
         final Route assignment;
         final boolean sender;
+        final ReplicaCache destination;
         volatile ReliableChannel channel;
         volatile long lastRead = System.nanoTime();
         final ArrayDeque<ControlMessage> queue = new ArrayDeque<>();
@@ -134,6 +155,7 @@ public final class StandbyMirror implements AutoCloseable {
 
         Link(Route assignment, boolean sender, ReliableChannel channel) {
             this.assignment = assignment;
+            this.destination = cache;
             this.sender = sender;
             this.channel = channel;
         }
@@ -203,9 +225,9 @@ public final class StandbyMirror implements AutoCloseable {
                 if (key.length() > 512) throw new IOException("备用区块键过长");
                 byte[] payload = new byte[size];
                 in.readFully(payload);
-                if (active()) cache.put(ChunkKey.parse(key), payload);
+                if (active()) destination.put(ChunkKey.parse(key), payload);
                 // 处理读满最后一帧和退服同时发生的情况。旧缓存对象不会跨控制连接复用。
-                if (closed) cache.clear();
+                if (closed) destination.clear();
             }
         }
 

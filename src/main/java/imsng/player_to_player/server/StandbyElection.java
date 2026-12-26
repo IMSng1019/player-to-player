@@ -47,15 +47,12 @@ final class StandbyElection {
                 if (group.equals(reporter)) {
                     var members = groups.membersOf(group);
                     var candidates = members.stream().filter(id -> !group.equals(id) && eligible(group, id)).toList();
-                    var selection = computes.selectPrimaryOrRelaxed(candidates, config.minFreeMemoryBytes);
-                    if (!load.replication() || selection == null || selection.memoryRelaxed()) {
+                    UUID elected = computes.selectRecovery(group, candidates, config.minFreeMemoryBytes,
+                            config.primaryScoreMarginPercent, prior == null ? null : prior.member());
+                    if (!load.replication() || elected == null) {
                         grants.remove(group);
                         return null;
                     }
-                    UUID elected = selection.clientId();
-                    // 现任仍达标时，使用同一主动换主优势门槛避免反复重建传输。
-                    if (prior != null && !computes.shouldReplace(elected, prior.member(), config.minFreeMemoryBytes,
-                            config.primaryScoreMarginPercent)) elected = prior.member();
                     UUID lease = prior != null && elected.equals(prior.member()) ? prior.id() : UUID.randomUUID();
                     prior = new Grant(lease, elected, groups.playerUploads(group, group),
                             groups.playerUploads(group, elected), now);

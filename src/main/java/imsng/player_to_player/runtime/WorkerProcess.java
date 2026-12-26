@@ -73,6 +73,7 @@ public final class WorkerProcess {
         final ExecutorService streamExecutor = Executors.newFixedThreadPool(2, ThreadPools.namedFactory("worker-stream"));
         final WorkerRpc rpc;
         final WorkerEnvelope.UploadSequences uploads = new WorkerEnvelope.UploadSequences();
+        final ReplicaCache.Usage replicaUsage = new ReplicaCache.Usage();
         final String token;
         final Path sessionFile, bundleFile;
         volatile Path workingDirectory;
@@ -547,7 +548,7 @@ public final class WorkerProcess {
                     StandbyMirror mirror = standby(session.remote);
                     var offered = mirror == null ? null : mirror.cache().offer(nested);
                     return session.remote.request(nested).thenApply(reply -> {
-                        var effective = offered == null ? reply : offered.restore(reply);
+                        var effective = offered == null ? reply : session.replicaUsage.restore(offered, reply);
                         // 只旁路已确认的压缩区块，队列丢弃、撤销或不可用不改变权威应答。
                         if (mirror != null && current == session && !session.retired && !session.closing)
                             mirror.confirmed(nested, effective);
@@ -841,9 +842,19 @@ public final class WorkerProcess {
         catch (Exception error) { throw new IOException("游戏连接身份登记失败", error); }
     }
 
+    /** 只记进程内累计数。登录和释放两行按同一 runtime 查看，不可相加。 */
+    private static void logReplicaUsage(Session session, String phase) {
+        var reused = session.replicaUsage.snapshot();
+        if (reused.replies() > 0) {
+            LOGGER.info("[P2P-DIAG] event=standby_reuse runtime={} phase={} replies={} hits={} payload_bytes={}",
+                    session.id, phase, reused.replies(), reused.hits(), reused.bytes());
+        }
+    }
+
     /** 房主也通过父进程桥接，确保和副客户端使用完全相同的权威UUID登录路径。 */
     public static int openLocalPlayerBridge() throws IOException {
         Session session = requireSession();
+        logReplicaUsage(session, "login");
         ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(60000);
         ThreadPools.startBlocking("worker-local-login", () -> {
@@ -937,6 +948,7 @@ public final class WorkerProcess {
             if (session.lease != null) {
                 try { session.lease.close(); } catch (IOException failure) { LOGGER.warn("释放计算进程目录锁失败", failure); }
             }
+            logReplicaUsage(session, "closed");
             synchronized (WorkerProcess.class) { if (current == session) current = null; }
             session.closed.complete(null);
         } catch (Throwable failure) {

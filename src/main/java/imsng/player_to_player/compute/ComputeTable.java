@@ -67,9 +67,58 @@ public final class ComputeTable {
         if (next == null || next.stale(now) || !next.score().meetsMemoryRequirement(minFree)) return false;
         Row current = scores.get(incumbent);
         if (current == null || current.stale(now) || !current.score().meetsMemoryRequirement(minFree)) return true;
-        int margin = Math.min(100, Math.max(0, marginPercent));
         return better(next, challenger, current, incumbent, now)
-                && (margin == 0 || next.rank() > current.rank() * (1 + margin / 100d));
+                && (marginPercent <= 0 || exceedsMargin(next.rank(), current.rank(), marginPercent));
+    }
+
+    /** 比较非负整数分数。拆开商和余数避免长整型溢出，恰好达到门槛不能算作超过。 */
+    private static boolean exceedsMargin(long challenger, long incumbent, int marginPercent) {
+        int percent = Math.min(100, Math.max(0, marginPercent));
+        return challenger - incumbent > incumbent / 100 * percent + incumbent % 100 * percent / 100;
+    }
+
+    /**
+     * 选定预取接收者和异常接管者共用这一排序。只选同组仍有实时采样、允许接管且内存达标的副端。
+     * 先取得本轮最高分，再统一比较差距，避免逐对比较产生非传递的结果。门槛内依次偏好已启动
+     * 的 JVM、有本组快照的副端和当前复制接收者。关闭优势门槛后，沿用分数和 UUID 决胜。
+     * 这里只决定准备顺序，成员、写入任期和存档检查仍由实际交接事务负责。
+     */
+    public UUID selectRecovery(UUID source, Collection<UUID> candidates, long minFree,
+                               int marginPercent, UUID incumbent) {
+        if (source == null || candidates == null || candidates.isEmpty()) return null;
+        long now = clock.getAsLong();
+        Map<UUID, Row> eligible = new java.util.HashMap<>();
+        long highest = 0;
+        for (UUID id : candidates) {
+            if (id == null || source.equals(id)) continue;
+            Row row = scores.get(id);
+            if (row == null || row.stale(now) || !row.score().meetsMemoryRequirement(minFree)) continue;
+            RuntimeLoad load = row.load();
+            if (load == null || !source.equals(load.groupId()) || load.frozen() || !load.recoveryReady()) continue;
+            eligible.put(id, row);
+            highest = Math.max(highest, row.rank());
+        }
+        UUID best = null;
+        Row bestRow = null;
+        int bestReadiness = -1;
+        for (var entry : eligible.entrySet()) {
+            Row row = entry.getValue();
+            if (exceedsMargin(highest, row.rank(), marginPercent)) continue;
+            UUID id = entry.getKey();
+            RuntimeLoad load = row.load();
+            int readiness = 0;
+            if (marginPercent > 0) {
+                if (load.prewarmed()) readiness += 4;
+                if (load.replication() && load.replicaChunks() > 0 && load.replicaBytes() > 0) readiness += 2;
+                if (id.equals(incumbent)) ++readiness;
+            }
+            if (readiness > bestReadiness || readiness == bestReadiness && better(row, id, bestRow, best, now)) {
+                best = id;
+                bestRow = row;
+                bestReadiness = readiness;
+            }
+        }
+        return best;
     }
 
     /**

@@ -47,6 +47,27 @@ class ReplicaCacheTest {
     }
 
     @Test
+    void measuredTrafficOnlyCountsValidatedMatchesOfOneWorker() {
+        var cache = new ReplicaCache(128);
+        cache.put(key, data);
+        var offered = cache.offer(request(key));
+        var usage = new ReplicaCache.Usage();
+        var miss = ControlMessage.of(MessageType.CHUNK_DATA, request(key).json(), data);
+        assertSame(miss, usage.restore(offered, miss));
+        var rejected = ControlMessage.of(MessageType.ERROR);
+        assertSame(rejected, usage.restore(offered, rejected));
+        var ack = request(key).json();
+        ack.addProperty("exists", true);
+        ack.addProperty("reuseSha256", Sha256.hex(data));
+        assertArrayEquals(data, usage.restore(offered, ControlMessage.of(MessageType.CHUNK_DATA, ack)).binary());
+        ack.addProperty("z", 1);
+        assertThrows(IllegalArgumentException.class,
+                () -> usage.restore(offered, ControlMessage.of(MessageType.CHUNK_DATA, ack)));
+        assertEquals(new ReplicaCache.Reuse(3, 1, data.length), usage.snapshot());
+        assertEquals(new ReplicaCache.Reuse(0, 0, 0), new ReplicaCache.Usage().snapshot());
+    }
+
+    @Test
     void currentCenterPayloadOrErrorAlwaysWinsOverCachedTerrain() {
         var cache = new ReplicaCache(128);
         cache.put(key, data);
