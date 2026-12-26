@@ -15,6 +15,8 @@ final class TickOutbox {
     private final java.util.ArrayDeque<Runnable> inputs = new java.util.ArrayDeque<>();
     private List<Runnable> staged = List.of();
     private volatile CompletableFuture<Void> pending;
+    // 只供失去父进程后的本机留档使用。这个信号既不完成 pending，也不放行任何普通上传。
+    private final CompletableFuture<Void> isolated = new CompletableFuture<>();
     private boolean sending, closed;
 
     TickOutbox(int capacity) { this.capacity = capacity; }
@@ -36,7 +38,7 @@ final class TickOutbox {
 
     /** 返回 false 表示下一次世界演算必须暂缓，不阻塞控制线程和原版区块等待队列。 */
     boolean poll() {
-        if (closed) return false;
+        if (closed || isolated.isDone()) return false;
         var future = pending;
         if (future == null) return true;
         if (!future.isDone()) return false;
@@ -55,6 +57,17 @@ final class TickOutbox {
         var last = pending;
         return last == null ? CompletableFuture.completedFuture(null) : last;
     }
+
+    /**
+     * 本地隔离时没有可等待的网络结果。先失败再隔离与先隔离再断联都不能中断本机备份。
+     * 普通转移或预卸载必须始终使用 drained()，绝不消费该信号。
+     */
+    CompletableFuture<Void> exitReady() {
+        if (isolated.isDone()) return CompletableFuture.completedFuture(null);
+        return CompletableFuture.anyOf(isolated, drained()).thenApply(ignored -> null);
+    }
+
+    void isolate() { isolated.complete(null); }
 
     /** 跨服准备时恰逢成员退出，中心在写盘前拒绝整帧。保留待发布通知，重采剩余成员。 */
     void retry() {

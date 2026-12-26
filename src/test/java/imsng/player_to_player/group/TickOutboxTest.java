@@ -64,6 +64,30 @@ class TickOutboxTest {
         assertEquals(List.of(1,2,3), output);
     }
 
+    @Test void offlineCaptureSurvivesLostAcknowledgmentWithoutReleasingTheNormalBarrier() {
+        var box = new TickOutbox(3);
+        var ack = new CompletableFuture<Void>();
+        box.enqueue(() -> fail("断开的写者不得继续广播"));
+        box.seal(ack);
+        var normal = box.drained();
+        var stop = box.exitReady();
+        assertFalse(stop.isDone());
+        box.isolate();
+        assertTrue(stop.isDone());
+        assertTrue(box.exitReady().isDone());
+        assertFalse(normal.isDone(), "离线保存绝不能替代交接需要的中心回执");
+        ack.completeExceptionally(new IllegalStateException("IPC 断开"));
+        assertTrue(normal.isCompletedExceptionally());
+        assertFalse(box.poll());
+
+        var failed = new TickOutbox(1);
+        failed.seal(CompletableFuture.failedFuture(new IllegalStateException("连接先断开")));
+        assertTrue(failed.exitReady().isCompletedExceptionally());
+        failed.isolate();
+        assertDoesNotThrow(() -> failed.exitReady().join());
+        assertTrue(failed.drained().isCompletedExceptionally());
+    }
+
     @Test void failingOrClosingWorkersDoNotLeakAnyDeferredPacket() {
         var failed = new TickOutbox(3);
         failed.enqueue(() -> fail("失败的数据不得广播"));

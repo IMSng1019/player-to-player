@@ -86,6 +86,24 @@ class TickFrameTest {
         assertEquals(0, tooSmall.sequence());
     }
 
+    @Test void longClockRunKeepsOneOriginalPayloadAndCanOnlyBeOfferedToItsAuthority() throws Exception {
+        var mirror = new TickFrame.Mirror(65536);
+        long footprint = 0;
+        for (int step = 1; step <= 125; ++step) {
+            var state = encoder.prepare(step, players, Map.of(k, column(step, 21)), false);
+            assertFalse(mirror.apply(UUID.randomUUID(), state.wire()), "不能信任帧里自报的来源");
+            assertTrue(mirror.apply(me, state.wire()));
+            encoder.confirm(state, state.digest());
+            if (step == 1) footprint = mirror.bytes();
+            assertEquals(footprint, mirror.bytes(), "纯时钟增量只保留一份压缩地形");
+        }
+        assertTrue(mirror.contains(k));
+        assertFalse(mirror.contains(remote));
+        assertEquals(column(125, 21), NbtIo.readCompressed(
+                new ByteArrayInputStream(mirror.chunk(k)), NbtAccounter.create(8192)));
+        assertArrayEquals(players.get(me), mirror.player(me));
+    }
+
     @Test void wrongCoordinatesMalformedLengthsAndPartialFramesNeverPublish() throws Exception {
         var tag = column(30, 8);
         tag.putInt("xPos", 13);

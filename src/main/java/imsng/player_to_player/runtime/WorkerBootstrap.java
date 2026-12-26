@@ -29,6 +29,8 @@ import java.util.concurrent.*;
  */
 public final class WorkerBootstrap {
     private static volatile boolean worker;
+    private static volatile TickFrame.Mirror shadow;
+    private static final ReplicaCache.Usage SHADOW_USE = new ReplicaCache.Usage();
     private static WorkerRpc rpc;
     private static ControlClient client;
     private static final Map<MessageType, MessageHandler> FORWARDED = new ConcurrentHashMap<>();
@@ -65,12 +67,11 @@ public final class WorkerBootstrap {
         try {
             Path session = Path.of(raw).toAbsolutePath().normalize();
             // 预热子进程到达模组入口后停在父进程的匿名管道上。尚无 IPC 令牌、组号、
-            // 权威快照或世界访问权。父进程异常退出会关闭管道，绝不退回普通服务端。
+            // 世界访问权。允许在内存中应用已确认候选数据，父进程异常退出仍拒绝启动。
             if (Boolean.getBoolean("p2p.worker.prewarm")) {
                 var logger = org.slf4j.LoggerFactory.getLogger("player_to_player/worker");
                 logger.info("[P2P-DIAG] event=worker_parked");
-                if (System.in.read() != WorkerWarmup.ACTIVATE)
-                    throw new IOException("预热已取消，拒绝打开存档");
+                shadow = ShadowPipe.park(System.in);
                 logger.info("[P2P-DIAG] event=worker_unparked");
             }
             JsonObject spec = JsonUtil.parseObject(Files.readString(session, StandardCharsets.UTF_8));
@@ -85,6 +86,14 @@ public final class WorkerBootstrap {
             context.config().automaticPrimaryRecovery = JsonUtil.getBoolean(spec, "automaticPrimaryRecovery", false);
             context.config().prestageMergeCheckpoints = JsonUtil.getBoolean(spec, "prestageMergeCheckpoints", false);
             context.config().durableTickCommits = JsonUtil.getBoolean(spec, "durableTickCommits", false);
+            if (!context.config().durableTickCommits || !context.config().automaticPrimaryRecovery) shadow = null;
+            if (shadow != null) {
+                org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
+                        "[P2P-DIAG] event=shadow_activated source={} sequence={} chunks={} bytes={}",
+                        shadow.owner(), shadow.sequence(), shadow.size(), shadow.bytes());
+                // 只在晋升初期使用候选，后续载入统一由当前会话接管，避免旧副本长期占用堆。
+                ThreadPools.scheduler().schedule(() -> shadow = null, 120, TimeUnit.SECONDS);
+            }
             context.setMode(NodeMode.CLIENT);
             context.setClientId(UUID.fromString(spec.get("clientId").getAsString()));
             context.setGroupId(UUID.fromString(spec.get("groupId").getAsString()));
@@ -121,7 +130,11 @@ public final class WorkerBootstrap {
                 stopping = true;
                 GroupRuntime.beginLocalExit(UUID.randomUUID()).whenComplete((manifest, failure) -> {
                     server.halt(false);
-                    if (failure != null) RELEASE.countDown();
+                    if (failure != null) {
+                        org.slf4j.LoggerFactory.getLogger("player_to_player/worker").error(
+                                "[P2P-DIAG] event=orphan_capture_failed 失去父进程后无法生成本地退出清单", failure);
+                        RELEASE.countDown();
+                    }
                 });
                 // JVM 退出保险只解除本模组自己的存活屏障；世界仍在保存时不强行结束。
                 ThreadPools.scheduler().schedule(RELEASE::countDown, 120, TimeUnit.SECONDS);
@@ -203,6 +216,9 @@ public final class WorkerBootstrap {
                     WorkerExitBundleStore.write(bundlePath, bundle);
                     if (rpc.connection() == null) {
                         // IPC 永久断开时，原子本地文件即为可保留的最后副本；绝不补发中心提交。
+                        org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
+                                "[P2P-DIAG] event=orphan_saved players={} chunks={}",
+                                bundle.manifest().playerIds().size(), bundle.manifest().chunks().size());
                         RELEASE.countDown();
                         return;
                     }
@@ -564,6 +580,12 @@ public final class WorkerBootstrap {
             rpc.request(WorkerEnvelope.wrap("remote_send", message));
         }
         @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+            if (!isOpen()) return CompletableFuture.failedFuture(new IOException("中心控制通路已断开"));
+            if (shutdown == null && shadow != null && message.type() == MessageType.CHUNK_DATA_REQUEST)
+                return ShadowPipe.request(shadow, message, SHADOW_USE, this::forward);
+            return forward(message);
+        }
+        private CompletableFuture<ControlMessage> forward(ControlMessage message) {
             if (!isOpen()) return CompletableFuture.failedFuture(new IOException("中心控制通路已断开"));
             var envelope = WorkerEnvelope.wrap(shutdown == null ? "remote_request" : "exit_metadata", message);
             if (shutdown != null) envelope.json().addProperty("shutdownId", shutdown.toString());

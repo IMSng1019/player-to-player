@@ -82,6 +82,16 @@ public final class DurableTicks {
         return tick == null ? CompletableFuture.completedFuture(null) : tick.outbox.drained();
     }
 
+    static CompletableFuture<Void> exitReady() {
+        var tick = active;
+        return tick == null ? CompletableFuture.completedFuture(null) : tick.outbox.exitReady();
+    }
+
+    static void isolate() {
+        var tick = active;
+        if (tick != null) tick.outbox.isolate();
+    }
+
     /** 仅供已登录游戏连接的主线程状态通知使用。切换、断开和协议保活不进入此队列。 */
     public static boolean defer(MinecraftServer server, Runnable action) {
         var tick = active;

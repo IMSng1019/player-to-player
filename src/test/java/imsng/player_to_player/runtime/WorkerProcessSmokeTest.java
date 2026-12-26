@@ -205,6 +205,10 @@ class WorkerProcessSmokeTest {
         WorkerProcess.setStopListener(() -> { });
         WorkerProcess.setStoppedFlush(path -> CompletableFuture.completedFuture(null));
         var manifest = imsng.player_to_player.env.EnvironmentScanner.scan(environment, java.util.List.of());
+        boolean checkShadow = promotion && !customRoot;
+        // 控制中心用本测试的有界应答，计算 JVM、匿名管道、回环复制与 Fabric 初始化均走正式实现。
+        if (checkShadow) WorkerProcess.registerForwarders(new ControlClient("127.0.0.1", 1), remote,
+                true, true, true);
         try {
             var settings = Map.of("view-distance", "2", "simulation-distance", "2", "eula", "true");
             if (warm) {
@@ -217,6 +221,21 @@ class WorkerProcessSmokeTest {
                         .contains("event=worker_parked")) {
                     assertTrue(System.nanoTime() < deadline, "预热计算进程没有到达授权等待点");
                     Thread.sleep(50);
+                }
+                if (checkShadow) {
+                    var sample = new TickRelayTest();
+                    var lease = UUID.randomUUID();
+                    var pipe = WorkerProcess.shadowFor(remote);
+                    assertNotNull(pipe);
+                    while (!pipe.ready() && System.nanoTime() < deadline) Thread.sleep(10);
+                    assertTrue(pipe.ready());
+                    for (int tick = 1; tick <= 32; ++tick) {
+                        var state = sample.sample(tick, tick == 1, 512);
+                        var applied = pipe.publish(lease, sample.host, state.wire());
+                        assertNotNull(applied);
+                        assertEquals(tick, applied.sequence());
+                        assertEquals(1, applied.chunks());
+                    }
                 }
                 assertFalse(WorkerProcess.isRunning());
                 assertFalse(Files.exists(folder.resolve("data/world")));
@@ -362,6 +381,7 @@ class WorkerProcessSmokeTest {
             WorkerProcess.closeSession();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
             while (WorkerProcess.isRunning() && System.nanoTime() < deadline) Thread.sleep(20);
+            if (checkShadow) WorkerProcess.clearForwarders(remote);
         }
         assertFalse(WorkerProcess.isRunning(), "子服停止后父进程必须归还IPC和当前实例");
         if (isolate) {
@@ -380,6 +400,10 @@ class WorkerProcessSmokeTest {
             assertEquals(2, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());
         } else if (warm) {
             assertTrue(console.contains("event=worker_unparked"));
+            assertTrue(console.contains("event=shadow_applied"));
+            assertTrue(console.lines().anyMatch(line -> line.contains("event=shadow_activated")
+                    && line.contains("sequence=32 chunks=1")));
+            assertTrue(console.contains("event=tick_mode "));
             assertEquals(1, console.lines().filter(line -> line.contains("event=startup mode=worker")).count());
         }
         assertTrue(console.contains("event=worker_init runtime="));

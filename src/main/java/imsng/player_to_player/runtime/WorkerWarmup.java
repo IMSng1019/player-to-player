@@ -17,7 +17,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * 一次性预热。只允许 WorkerProcess 在同一把锁内摘取候选，摘取后由晋升或取消中的
- * 唯一一方等候安装完成、接收进程和目录锁。预热不持有世界数据、游戏端口或有效会话。
+ * 唯一一方等候安装完成、接收进程和目录锁。预热只允许内存中的候选副本，不打开存档、游戏端口或正式会话。
  */
 final class WorkerWarmup {
     static final int ACTIVATE = 1;
@@ -33,6 +33,7 @@ final class WorkerWarmup {
     final UUID id = UUID.randomUUID();
     final CompletableFuture<Void> launched = new CompletableFuture<>();
     private volatile boolean cancelled;
+    final ShadowPipe shadow = new ShadowPipe();
     WorkerRuntimeLease lease;
     Process process;
     Path working;
@@ -42,7 +43,7 @@ final class WorkerWarmup {
         this.remote = remote;
     }
 
-    void begin(EnvironmentManifest manifest, CompletableFuture<Void> previous) {
+    void begin(EnvironmentManifest manifest, CompletableFuture<Void> previous, long shadowCapacity) {
         ThreadPools.startBlocking("worker-prewarm", () -> {
             try {
                 previous.join();
@@ -56,6 +57,14 @@ final class WorkerWarmup {
                 // spec 只能在正式晋升后由父进程创建。即便此时进程意外退出也无权开始模拟。
                 process = spawn(working, key.savesRoot, key.saveName, root.resolve("session-" + id + ".json"), true);
                 lease.register(process);
+                if (shadowCapacity > 0) {
+                    try { shadow.start(process.getOutputStream(), shadowCapacity); }
+                    catch (IOException error) {
+                        shadow.close();
+                        // 激活管道可能已写入半条命令。销毁未授权候选，晋升时走冷启动。
+                        throw error;
+                    }
+                }
                 LOGGER.info("[P2P-DIAG] event=worker_prewarm runtime={} pid={}", id, process.pid());
             } catch (Exception error) {
                 LOGGER.warn("[P2P-DIAG] event=worker_prewarm_failed runtime={} cause={}", id,
@@ -85,6 +94,7 @@ final class WorkerWarmup {
 
     /** 失效候选永不获得激活字节。等到操作系统确认退出之后才释放同一目录。 */
     void release() {
+        shadow.close();
         if (process != null && process.isAlive()) {
             process.destroyForcibly();
             process.onExit().join();

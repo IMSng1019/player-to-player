@@ -134,21 +134,7 @@ public final class WorkerProcess {
             MEMBER_LOCK.notifyAll();
         }
         client.onDisconnect(connection -> {
-            if (connection == remote) cancelPrewarm(remote);
-            synchronized (MEMBER_LOCK) {
-                if (connection == remote && registeredRemote == remote) {
-                    registeredRemote = null;
-                    recoveryRemote = null;
-                    earlyCheckpointRemote = null;
-                    durableTickRemote = null;
-                    if (standby != null) standby.close();
-                    standby = null;
-                    permissions = null;
-                    members = Map.of();
-                    PlayerDirectory.SESSION.reset();
-                    MEMBER_LOCK.notifyAll();
-                }
-            }
+            if (connection == remote) clearForwarders(remote);
             Session session = current;
             if (connection == remote && session != null && session.remote == remote && session.rpc.connection() != null)
                 session.rpc.request("metadata_disconnect", null).exceptionally(error -> {
@@ -174,6 +160,26 @@ public final class WorkerProcess {
             }
         });
     }
+
+    /** 只撤销对应控制会话。迟到的断开通知不能终止新连接预热中的进程或备用流。 */
+    static void clearForwarders(ControlConnection remote) {
+        if (remote == null) return;
+        cancelPrewarm(remote);
+        synchronized (MEMBER_LOCK) {
+            if (registeredRemote != remote) return;
+            registeredRemote = null;
+            recoveryRemote = null;
+            earlyCheckpointRemote = null;
+            durableTickRemote = null;
+            if (standby != null) standby.close();
+            standby = null;
+            permissions = null;
+            members = Map.of();
+            PlayerDirectory.SESSION.reset();
+            MEMBER_LOCK.notifyAll();
+        }
+    }
+
     private static StandbyMirror createMirror(ControlConnection remote) {
         var context = NodeContext.get();
         var config = context.config();
@@ -191,7 +197,7 @@ public final class WorkerProcess {
                         return config.standbyUploadKiBPerSecond > 0 && isManagedWorld() && connection() == remote;
                     }
                     return group.equals(peer) && config.standbyCacheMiB > 0;
-                });
+                }, durableTickRemote == remote ? () -> shadowFor(remote) : null);
     }
 
     public static StandbyMirror standby(ControlConnection connection) {
@@ -265,6 +271,10 @@ public final class WorkerProcess {
         return process != null && process.isAlive();
     }
 
+    static synchronized ShadowPipe shadowFor(ControlConnection remote) {
+        return parked != null && parked.remote == remote && parked.launched.isDone() ? parked.shadow : null;
+    }
+
     public static synchronized void prewarm(Path folder, Path environment, String worldPath,
                                             Path savesRoot, String saveName, ControlConnection remote,
                                             Map<String, String> properties, EnvironmentManifest manifest,
@@ -273,7 +283,9 @@ public final class WorkerProcess {
         var key = new WorkerWarmup.Key(folder, environment, worldPath, savesRoot, saveName,
                 NodeContext.get().clientId(), runtimeHash, manifest.globalHash(), properties);
         parked = new WorkerWarmup(key, remote);
-        parked.begin(manifest, cooling);
+        long replicaBytes = durableTickRemote == remote && recoveryRemote == remote
+                ? NodeContext.get().config().standbyCacheMiB * 1024L * 1024L : 0;
+        parked.begin(manifest, cooling, replicaBytes);
     }
 
     private static synchronized void cancelPrewarm(ControlConnection remote) {
@@ -331,6 +343,8 @@ public final class WorkerProcess {
             previous.join();
             if (candidate != null) {
                 candidate.launched.join();
+                // 不持有新的游戏会话锁等待副本写入。候选只能读到最后一个完整交付的版本。
+                candidate.shadow.close();
                 if (candidate.process != null && candidate.process.isAlive()) {
                     // 进程和目录锁成对转交。即使玩家此刻取消，也统一由本次会话清理。
                     session.process = candidate.process;
@@ -557,16 +571,20 @@ public final class WorkerProcess {
                             || nested.type() == MessageType.TICK_COMMIT))
                         throw new IOException("已交接的子进程不能继续上传玩家");
                     StandbyMirror mirror = standby(session.remote);
-                    var offered = mirror == null ? null : mirror.cache().offer(nested);
-                    var result = session.remote.request(nested);
+                    // 已预热的子服会自行提议摘要，父进程只在子服没有副本时补充本地缓存。
+                    var offered = mirror == null || nested.json().has("cachedSha256")
+                            ? null : mirror.cache().offer(nested);
+                    var result = ShadowPipe.request(mirror == null ? null : mirror.localShadow(),
+                            nested, session.replicaUsage, session.remote::request);
                     // 区块时间可能需要解压和重新编码，只占用本地有界 IO 池，不阻塞中心连接的 Netty 线程。
                     if (offered != null) result = result.thenApplyAsync(
                             reply -> session.replicaUsage.restore(offered, reply), ThreadPools.io());
                     return result.thenApply(effective -> {
                         // 只旁路已确认的压缩区块，队列丢弃、撤销或不可用不改变权威应答。
-                        if (mirror != null && current == session && !session.retired && !session.closing)
-                            mirror.confirmed(nested, effective);
+                        boolean refresh = mirror != null && current == session && !session.retired
+                                && !session.closing && mirror.confirmed(nested, effective);
                         var envelope = WorkerEnvelope.wrap("remote_reply", effective);
+                        if (refresh) envelope.json().getAsJsonObject("message").addProperty("forceBaseline", true);
                         if (mirror != null && mirror.sending()) envelope.json().addProperty("standby", true);
                         return envelope;
                     });

@@ -194,23 +194,40 @@ public final class TickFrame {
         private UUID session, owner;
         private long sequence, bytes;
         private String digest;
-        private Map<ChunkKey, byte[]> chunks = Map.of();
+        // 新的时钟直接替换旧的两个 long，始终只引用最后一份完整压缩列，避免
+        // 逐刻重压整个世界或在连续运行数小时后积累一条无限增长的引用链。
+        private record Saved(byte[] base, boolean supportsClocks, Column clock) {
+            byte[] read() throws IOException { return clock == null ? base.clone() : clock.restore(base); }
+        }
+        private Map<ChunkKey, Saved> chunks = Map.of();
         private Map<UUID, byte[]> players = Map.of();
 
         public Mirror(long capacity) { this.capacity = capacity; }
 
-        public synchronized boolean apply(byte[] wire) throws IOException {
+        public boolean apply(byte[] wire) throws IOException { return apply(null, wire); }
+
+        /** expectedOwner 取自中心指派的租约，不能用对方载荷自报的身份为它授权。 */
+        public synchronized boolean apply(UUID expectedOwner, byte[] wire) throws IOException {
             TickFrame frame = TickWire.decode(wire);
+            if (expectedOwner != null && !expectedOwner.equals(frame.owner)) return false;
             String hash = Sha256.hex(wire);
             if (session != null && (!session.equals(frame.instance) || !owner.equals(frame.owner))) return false;
             if (frame.sequence <= sequence) return frame.sequence == sequence && hash.equals(digest);
             if (!frame.baseline() && (sequence + 1 != frame.sequence || !frame.previous.equals(digest))) return false;
-            Map<ChunkKey, byte[]> staged = new HashMap<>();
+            Map<ChunkKey, Saved> staged = new HashMap<>();
             long occupied = frame.players.values().stream().mapToLong(value -> value.length).sum();
             if (occupied > capacity) return false;
             for (var change : frame.columns) {
-                byte[] materialized = change.restore(chunks.get(change.key));
-                occupied += materialized.length;
+                Saved materialized;
+                if (change.clockOnly()) {
+                    Saved prior = chunks.get(change.key);
+                    if (prior == null || !prior.supportsClocks) return false;
+                    materialized = new Saved(prior.base, true, change);
+                } else {
+                    // 嵌套类直接取私有数组，不向调用方暴露可变视图。
+                    materialized = new Saved(change.full, supportsClocks(change.key, change.full), null);
+                }
+                occupied += materialized.base.length;
                 if (occupied > capacity) return false;
                 staged.put(change.key, materialized);
             }
@@ -224,7 +241,13 @@ public final class TickFrame {
             return true;
         }
 
-        public synchronized byte[] chunk(ChunkKey key) { return copy(chunks.get(key)); }
+        public synchronized boolean contains(ChunkKey key) { return chunks.containsKey(key); }
+
+        public byte[] chunk(ChunkKey key) throws IOException {
+            Saved value;
+            synchronized (this) { value = chunks.get(key); }
+            return value == null ? null : value.read();
+        }
         public synchronized byte[] player(UUID id) { return copy(players.get(id)); }
         private byte[] copy(byte[] value) { return value == null ? null : value.clone(); }
         public synchronized long sequence() { return sequence; }

@@ -470,7 +470,7 @@ public final class GroupRuntime {
         // 先停止新 claim；预卸载仍可在 preparation 阶段登记，并被 awaitQuiescent 原子纳入。
         claims.beginExitPreparation();
         preUnloads.beginExitPreparation();
-        CompletableFuture.allOf(preUnloads.awaitQuiescent(), DurableTicks.drained()).whenComplete((ignored, preparationError) -> {
+        CompletableFuture.allOf(preUnloads.awaitQuiescent(), DurableTicks.exitReady()).whenComplete((ignored, preparationError) -> {
             if (preparationError != null) {
                 failExitPreparation(future, preparationError);
                 return;
@@ -525,8 +525,11 @@ public final class GroupRuntime {
         var claims = claimClient;
         var uploads = uploadService;
         var unloads = preUnloadService;
-        if (claims == null || uploads == null || unloads == null || canSimulate())
-            return CompletableFuture.failedFuture(new IllegalStateException("离线退出前必须停止实时模拟"));
+        ControlConnection connection = conn();
+        if (claims == null || uploads == null || unloads == null || !isTickFrozen()
+                || connection != null && connection.isOpen())
+            return CompletableFuture.failedFuture(new IllegalStateException("离线退出前必须永久停止实时连接与演算"));
+        DurableTicks.isolate();
         claims.stopPendingLoads();
         uploads.freezeForExit();
         unloads.sealForLocalExit(uploads::enqueue);
