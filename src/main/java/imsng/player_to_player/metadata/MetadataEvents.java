@@ -132,9 +132,7 @@ public final class MetadataEvents {
                 CompoundTag data = MetadataRuntime.capture(server);
                 if (data.contains("DragonFight")) report.put("DragonFight", data.get("DragonFight").copy());
             }
-            JsonObject header = MetadataService.header(snapshot);
-            header.addProperty("action", "state");
-            connection.request(ControlMessage.of(MessageType.METADATA_EVENT, header, MetadataWire.encode(report)));
+            NaturalSpawnBudget.report(server, snapshot, connection, report);
         } catch (Exception error) {
             org.slf4j.LoggerFactory.getLogger("player_to_player/metadata").warn("元数据状态核对失败", error);
         }

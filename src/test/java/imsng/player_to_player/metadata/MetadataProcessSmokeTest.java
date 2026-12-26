@@ -227,6 +227,18 @@ class MetadataProcessSmokeTest {
             waitUntil("输掉竞争的一方可以在最新版本提交新值", Duration.ofSeconds(15),
                     () -> globalBalance(a) == 61 && globalBalance(b) == 61);
             report.addProperty("modLedgerBalance", 61);
+
+            // 只替换统计输入，额度计算、回执传输和计算服 NaturalSpawner 的两层 Mixin 均使用真实实现。
+            a.fixtureMonsters = 155;
+            b.fixtureMonsters = 0;
+            Files.createFile(b.working.resolve("require-spawn-limit"));
+            waitUntil("另一组超额后本组主世界不能继续生成怪物", Duration.ofSeconds(18),
+                    () -> Files.exists(b.working.resolve("spawn-limited")));
+            a.fixtureMonsters = 0;
+            waitUntil("释放额度后能重新自然生成", Duration.ofSeconds(18),
+                    () -> Files.exists(b.working.resolve("spawn-restored")));
+            a.fixtureMonsters = b.fixtureMonsters = -1;
+            report.addProperty("spawnQuotaChecked", true);
             waitUntil("两端首次强加载清单", Duration.ofSeconds(20), () -> a.ticketsReady && b.ticketsReady);
             center.getOutputStream().write("forceload query -1 -17\n".getBytes(StandardCharsets.UTF_8));
             center.getOutputStream().flush();
@@ -634,6 +646,22 @@ class MetadataProcessSmokeTest {
         final AtomicBoolean dropNextPatch = new AtomicBoolean();
         final WorkerRpc rpc;
         final BlockingQueue<ControlMessage> mergeEvents = new LinkedBlockingQueue<>();
+        volatile int fixtureMonsters = -1;
+
+        private ControlMessage withSpawnSample(ControlMessage request) {
+            int monsters = fixtureMonsters;
+            if (monsters < 0 || request.type() != MessageType.METADATA_EVENT
+                    || !"state".equals(JsonUtil.getString(request.json(), "action", ""))) return request;
+            try {
+                var state = MetadataWire.decode(request.binary());
+                if (!state.contains("NaturalSpawns")) throw new IllegalStateException("真实计算服没有发送自然生成样本");
+                state.put("NaturalSpawns", SpawnLedger.write(java.util.Map.of(
+                        "minecraft:overworld", new SpawnLedger.Sample(289,
+                                java.util.Map.of(net.minecraft.world.entity.MobCategory.MONSTER, monsters)),
+                        "minecraft:the_nether", new SpawnLedger.Sample(289, java.util.Map.of()))));
+                return ControlMessage.of(request.type(), request.json(), MetadataWire.encode(state));
+            } catch (IOException failure) { throw new UncheckedIOException(failure); }
+        }
         volatile java.net.Socket stream;
         volatile ControlConnection remote;
         ControlClient control;
@@ -662,7 +690,7 @@ class MetadataProcessSmokeTest {
                     } catch (IOException error) { throw new UncheckedIOException(error); }
                 });
                 if (op.equals("remote_request")) {
-                    ControlMessage request = WorkerEnvelope.unwrap(message);
+                    ControlMessage request = withSpawnSample(WorkerEnvelope.unwrap(message));
                     trace("worker_request", request);
                     if (request.type() == MessageType.METADATA_SNAPSHOT_REQUEST) snapshotRequests.incrementAndGet();
                     if (request.type() == MessageType.METADATA_CATCHUP) catchupRequests.incrementAndGet();
@@ -898,6 +926,37 @@ class MetadataProcessSmokeTest {
 
                     private final net.minecraft.resources.ResourceLocation ledger =
                             new net.minecraft.resources.ResourceLocation("testmod", "balance");
+                    // 在真实模拟进程内创建只用于生成判断的计数器，不发新票也不实际生成实体。
+                    private void checkSpawns(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
+                            throws Exception {
+                        if (!java.nio.file.Files.exists(root.resolve("require-spawn-limit"))
+                                || java.nio.file.Files.exists(root.resolve("spawn-restored"))) return;
+                        var mob = net.minecraft.world.entity.MobCategory.MONSTER;
+                        boolean allow = imsng.player_to_player.metadata.NaturalSpawnBudget.allows("minecraft:overworld", mob, 0);
+                        if (!imsng.player_to_player.metadata.NaturalSpawnBudget.allows("minecraft:overworld",
+                                net.minecraft.world.entity.MobCategory.CREATURE, 0)
+                                || !imsng.player_to_player.metadata.NaturalSpawnBudget.allows("minecraft:the_nether", mob, 0))
+                            return; // 等到收到完整新额度，不能把未收到回复时的暂停当成成功。
+                        boolean limited = java.nio.file.Files.exists(root.resolve("spawn-limited"));
+                        if (allow != limited) return;
+                        var level = server.overworld();
+                        var chunk = new net.minecraft.world.level.chunk.LevelChunk(level, new net.minecraft.world.level.ChunkPos(0, 0));
+                        var state = net.minecraft.world.level.NaturalSpawner.createState(289,
+                                java.util.List.of(), (pos, use) -> {},
+                                new net.minecraft.world.level.LocalMobCapCalculator(level.getChunkSource().chunkMap));
+                        var canSpawn = state.getClass().getDeclaredMethod("canSpawn", net.minecraft.world.entity.EntityType.class,
+                                net.minecraft.core.BlockPos.class, net.minecraft.world.level.chunk.ChunkAccess.class);
+                        canSpawn.setAccessible(true);
+                        var zombie = net.minecraft.world.entity.EntityType.ZOMBIE;
+                        var pos = new net.minecraft.core.BlockPos(0, 64, 0);
+                        if (!Boolean.TRUE.equals(canSpawn.invoke(state, zombie, pos, chunk)))
+                            throw new IllegalStateException("原版生成基线意外失败");
+                        net.minecraft.world.level.NaturalSpawner.spawnForChunk(level, chunk, state, false, false, false);
+                        if (!Boolean.valueOf(allow).equals(canSpawn.invoke(state, zombie, pos, chunk)))
+                            throw new IllegalStateException("实际原版生成入口未执行全局额度");
+                        java.nio.file.Files.createFile(root.resolve(limited ? "spawn-restored" : "spawn-limited"));
+                    }
+
                     private String handled = "";
                     private int reported = -1;
 
@@ -945,6 +1004,7 @@ class MetadataProcessSmokeTest {
                                 var root = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
                                 splitCheckpointProbe(root);
                                 ledgerTick(server, root);
+                                checkSpawns(server, root);
                                 if (java.nio.file.Files.exists(root.resolve("dead-player"))
                                         && !java.nio.file.Files.exists(root.resolve("dead-ready"))) {
                                     var context = imsng.player_to_player.core.NodeContext.get();

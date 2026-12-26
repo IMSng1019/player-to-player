@@ -48,6 +48,7 @@ public final class MetadataService implements AutoCloseable {
     private final Map<UUID, Long> acknowledgements = new HashMap<>();
     private final Map<UUID, SleepReport> sleepReports = new HashMap<>();
     private final Map<UUID, SafetyReport> transferSafety = new java.util.concurrent.ConcurrentHashMap<>();
+    private final SpawnLedger naturalSpawns = new SpawnLedger();
     private record SafetyReport(long tick, long term, boolean safe) { }
     private final MetadataSchedules schedules;
     private record SleepReport(long tick, List<MetadataSleepConsensus.Player> players) { }
@@ -357,7 +358,17 @@ public final class MetadataService implements AutoCloseable {
         checkWorld(request.json(), false);
         UUID group = primaryGroup(connection);
         CompoundTag report = MetadataWire.decode(request.binary());
+        byte[] spawnReply = null;
         if ("state".equals(JsonUtil.getString(request.json(), "action", ""))) {
+            // 与安全报告同序处理，中心只依据当前主端集合分配，拒绝从第三方传入的成员名单。
+            if (report.contains("NaturalSpawns", Tag.TAG_COMPOUND)) {
+                var config = imsng.player_to_player.core.NodeContext.get().config();
+                var allocation = config != null && !config.coordinateNaturalSpawns
+                        ? SpawnLedger.Grant.VANILLA
+                        : naturalSpawns.allocate(group, groups.primariesSnapshot().keySet(), publishedSnapshot.term(),
+                                System.nanoTime(), SpawnLedger.read(report.getCompound("NaturalSpawns")));
+                spawnReply = MetadataWire.encode(allocation.encode());
+            }
             List<MetadataSleepConsensus.Player> players = new ArrayList<>();
             for (Tag entry : report.getList("Players", Tag.TAG_COMPOUND)) {
                 CompoundTag p = (CompoundTag) entry;
@@ -378,7 +389,7 @@ public final class MetadataService implements AutoCloseable {
         }
         JsonObject reply = header(publishedSnapshot);
         reply.addProperty("accepted", true);
-        connection.send(request.reply(MessageType.METADATA_ACK, reply, null));
+        connection.send(request.reply(MessageType.METADATA_ACK, reply, spawnReply));
     }
 
     public static void tick(MinecraftServer server) {

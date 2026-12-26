@@ -23,6 +23,8 @@
 		"PendingEntityMixin",
 		"LevelStateAccess",
 		"MinecartMovementMixin",
+		"NaturalSpawnerMixin",
+		"SpawnStateMixin",
 		"PoiManagerAccess",
 		"SectionStorageAccess",
 		"MinecraftServerMixin",

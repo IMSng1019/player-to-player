@@ -109,6 +109,8 @@ public final class GlobalConfig {
 
     /** 当前组所有在线副端均有已确认的落点和玩家存档时，允许中心服在主端异常掉线后组织重连。 */
     public boolean automaticPrimaryRecovery = true;
+    /** 中心按维度和生物类别协调多组自然生成。关闭时由各计算服单独使用原版限制。 */
+    public boolean coordinateNaturalSpawns = true;
     /** 将合并时的候选区块提前暂存到中心，冻结后只传真正变化的内容与时间戳。 */
     public boolean prestageMergeCheckpoints = true;
 

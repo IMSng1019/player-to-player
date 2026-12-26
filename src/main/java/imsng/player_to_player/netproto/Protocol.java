@@ -29,7 +29,8 @@ public final class Protocol {
     // v14 要求写入端保留第三方区块附加数据，增加跨组强加载查询与只读状态查询。
     // 预同步流新增 CHUNK_CLOCKS(9)，中心检查点和备用副本允许独立校正两个根时间值。
     // 老端重新保存区块时无法保留未知扩展，中心、中转与客户端必须一起升级。
-    public static final int VERSION = 14;
+    // v15 要求计算端能执行全局自然生成额度，并支持注册模组的版本化全局事务。
+    public static final int VERSION = 15;
 
     /** 单帧最大长度（16 MB）：超限视为恶意/损坏连接，立即断开。环境文件按块传输不会超过它。 */
     public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;

@@ -196,6 +196,7 @@ public final class GroupRuntime {
 
     /** 解除接管（SERVER_STOPPED；幂等，只认当前接管的实例）。 */
     public static void detach(MinecraftServer server) {
+        if (managedServer == server) imsng.player_to_player.metadata.NaturalSpawnBudget.clear();
         if (managedServer != server) {
             return;
         }

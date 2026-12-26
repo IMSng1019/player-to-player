@@ -47,7 +47,7 @@ class HelloSessionGuardTest {
         var active = new FakeConnection();
         sessions.handle(active, hello());
         var old = hello();
-        old.json().addProperty("version", 13);
+        old.json().addProperty("version", 14);
         var incompatible = new FakeConnection();
         sessions.handle(incompatible, old);
         assertNull(incompatible.peerId());
