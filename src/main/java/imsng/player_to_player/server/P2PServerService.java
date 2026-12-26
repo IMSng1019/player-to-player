@@ -220,6 +220,13 @@ public final class P2PServerService {
         // 世界 WAL 的 committed 事实比可能仍停留在 pending 的事务元数据更新；
         // 必须在开放网络前合并，确保 ACK 后崩溃仍能继续物化与 ownership 清理。
         exitLedger.restoreDurableCommits(durableJournal.exitCommits());
+        // 只有退出账本中的 cleanupComplete 已经刷盘才能丢弃冗余复合载荷。先核对 WAL
+        // 与事务清单，避免在旧版迁移时跳过尚未完成的正式玩家写入或区块释放。
+        for (var entry : durableJournal.exitCommits().values()) {
+            var manifest = entry.payload().manifest();
+            if (exitLedger.isCleanupComplete(manifest.clientId(), manifest.shutdownId()))
+                durableJournal.retireExit(manifest);
+        }
         ExitPayloadStore exitPayloads = new ExitPayloadStore(
                 paths.exitPayloadsDir(),
                 (playerId, gzipNbt) -> PlayerDataFileStore.write(
@@ -355,6 +362,7 @@ public final class P2PServerService {
 
                     @Override
                     public void completed(imsng.player_to_player.group.ExitManifest manifest) {
+                        durableJournal.retireExit(manifest);
                         exitHandoff.forget(manifest);
                     }
                 },
@@ -470,6 +478,7 @@ public final class P2PServerService {
         pearlHandlers = pearls;
         ownershipChanges = ownershipBroadcaster;
         durableChunkJournal = durableJournal;
+        durableJournal.startMaintenance(config.chunkJournalSegmentMiB * 1024L * 1024L);
         playerTable = players;
         computeTable = computes;
         groupTable = groups;

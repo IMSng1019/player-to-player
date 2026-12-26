@@ -106,6 +106,7 @@
   "p2pUdpPort": 0,
   "p2pIpv6": true,
   "chunkClaimRetrySeconds": 10,
+  "chunkJournalSegmentMiB": 64,
   "minFreeMemoryBytes": 536870912,
   "workerPrewarmMinFreeBytes": 4294967296,
   "geekbenchLookupEnabled": true,
@@ -135,6 +136,7 @@
 - `minFreeMemoryBytes`：成为主客户端所需的最低剩余内存，默认 512 MiB。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。
 - `chunkClaimRetrySeconds`：区块申请被其他组占用后的重试间隔。
+- `chunkJournalSegmentMiB` 为中心服活动区块日志的封段门槛，默认 64 MiB。设为 0 停止封段。**首次封段后旧版本无法直接打开存档**，升级前请阅读[区块日志分段与恢复](docs/CHUNK_JOURNAL.md)并备份。
 - `nonEnvironmentPaths` 同时限制下发和回传，路径相对于服务端根目录。
 - `environmentDynamicPaths` 指定接管前需获取最新版的自建数据目录。`environmentUploadPaths` 默认仅允许主端回传 `config`，显式授权的自建数据目录也会在接管前刷新。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
 - `envSyncViaRelay` 默认关闭。客户端开启后，登录和在线预取优先从独立中转下载文件，中心提供清单并负责回源。
@@ -161,6 +163,7 @@
 player-to-player/
   config.json
   registry/                 # 各维度区块注册表（默认 JSON）
+  chunk-journal/            # 区块权威日志及不可变数据段，必须成套备份
   logs/                     # <玩家名>-latest.log
   proxy-environment/        # 中转端缓存的上游环境快照（仅中转端）
 ```

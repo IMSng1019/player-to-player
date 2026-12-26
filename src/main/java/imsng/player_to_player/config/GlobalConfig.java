@@ -175,6 +175,9 @@ public final class GlobalConfig {
     /** 是否禁用出生点常加载区块（规范：装载了该模组的服务器不加载出生点常加载区块）。 */
     public boolean disableSpawnChunks = true;
 
+    /** 中心服活动区块日志封段门槛（MiB）。0 关闭后续封段，已经封存的段仍须保留。 */
+    public int chunkJournalSegmentMiB = 64;
+
     // ------------------------------------------------------------ 注册表后端
 
     /** MySQL 区块注册表后端（可选；默认用本地 JSON 持久化）。 */
@@ -221,6 +224,7 @@ public final class GlobalConfig {
      * 在加载入口就 clamp 并告警，把问题暴露在配置层而不是网络层。
      */
     private void sanitize() {
+        chunkJournalSegmentMiB = Math.max(0, Math.min(4096, chunkJournalSegmentMiB));
         if (envFileChunkBytes < MIN_ENV_FILE_CHUNK_BYTES
                 || envFileChunkBytes > MAX_ENV_FILE_CHUNK_BYTES) {
             int clamped = Math.max(MIN_ENV_FILE_CHUNK_BYTES,

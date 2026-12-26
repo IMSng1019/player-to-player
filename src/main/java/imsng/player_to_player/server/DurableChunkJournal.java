@@ -17,16 +17,19 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -98,10 +101,21 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
-    private record BatchKey(UUID ownerId, UUID batchId, int sequence) {
+    // 正常批次序号非负。负值只在已封存段内表示退出/合并收据，不占用线上协议编号。
+    record BatchKey(UUID ownerId, UUID batchId, int sequence) implements Comparable<BatchKey> {
+        static BatchKey composite(UUID id, boolean checkpoint) {
+            return new BatchKey(new UUID(0, 0), id, checkpoint ? -2 : -1);
+        }
+
+        @Override
+        public int compareTo(BatchKey other) {
+            int result = ownerId.compareTo(other.ownerId);
+            if (result == 0) result = batchId.compareTo(other.batchId);
+            return result == 0 ? Integer.compare(sequence, other.sequence) : result;
+        }
     }
 
-    private record SeenBatch(long epoch, String sha256, int deltaCount, long bytes) {
+    record SeenBatch(long epoch, String sha256, int deltaCount, long bytes) {
     }
 
     /** 已确认退出记录及其全局耐久 epoch。 */
@@ -252,6 +266,15 @@ public final class DurableChunkJournal implements AutoCloseable {
 
     private final Path wal;
     private final Object lock = new Object();
+    // 只有最后的清单切换与 append 共用 lock，封段和校验期间玩家仍可存档。
+    private final Object compactionLock = new Object();
+    private ChunkJournalCatalog catalog = ChunkJournalCatalog.EMPTY;
+    private java.util.concurrent.ScheduledExecutorService maintenance;
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("player_to_player/journal");
+    private static final int CACHE_BYTES = 16 * 1024 * 1024;
+    private final LinkedHashMap<ChunkKey, Entry> cache = new LinkedHashMap<>(32, 0.75f, true);
+    private long cachedBytes;
+    private int distinctChunks;
     private final Map<BatchKey, SeenBatch> seenBatches = new HashMap<>();
     private final Map<UUID, ExitCommitEntry> exitCommits = new HashMap<>();
     private record Checkpoint(long epoch, String digest) { }
@@ -286,7 +309,12 @@ public final class DurableChunkJournal implements AutoCloseable {
         this.exitPartBytes = exitPartBytes;
         try {
             Files.createDirectories(directory);
+            catalog = ChunkJournalCatalog.recover(wal);
+            nextEpoch.set(catalog.epoch() + 1);
+            for (var segment : catalog.segments()) ticketChanges.addAll(segment.keys());
+            distinctChunks = ticketChanges.size();
             recover();
+            cleanupInterruptedCompaction();
         } catch (IOException e) {
             throw new IllegalStateException("打开区块耐久日志失败: " + wal, e);
         }
@@ -303,7 +331,7 @@ public final class DurableChunkJournal implements AutoCloseable {
         BatchKey batchKey = new BatchKey(ownerId, batch.batchId(), batch.sequence());
         synchronized (lock) {
             ensureOpen();
-            SeenBatch old = seenBatches.get(batchKey);
+            SeenBatch old = receipt(batchKey);
             if (old != null) {
                 if (!old.sha256().equals(digest)) {
                     throw new IllegalArgumentException("批次 ID 重用但载荷不同");
@@ -319,9 +347,16 @@ public final class DurableChunkJournal implements AutoCloseable {
             try (FileChannel channel = FileChannel.open(wal,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                     StandardOpenOption.APPEND)) {
-                writeFully(channel, record);
-                // 这是整个批次唯一的同步刷盘点；调用方收到返回值即可视为 durable。
-                channel.force(true);
+                long start = channel.size();
+                try {
+                    writeFully(channel, record);
+                    // 这是整个批次唯一的同步刷盘点；调用方收到返回值即可视为 durable。
+                    channel.force(true);
+                } catch (IOException | RuntimeException failure) {
+                    // 不允许在半写的帧后继续确认新帧，封段复制尾部也依赖这个完整前缀。
+                    rollbackUnacknowledged(channel, start, failure);
+                    throw failure;
+                }
             } catch (IOException e) {
                 // write/force 抛错时磁盘结果可能不确定。epoch 只能留下空洞，绝不能
                 // 回退后复用，否则完整落盘但 ACK 丢失的旧记录会与后续记录同 epoch。
@@ -339,6 +374,17 @@ public final class DurableChunkJournal implements AutoCloseable {
     /** 无 owner 的工具重载，主要供离线恢复/单测使用。 */
     public AppendResult append(ChunkDeltaBatch batch) {
         return append(new UUID(0L, 0L), batch);
+    }
+
+    private SeenBatch receipt(BatchKey key) {
+        SeenBatch current = seenBatches.get(key);
+        if (current != null) return current;
+        var segments = catalog.segments();
+        for (int i = segments.size() - 1; i >= 0; --i) {
+            SeenBatch found = segments.get(i).lookup(key);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /**
@@ -363,6 +409,11 @@ public final class DurableChunkJournal implements AutoCloseable {
         UUID shutdownId = payload.manifest().shutdownId();
         synchronized (lock) {
             ensureOpen();
+            SeenBatch done = receipt(BatchKey.composite(shutdownId, checkpoint));
+            if (done != null) {
+                if (!done.sha256().equals(digest)) throw new IllegalArgumentException("交接事务已绑定另一份存档");
+                return new AppendResult(done.epoch(), true, payload.chunkDeltas().size(), descriptor.bytes());
+            }
             if (checkpoint) {
                 Checkpoint existing = checkpoints.get(shutdownId);
                 if (existing != null) {
@@ -427,7 +478,22 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
-    /** 查询已耐久确认的退出复合记录。 */
+    /**
+     * 仅在退出账本已耐久保存 cleanupComplete 时调用。此后退出状态由账本回答，
+     * 已应用的玩家内容不得再回放，区块仍由最新索引保存，旧事务仅保留幂等凭证。
+     */
+    void retireExit(ExitManifest manifest) {
+        synchronized (lock) {
+            var entry = exitCommits.get(manifest.shutdownId());
+            if (entry == null) return;
+            if (!entry.payload().manifest().equals(manifest)) throw new IllegalArgumentException("退出清单不一致");
+            seenBatches.put(BatchKey.composite(manifest.shutdownId(), false),
+                    new SeenBatch(entry.durableEpoch(), entry.sha256(), entry.payload().chunkDeltas().size(), 0));
+            exitCommits.remove(manifest.shutdownId());
+        }
+    }
+
+    /** 查询仍需完成清理的退出复合记录。 */
     public Optional<ExitCommitEntry> exitCommit(UUID shutdownId) {
         synchronized (lock) {
             ExitCommitEntry entry = exitCommits.get(shutdownId);
@@ -444,19 +510,60 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
-    /** 返回指定区块最新耐久快照；调用者可以安全修改返回对象的 payload。 */
+    /**
+     * 热段和小型读缓存命中时不碰磁盘。冷读在锁外进行，归并期间若旧段被回收，
+     * 按新目录重查。读取期间出现的新上行永远优先，绝不把旧值塞回缓存。
+     */
     public Optional<Entry> latest(ChunkKey key) {
-        synchronized (lock) {
-            Entry entry = latest.get(key);
-            return entry == null ? Optional.empty()
-                    : Optional.of(new Entry(entry.ownerId(), entry.key(), entry.version(),
-                    entry.durableEpoch(), entry.payload(), entry.sha256()));
+        while (true) {
+            ChunkJournalCatalog source;
+            ChunkJournalSegment disk;
+            synchronized (lock) {
+                Entry hot = latest.get(key);
+                if (hot == null) hot = cache.get(key);
+                if (hot != null) return Optional.of(hot);
+                source = catalog;
+                disk = segmentFor(key);
+                if (disk == null) return Optional.empty();
+            }
+            Entry read;
+            try {
+                read = disk.read(key);
+            } catch (RuntimeException error) {
+                synchronized (lock) {
+                    if (source == catalog && !latest.containsKey(key)) throw error;
+                }
+                continue;
+            }
+            synchronized (lock) {
+                if (source != catalog || latest.containsKey(key)) continue;
+                if (read.payload.length <= CACHE_BYTES && !cache.containsKey(key)) {
+                    cache.put(key, read);
+                    cachedBytes += read.payload.length;
+                    var values = cache.values().iterator();
+                    while (cachedBytes > CACHE_BYTES) {
+                        cachedBytes -= values.next().payload.length;
+                        values.remove();
+                    }
+                }
+                // Entry 的公开 payload() 只返回副本，缓存和所有调用方可以共用不可变 Entry。
+                return Optional.of(read);
+            }
         }
+    }
+
+    private ChunkJournalSegment segmentFor(ChunkKey key) {
+        List<ChunkJournalSegment> segments = catalog.segments();
+        for (int i = segments.size() - 1; i >= 0; --i) {
+            var segment = segments.get(i);
+            if (segment.contains(key)) return segment;
+        }
+        return null;
     }
 
     public boolean contains(ChunkKey key) {
         synchronized (lock) {
-            return latest.containsKey(key);
+            return latest.containsKey(key) || segmentFor(key) != null;
         }
     }
 
@@ -466,33 +573,186 @@ public final class DurableChunkJournal implements AutoCloseable {
 
     public int batchCount() {
         synchronized (lock) {
-            return seenBatches.size();
+            int count = 0;
+            for (BatchKey key : seenBatches.keySet()) if (key.sequence() >= 0) ++count;
+            for (var segment : catalog.segments()) count += segment.batchCount();
+            return count;
         }
     }
 
     public int latestCount() {
+        synchronized (lock) { return distinctChunks; }
+    }
+
+    /** 管理面板只取计数，禁止为了诊断把历史区块载荷读回内存。 */
+    public record StorageStats(int segments, long segmentBytes, int indexedChunks, int hotChunks,
+                               long cacheBytes, int outstandingExits, int outstandingMerges) { }
+
+    public StorageStats storageStats() {
         synchronized (lock) {
-            return latest.size();
+            long bytes = 0;
+            for (var segment : catalog.segments()) bytes += segment.description.bytes();
+            return new StorageStats(catalog.segments().size(), bytes, distinctChunks, latest.size(),
+                    cachedBytes, exitCommits.size(), pendingPlayers.size());
         }
     }
 
-    /** 遍历当前索引，用于后台 MCA 物化；回调不得修改返回 Entry。 */
+    /** 启动时仅对键做快照；逐格读取和物化，不再额外持有整份世界的压缩数据副本。 */
     public void forEachLatest(Consumer<Entry> consumer) {
         Objects.requireNonNull(consumer, "consumer");
-        Map<ChunkKey, Entry> snapshot;
+        Set<ChunkKey> keys;
+        ChunkJournalCatalog current;
         synchronized (lock) {
-            snapshot = new HashMap<>(latest);
+            keys = new LinkedHashSet<>(latest.keySet());
+            current = catalog;
         }
-        snapshot.values().forEach(entry -> consumer.accept(
-                new Entry(entry.ownerId(), entry.key(), entry.version(),
-                        entry.durableEpoch(), entry.payload(), entry.sha256())));
+        for (var segment : current.segments()) keys.addAll(segment.keys());
+        for (ChunkKey key : keys) {
+            if (closed) return;
+            latest(key).ifPresent(consumer);
+        }
+    }
+
+    /**
+     * 后台将达到门槛的热段封存。退出完成标记在独立账本中，合并完成标记在本 WAL 中；
+     * 任一尚未确认就保持原文件，绝不能只按超时删除玩家恢复资料。零值允许管理员延后升级。
+     */
+    void startMaintenance(long targetBytes) {
+        if (targetBytes <= 0) return;
+        synchronized (lock) {
+            ensureOpen();
+            if (maintenance != null) return;
+            maintenance = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                    imsng.player_to_player.util.ThreadPools.namedFactory("p2p-wal"));
+            maintenance.scheduleWithFixedDelay(() -> {
+                try {
+                    compact(targetBytes);
+                } catch (IOException | RuntimeException error) {
+                    if (!closed) LOGGER.warn("世界日志封段失败，保留已确认的存档并稍后重试", error);
+                }
+            }, 1, 30, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    boolean compact(long minimumBytes) throws IOException {
+        synchronized (compactionLock) {
+            final ChunkJournalCatalog previous;
+            final long cutoff, epoch;
+            final Map<ChunkKey, Entry> hot;
+            final Map<BatchKey, SeenBatch> receipts;
+            synchronized (lock) {
+                if (closed || seenBatches.isEmpty() || !exitCommits.isEmpty() || !pendingPlayers.isEmpty())
+                    return false;
+                cutoff = Files.size(wal);
+                previous = catalog;
+                if (cutoff - previous.headerBytes() < minimumBytes) return false;
+                epoch = durableEpoch();
+                hot = new HashMap<>(latest);
+                receipts = new HashMap<>(seenBatches);
+            }
+            long retained = 88L * receipts.size();
+            for (Entry entry : hot.values()) retained += entry.payload.length + 128L;
+            int first = previous.firstToMerge(retained);
+            var sources = previous.segments().subList(first, previous.segments().size());
+            Path directory = wal.getParent();
+            Path next = wal.resolveSibling("chunks.wal.next");
+            UUID id = UUID.randomUUID();
+            Path segmentPath = directory.resolve("chunks-" + id + ".segment");
+            boolean replacing = false;
+            boolean prepared = false;
+            try {
+                var description = ChunkJournalSegment.write(directory, id, sources, hot, receipts);
+                var segment = ChunkJournalSegment.load(directory, description, epoch);
+                var target = previous.appendSegment(segment, first, epoch);
+                target.prepare(next);
+                prepared = true;
+                ChunkJournalCatalog.syncDirectory(directory);
+                // 后台复制已经确认的追赶段。追加时只有整条记录或整个复合事务才会释放 lock。
+                long copied = cutoff;
+                while (true) {
+                    long end;
+                    synchronized (lock) {
+                        if (closed) return false;
+                        end = Files.size(wal);
+                        if (end - copied <= 1024 * 1024) {
+                            ChunkJournalCatalog.copyTail(wal, next, copied, end);
+                            if (Files.size(next) != target.headerBytes() + end - cutoff)
+                                throw new IOException("追赶尾部长度不一致");
+                            replacing = true;
+                            try {
+                                ChunkJournalCatalog.publish(wal, next);
+                            } catch (IOException failure) {
+                                // 明确未改名可继续按原目录写入。结果不明则保留两边且停止追加，
+                                // 避免旧索引继续写入可能已经切换的活动日志。
+                                if (Files.isRegularFile(next, LinkOption.NOFOLLOW_LINKS)) replacing = false;
+                                else closed = true;
+                                throw failure;
+                            }
+                            // 已成功替换后第一时间更新目录，后续清理的失败不能撤销本次提交。
+                            catalog = target;
+                            if (end == cutoff) {
+                                latest.clear();
+                                seenBatches.clear();
+                            } else {
+                                hot.forEach((key, entry) -> {
+                                    if (latest.get(key) == entry) latest.remove(key);
+                                });
+                                receipts.forEach((key, receipt) -> seenBatches.remove(key, receipt));
+                            }
+                            break;
+                        }
+                    }
+                    ChunkJournalCatalog.copyTail(wal, next, copied, end);
+                    copied = end;
+                }
+                ChunkJournalCatalog.syncDirectory(directory);
+                for (var source : sources) discardSegment(source.path);
+                LOGGER.info("[P2P-DIAG] event=wal_compacted epoch={} segments={} hot_chunks={} bytes_before={} bytes_after={}",
+                        epoch, target.segments().size(), hot.size(), cutoff, description.bytes());
+                return true;
+            } finally {
+                if (!replacing) {
+                    if (prepared) discardSegment(next);
+                    discardSegment(segmentPath);
+                }
+            }
+        }
+    }
+
+    /** 只有完整目录及所有已确认帧通过校验后，才允许清退本模块命名的未引用暂存。 */
+    private void cleanupInterruptedCompaction() throws IOException {
+        if (!Files.isRegularFile(wal, LinkOption.NOFOLLOW_LINKS)) return;
+        Path next = wal.resolveSibling("chunks.wal.next");
+        if (!catalog.segments().isEmpty() || Files.isRegularFile(next, LinkOption.NOFOLLOW_LINKS)) {
+            Set<Path> referenced = new java.util.HashSet<>();
+            catalog.segments().forEach(segment -> referenced.add(segment.path));
+            try (var files = Files.newDirectoryStream(wal.getParent(), "chunks-*.segment")) {
+                for (Path file : files) {
+                    String name = file.getFileName().toString();
+                    if (name.matches("chunks-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.segment")
+                            && !referenced.contains(file)) discardSegment(file);
+                }
+            }
+        }
+        discardSegment(next);
+    }
+
+    private static void discardSegment(Path path) {
+        try {
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(path);
+        } catch (IOException error) {
+            LOGGER.warn("旧日志段仍被占用，暂时保留 {}", path.getFileName(), error);
+        }
     }
 
     @Override
     public void close() {
         synchronized (lock) {
             closed = true;
+            if (maintenance != null) maintenance.shutdown();
         }
+        // 跨世界切换前等后台线程释放旧目录，不在 lock 内等待自己。
+        synchronized (compactionLock) { }
     }
 
     private void recover() throws IOException {
@@ -500,8 +760,8 @@ public final class DurableChunkJournal implements AutoCloseable {
             return;
         }
         long fileSize = Files.size(wal);
-        long offset = 0;
-        long lastGood = 0;
+        long offset = catalog.headerBytes();
+        long lastGood = offset;
         boolean incompleteTail = false;
         ExitRecoveryTracker exitRecovery = new ExitRecoveryTracker();
         try (FileChannel channel = FileChannel.open(wal, StandardOpenOption.READ)) {
@@ -611,7 +871,7 @@ public final class DurableChunkJournal implements AutoCloseable {
                         || !MessageDigest.isEqual(payload, hexToBytes(checkpoint.digest()))) {
                     return false;
                 }
-                pendingPlayers.remove(owner);
+                retireCheckpoint(owner, checkpoint);
                 return true;
             }
             if (recordType == RECORD_EXIT_MARKER || recordType == RECORD_CHECKPOINT) {
@@ -652,7 +912,7 @@ public final class DurableChunkJournal implements AutoCloseable {
             ChunkDeltaBatch batch = ChunkDeltaBatch.decode(payload);
             // 恢复时 duplicate 记录是合法的，后面的完整记录仍可继续扫描。
             BatchKey key = new BatchKey(owner, batch.batchId(), batch.sequence());
-            SeenBatch previous = seenBatches.get(key);
+            SeenBatch previous = receipt(key);
             String digestHex = Sha256.hex(payload);
             if (previous != null) {
                 boolean samePayload = previous.sha256().equals(digestHex);
@@ -678,17 +938,33 @@ public final class DurableChunkJournal implements AutoCloseable {
         }
     }
 
-    // 与最新索引一起发布变化。只保留每个坐标最后的不可变 Entry 引用，避免在存盘锁内
-    // 反复解压大型 NBT。原版强加载和传送门索引可由日志恢复，无需再维护第二份持久化文件。
-    private final Map<ChunkKey, Entry> ticketChanges = new HashMap<>();
+    // 启动时封存段仅在内存记录坐标，票据分析按批按需取回 NBT，不把全世界重新读回堆。
+    private final Set<ChunkKey> ticketChanges = new LinkedHashSet<>();
 
     Map<ChunkKey, Entry> drainTicketChanges() {
-        synchronized (ticketChanges) {
-            if (ticketChanges.isEmpty()) return Map.of();
-            Map<ChunkKey, Entry> pending = new HashMap<>(ticketChanges);
-            ticketChanges.clear();
-            return pending;
+        Map<ChunkKey, Entry> pending = new LinkedHashMap<>();
+        int bytes = 0;
+        while (pending.size() < 512 && bytes < 8 * 1024 * 1024) {
+            ChunkKey key;
+            synchronized (ticketChanges) {
+                if (ticketChanges.isEmpty()) break;
+                var iterator = ticketChanges.iterator();
+                key = iterator.next();
+                iterator.remove();
+            }
+            try {
+                var entry = latest(key).orElseThrow();
+                pending.put(key, entry);
+                bytes += entry.payload.length;
+            } catch (RuntimeException error) {
+                synchronized (ticketChanges) {
+                    ticketChanges.add(key);
+                    ticketChanges.addAll(pending.keySet());
+                }
+                throw error;
+            }
         }
+        return pending;
     }
 
     boolean hasTicketChanges() {
@@ -698,9 +974,12 @@ public final class DurableChunkJournal implements AutoCloseable {
     }
 
     private void publishLatest(Entry entry) {
+        if (!contains(entry.key())) distinctChunks++;
+        Entry cached = cache.remove(entry.key());
+        if (cached != null) cachedBytes -= cached.payload.length;
         latest.put(entry.key(), entry);
         synchronized (ticketChanges) {
-            ticketChanges.put(entry.key(), entry);
+            ticketChanges.add(entry.key());
         }
     }
 
@@ -750,6 +1029,7 @@ public final class DurableChunkJournal implements AutoCloseable {
         synchronized (lock) {
             ensureOpen();
             Checkpoint checkpoint = checkpoints.get(id);
+            if (checkpoint == null && receipt(BatchKey.composite(id, true)) != null) return;
             if (checkpoint == null) throw new IllegalArgumentException("检查点不存在");
             if (!pendingPlayers.containsKey(id)) return;
             byte[] payload = hexToBytes(checkpoint.digest());
@@ -768,8 +1048,14 @@ public final class DurableChunkJournal implements AutoCloseable {
             } catch (IOException failure) {
                 throw new IllegalStateException("无法确认检查点玩家文件已持久化", failure);
             }
-            pendingPlayers.remove(id);
+            retireCheckpoint(id, checkpoint);
         }
+    }
+
+    private void retireCheckpoint(UUID id, Checkpoint checkpoint) {
+        pendingPlayers.remove(id);
+        checkpoints.remove(id);
+        seenBatches.put(BatchKey.composite(id, true), new SeenBatch(checkpoint.epoch(), checkpoint.digest(), 0, 0));
     }
 
     private void applyExitCommit(long epoch, ExitCommitPayload payload,

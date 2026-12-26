@@ -76,6 +76,7 @@ public final class IdleSimulation {
     private CompletableFuture<Void> write;
     // 对冻结时尚未完成生成的区块只记票据。等待原版卸载补齐地形，或修正已有 WAL 上的票据。
     private final Map<ChunkKey, CompoundTag> frozenTickets = new HashMap<>();
+    private CompletableFuture<Void> ticketWrite;
     private final Set<ChunkKey> frozen = new HashSet<>();
     private enum Phase { INACTIVE, RUNNING, DRAINING }
     private volatile Phase phase = Phase.INACTIVE;
@@ -380,13 +381,26 @@ public final class IdleSimulation {
     }
 
     // 在途写入和已确认卸载都已结束，只剩没有可用 holder 的少量旧记录。
-    private void finishTickets() {
-        if (frozenTickets.isEmpty()) return;
-        var corrected = new HashMap<ChunkKey, CompoundTag>();
-        frozenTickets.forEach((key, tickets) -> journal.latest(key)
-                .flatMap(entry -> correctTickets(entry, tickets)).ifPresent(tag -> corrected.put(key, tag)));
-        if (!corrected.isEmpty()) persist(corrected);
-        frozenTickets.clear();
+    private boolean finishTickets(boolean wait) {
+        if (frozenTickets.isEmpty() && ticketWrite == null) return true;
+        if (ticketWrite == null) {
+            // 交回无人模拟时可能读取已封存的区块。快照由冻结线程固定，IO 线程不读取世界。
+            var tickets = Map.copyOf(frozenTickets);
+            ticketWrite = CompletableFuture.runAsync(() -> {
+                var corrected = new HashMap<ChunkKey, CompoundTag>();
+                tickets.forEach((key, state) -> journal.latest(key)
+                        .flatMap(entry -> correctTickets(entry, state)).ifPresent(tag -> corrected.put(key, tag)));
+                if (!corrected.isEmpty()) persist(corrected);
+            }, ThreadPools.io());
+        }
+        if (!wait && !ticketWrite.isDone()) return false;
+        try {
+            ticketWrite.join();
+            frozenTickets.clear();
+            return true;
+        } finally {
+            ticketWrite = null;
+        }
     }
 
     public static void tick(MinecraftServer server) {
@@ -417,7 +431,7 @@ public final class IdleSimulation {
         }
         if (phase == Phase.DRAINING || ticks % 20 == 0) flush(false);
         if (phase != Phase.DRAINING || write != null || !pending.isEmpty() || !unloaded()) return;
-        finishTickets();
+        if (!finishTickets(false)) return;
         if (!index.refresh()) return;
         frozen.clear();
         phase = Phase.INACTIVE;
@@ -432,7 +446,7 @@ public final class IdleSimulation {
             if (idle.phase == Phase.RUNNING) idle.freeze();
             if (idle.phase == Phase.DRAINING) {
                 idle.flush(true);
-                idle.finishTickets();
+                idle.finishTickets(true);
             }
         } finally {
             current = null;

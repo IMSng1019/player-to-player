@@ -136,10 +136,19 @@ public final class ChunkDataHandlers {
         if (durableJournal == null) {
             return;
         }
-        List<ChunkDelta> recovered = new java.util.ArrayList<>();
-        durableJournal.forEachLatest(entry -> recovered.add(new ChunkDelta(
-                entry.key(), entry.version(), entry.payload(), entry.sha256())));
-        scheduleBatchMaterialization(recovered);
+        // 索引包含冷数据。单线程逐列投递，定期排空原版 IOWorker，避免启动时一次性
+        // 构造所有 ChunkDelta，或把整个世界积压到异步存储队列里。
+        ThreadPools.io().execute(() -> {
+            try {
+                int[] count = {0};
+                durableJournal.forEachLatest(entry -> {
+                    materializeOne(entry.key(), entry.payload());
+                    if (++count[0] % 512 == 0) flushAll();
+                });
+            } catch (RuntimeException failure) {
+                LOGGER.error("恢复区块后台写入失败，保留日志权威读取", failure);
+            }
+        });
     }
 
     /** 退出 COMMIT 已写入 WAL 后的非阻塞 MCA 物化入口。 */
@@ -157,9 +166,14 @@ public final class ChunkDataHandlers {
     /** 中心接管与组端下发共用同一读取顺序，WAL 领先于异步写入的三种 MCA 文件。 */
     java.util.concurrent.CompletableFuture<Optional<CompoundTag>> readAuthoritative(
             ServerLevel level, ChunkKey key, ChunkPos pos) {
-        Optional<DurableChunkJournal.Entry> durable = durableJournal == null
-                ? Optional.empty() : durableJournal.latest(key);
-        return readTerrain(level, pos, durable).thenCompose(tag -> ChunkState.readColumns(level, pos, tag));
+        return readJournal(key).thenCompose(entry -> readTerrain(level, pos, entry))
+                .thenCompose(tag -> ChunkState.readColumns(level, pos, tag));
+    }
+
+    /** 目录命中可能触发封存段的位置读取，禁止占用 Netty 或 Minecraft 主线程。 */
+    private java.util.concurrent.CompletableFuture<Optional<DurableChunkJournal.Entry>> readJournal(ChunkKey key) {
+        return durableJournal == null ? java.util.concurrent.CompletableFuture.completedFuture(Optional.empty())
+                : java.util.concurrent.CompletableFuture.supplyAsync(() -> durableJournal.latest(key), ThreadPools.io());
     }
 
     private java.util.concurrent.CompletableFuture<Optional<CompoundTag>> readTerrain(
@@ -200,9 +214,9 @@ public final class ChunkDataHandlers {
             return;
         }
         ChunkPos pos = new ChunkPos(key.x(), key.z());
-        Optional<DurableChunkJournal.Entry> durable = durableJournal == null
-                ? Optional.empty() : durableJournal.latest(key);
-        var terrain = readTerrain(level, pos, durable);
+        var authority = registry.claimAuthority(key, peer);
+        var storage = readJournal(key);
+        var terrain = storage.thenCompose(entry -> readTerrain(level, pos, entry));
         terrain.thenCompose(tag -> ChunkState.readColumns(level, pos, tag))
                 .whenCompleteAsync((opt, err) -> {
                     try {
@@ -211,6 +225,11 @@ public final class ChunkDataHandlers {
                             conn.send(error(msg, "read_failed", String.valueOf(err)));
                             return;
                         }
+                        if (!authority.getAsBoolean()) {
+                            conn.send(error(msg, "not_owner", "区块读取期间授权发生变化"));
+                            return;
+                        }
+                        var durable = storage.getNow(Optional.empty());
                         JsonObject out = new JsonObject();
                         out.addProperty("dimension", key.dimension());
                         out.addProperty("x", key.x());
