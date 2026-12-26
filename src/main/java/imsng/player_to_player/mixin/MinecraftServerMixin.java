@@ -66,6 +66,34 @@ public abstract class MinecraftServerMixin {
         }
     }
 
+    @Unique private long player_to_player$drainWait;
+    @Unique private int player_to_player$drainCycles;
+
+    @Inject(method = "stopServer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/network/ServerConnectionListener;stop()V", shift = At.Shift.AFTER))
+    private void player_to_player$measureNetwork(CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+            GroupRuntime.markFreezeStage("network_stopped");
+    }
+
+    @Inject(method = "stopServer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/players/PlayerList;removeAll()V", shift = At.Shift.AFTER))
+    private void player_to_player$measurePlayers(CallbackInfo ci) {
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+            GroupRuntime.markFreezeStage("players_saved");
+    }
+
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "stopServer",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;waitUntilNextTick()V"))
+    private void player_to_player$measureWait(MinecraftServer world,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        if (!GroupRuntime.isManagedServer(world)) { original.call(world); return; }
+        long start = System.nanoTime();
+        original.call(world);
+        player_to_player$drainWait += System.nanoTime() - start;
+        player_to_player$drainCycles++;
+    }
+
     @Inject(method = "stopServer", at = @At("HEAD"))
     private void player_to_player$measureStop(CallbackInfo ci) {
         if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
@@ -75,8 +103,11 @@ public abstract class MinecraftServerMixin {
     @Inject(method = "stopServer", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z"))
     private void player_to_player$measureDrain(CallbackInfo ci) {
-        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this))
+        if (GroupRuntime.isManagedServer((MinecraftServer) (Object) this)) {
             GroupRuntime.markFreezeStage("vanilla_drained");
+            player_to_player$LOGGER.info("[P2P-DIAG] event=vanilla_drain cycles={} wait_ms={}",
+                    player_to_player$drainCycles, player_to_player$drainWait / 1_000_000);
+        }
     }
 
     @Inject(method = "stopServer", at = @At(value = "INVOKE",

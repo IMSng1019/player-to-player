@@ -48,7 +48,7 @@ public abstract class ChunkStorageMixin {
             return; // 非组接管：物理服务端写回 / 单人游戏，均放行不上行
         }
         ChunkUploadService uploads = GroupRuntime.uploads();
-        if (uploads == null || tag == null) {
+        if (GroupRuntime.writerRetired() || uploads == null || tag == null) {
             return;
         }
         ChunkKey key = new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);

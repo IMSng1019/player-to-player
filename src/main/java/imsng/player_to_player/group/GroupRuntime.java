@@ -240,6 +240,7 @@ public final class GroupRuntime {
         IdleTicketClient.stop(server);
         if (claims != null) claims.logSummary("detach", uploads == null ? 0 : uploads.unacknowledgedCount());
         PresyncStore.clear();
+        writerRetired = false;
         claimClient = null;
         uploadService = null;
         preUnloadService = null;
@@ -336,6 +337,7 @@ public final class GroupRuntime {
         // 先撤销本地占用，再放行预卸载屏障；迟到的 release 回调也会看到无权写入。
         claims.forgetAllLocal();
         if (preUnloads != null) preUnloads.retireAfterTransfer();
+        writerRetired = true;
         markFreezeStage("authority_retired");
         LOGGER.info("合并提交后旧组运行时已退休: groupId={}，未决加载结束，等待原版停服", sourceGroup);
     }
@@ -349,6 +351,9 @@ public final class GroupRuntime {
      * 最终态。冻结窗口 = 尾部序列化 + 传输 + ACK 往返，正常在数百毫秒内。
      */
     private static volatile boolean tickFrozen;
+    private static volatile boolean writerRetired;
+    public static boolean writerRetired() { return writerRetired; }
+
     /** 合并冻结的唯一持有者。分离、停服、断连保护都不能被迟到的合并回滚解冻。 */
     private static String transferFreeze;
 
