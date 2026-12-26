@@ -104,7 +104,7 @@ public final class GlobalConfig {
      */
     public long minFreeMemoryBytes = 512L * 1024 * 1024;
 
-    /** 仅加入已运行组时生效。新玩家综合分需要高出此百分比才主动换主，0 恢复旧比较。 */
+    /** 主动换主需超过此优势。异常接管和备用选址在门槛内优先使用预热与副本，0 恢复按分数决胜。 */
     public int primaryScoreMarginPercent = 15;
 
     /** 当前组所有在线副端均有已确认的落点和玩家存档时，允许中心服在主端异常掉线后组织重连。 */

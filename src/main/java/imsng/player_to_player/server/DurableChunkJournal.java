@@ -99,6 +99,9 @@ public final class DurableChunkJournal implements AutoCloseable {
         public byte[] payload() {
             return payload.clone();
         }
+
+        /** 复用快照的应答只需要长度，避免为计量再克隆一次大数组。 */
+        public int payloadLength() { return payload.length; }
     }
 
     // 正常批次序号非负。负值只在已封存段内表示退出/合并收据，不占用线上协议编号。

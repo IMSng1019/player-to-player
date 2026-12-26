@@ -42,18 +42,18 @@ class ChunkDataHandlersWalTest {
     Path temporary;
 
     @Test
-    void onlyExactCompressedJournalBytesMayBeReusedByAnAuthorizedReader() throws Exception {
+    void withoutClockProposalOnlyExactBytesMayBeReusedByAnAuthorizedReader() throws Exception {
         byte[] payload = chunk(7);
         String digest = Sha256.hex(payload);
         var entry = new DurableChunkJournal.Entry(OWNER, KEY, 1, 23, payload, digest);
         var request = imsng.player_to_player.netproto.ControlMessage.of(
                 imsng.player_to_player.netproto.MessageType.CHUNK_DATA_REQUEST);
         request.json().addProperty("cachedSha256", Sha256.hex(chunk(6)));
-        var old = ChunkDataHandlers.replyFromJournal(request, new com.google.gson.JsonObject(), entry);
+        var old = ChunkDataHandlers.replyFromJournal(request, new com.google.gson.JsonObject(), entry, null);
         assertArrayEquals(payload, old.binary());
         assertTrue(!old.json().has("reuseSha256"));
         request.json().addProperty("cachedSha256", digest);
-        var hit = ChunkDataHandlers.replyFromJournal(request, new com.google.gson.JsonObject(), entry);
+        var hit = ChunkDataHandlers.replyFromJournal(request, new com.google.gson.JsonObject(), entry, null);
         assertEquals(0, hit.binary().length);
         assertEquals(digest, hit.json().get("reuseSha256").getAsString());
     }

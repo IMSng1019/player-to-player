@@ -248,7 +248,7 @@ public final class ChunkDataHandlers {
                         if (durable.isPresent() && terrain.getNow(Optional.empty()).orElse(null) == opt.get()) {
                             // 只有补读旧附属列时才创建一份新的地形对象。新 WAL 的压缩字节可直接发送。
                             out.addProperty("exists", true);
-                            conn.send(replyFromJournal(msg, out, durable.get()));
+                            conn.send(replyFromJournal(msg, out, durable.get(), opt.get()));
                             return;
                         }
                         ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
@@ -265,9 +265,20 @@ public final class ChunkDataHandlers {
     }
 
     /** 请求方不能用缓存跳过归属和存档校验。只有完整权威列命中时才省略二进制部分。 */
-    static ControlMessage replyFromJournal(ControlMessage request, JsonObject response, DurableChunkJournal.Entry entry) {
+    static ControlMessage replyFromJournal(ControlMessage request, JsonObject response,
+                                           DurableChunkJournal.Entry entry, CompoundTag decoded) {
         if (entry.sha256().equals(JsonUtil.getString(request.json(), "cachedSha256", ""))) {
             response.addProperty("reuseSha256", entry.sha256());
+            return request.reply(MessageType.CHUNK_DATA, response, null);
+        }
+        // 只有收到本次副本的额外提议才计算无时钟摘要。decoded 必须来自同一条完整 WAL 记录，
+        // 补读过旧版附属列或读取 MCA 的场景不走这里。两个修正值始终取自中心。
+        String base = JsonUtil.getString(request.json(), "cachedClockBaseSha256", "");
+        if (base.length() == 64 && base.equals(imsng.player_to_player.group.CheckpointNbt.replicaBase(entry.key(), decoded))) {
+            response.addProperty("reuseClockBaseSha256", base);
+            response.addProperty("lastUpdate", decoded.getLong("LastUpdate"));
+            response.addProperty("inhabitedTime", decoded.getLong("InhabitedTime"));
+            response.addProperty("payloadBytes", entry.payloadLength());
             return request.reply(MessageType.CHUNK_DATA, response, null);
         }
         return request.reply(MessageType.CHUNK_DATA, response, entry.payload());

@@ -547,8 +547,11 @@ public final class WorkerProcess {
                         throw new IOException("已交接的子进程不能继续上传玩家");
                     StandbyMirror mirror = standby(session.remote);
                     var offered = mirror == null ? null : mirror.cache().offer(nested);
-                    return session.remote.request(nested).thenApply(reply -> {
-                        var effective = offered == null ? reply : session.replicaUsage.restore(offered, reply);
+                    var result = session.remote.request(nested);
+                    // 区块时间可能需要解压和重新编码，只占用本地有界 IO 池，不阻塞中心连接的 Netty 线程。
+                    if (offered != null) result = result.thenApplyAsync(
+                            reply -> session.replicaUsage.restore(offered, reply), ThreadPools.io());
+                    return result.thenApply(effective -> {
                         // 只旁路已确认的压缩区块，队列丢弃、撤销或不可用不改变权威应答。
                         if (mirror != null && current == session && !session.retired && !session.closing)
                             mirror.confirmed(nested, effective);
@@ -846,8 +849,8 @@ public final class WorkerProcess {
     private static void logReplicaUsage(Session session, String phase) {
         var reused = session.replicaUsage.snapshot();
         if (reused.replies() > 0) {
-            LOGGER.info("[P2P-DIAG] event=standby_reuse runtime={} phase={} replies={} hits={} payload_bytes={}",
-                    session.id, phase, reused.replies(), reused.hits(), reused.bytes());
+            LOGGER.info("[P2P-DIAG] event=standby_reuse runtime={} phase={} replies={} hits={} clock_hits={} payload_bytes={}",
+                    session.id, phase, reused.replies(), reused.hits(), reused.clockHits(), reused.bytes());
         }
     }
 

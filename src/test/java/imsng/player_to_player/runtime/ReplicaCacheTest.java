@@ -63,8 +63,8 @@ class ReplicaCacheTest {
         ack.addProperty("z", 1);
         assertThrows(IllegalArgumentException.class,
                 () -> usage.restore(offered, ControlMessage.of(MessageType.CHUNK_DATA, ack)));
-        assertEquals(new ReplicaCache.Reuse(3, 1, data.length), usage.snapshot());
-        assertEquals(new ReplicaCache.Reuse(0, 0, 0), new ReplicaCache.Usage().snapshot());
+        assertEquals(new ReplicaCache.Reuse(3, 1, data.length, 0), usage.snapshot());
+        assertEquals(new ReplicaCache.Reuse(0, 0, 0, 0), new ReplicaCache.Usage().snapshot());
     }
 
     @Test
