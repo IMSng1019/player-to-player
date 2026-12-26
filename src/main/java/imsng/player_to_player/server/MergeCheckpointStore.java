@@ -1,13 +1,20 @@
 package imsng.player_to_player.server;
 
 import imsng.player_to_player.group.PlayerStateNbt;
+import imsng.player_to_player.util.ThreadPools;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BiConsumer;
 
 /**
  * 组交接的世界检查点。注册表移交之前，先把源端冻结时的玩家和区块写入同一个 WAL 事务。
@@ -106,13 +113,53 @@ public final class MergeCheckpointStore {
     }
 
     private void publish(UUID id, Map<UUID, byte[]> players, boolean exportJson) {
-        players.forEach((player, bytes) -> {
+        writePlayers(players, ThreadPools.playerCheckpointExecutor(), (player, bytes) -> {
             if (!PlayerDataFileStore.writeCheckpoint(directory, player, bytes, id, exportJson)) {
                 throw new IllegalStateException("玩家检查点尚未写入，禁止放行合并 " + player);
             }
         });
         journal.markCheckpointApplied(id);
         release(id, players);
+    }
+
+    /**
+     * 不同玩家的文件和临时路径互不相同。每个玩家仍通过原来的条带锁、写入预约与两次
+     * 强制刷盘。一次最多复用一个辅助线程；在世界日志和组锁内绝不能排队等待普通 IO 池，
+     * 因为那个池的其他写者也可能在等待当前事务。关闭或繁忙时直接在调用线程串行完成。
+     */
+    static void writePlayers(Map<UUID, byte[]> players, Executor worker, BiConsumer<UUID, byte[]> write) {
+        if (players.size() < 2) {
+            players.forEach(write);
+            return;
+        }
+        var entries = List.copyOf(players.entrySet());
+        int middle = (entries.size() + 1) / 2;
+        CompletableFuture<Void> background;
+        try {
+            background = CompletableFuture.runAsync(() -> entries.subList(middle, entries.size())
+                    .forEach(entry -> write.accept(entry.getKey(), entry.getValue())), worker);
+        } catch (RejectedExecutionException stopped) {
+            players.forEach(write);
+            return;
+        }
+        // 调用线程写失败也要等另一半彻底结束，随后才能用同一操作号重新安装文件。
+        // try-with-resources 使两边都失败时保留两份原始异常，不会提前写入 WAL 完成标记。
+        try (var pending = new PendingWrites(background)) {
+            entries.subList(0, middle).forEach(entry -> write.accept(entry.getKey(), entry.getValue()));
+        }
+    }
+
+    private record PendingWrites(CompletableFuture<Void> running) implements AutoCloseable {
+        @Override
+        public void close() {
+            try {
+                running.join();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error cause) throw cause;
+                throw failure;
+            }
+        }
     }
 
     private void release(UUID id, Map<UUID, byte[]> players) {

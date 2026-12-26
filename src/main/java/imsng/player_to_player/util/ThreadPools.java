@@ -76,6 +76,14 @@ public final class ThreadPools {
     /** IO 线程池：固定线程数 + 无界队列（任务排队而非新建线程/拒绝）。 */
     private static final ThreadPoolExecutor IO = newIoPool();
 
+    /**
+     * 中心检查点的独立文件写入线程。不与持有会话锁或等待组锁的普通 IO 任务混用。
+     * 单一中心的检查点串行发布，无需按玩家数扩张线程。积压时让调用方同步处理。
+     */
+    private static final ExecutorService PLAYER_CHECKPOINT = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(1),
+            namedFactory("p2p-checkpoint-player"));
+
     /** 计算线程池：按核数固定（至少 1），避免 CPU 密集任务互相挤占。 */
     private static final ExecutorService COMPUTE =
             Executors.newFixedThreadPool(
@@ -218,6 +226,11 @@ public final class ThreadPools {
         return EXIT_BARRIER;
     }
 
+    /** 专用于同一次检查点中不同玩家的落盘，任务内不得反向申请组锁或区块写屏障。 */
+    public static java.util.concurrent.Executor playerCheckpointExecutor() {
+        return PLAYER_CHECKPOINT;
+    }
+
     /** 主客户端接待入站 P2P 会话专用执行器（accept 与读会话头，与 io 池隔离）。 */
     public static ExecutorService hostSessionExecutor() {
         return HOST_SESSION;
@@ -257,6 +270,7 @@ public final class ThreadPools {
         SCHEDULER.shutdown();
         EXIT_BARRIER.shutdown();
         HOST_SESSION.shutdown();
+        PLAYER_CHECKPOINT.shutdown();
         try {
             //noinspection ResultOfMethodCallIgnored
             IO.awaitTermination(2, TimeUnit.SECONDS);
