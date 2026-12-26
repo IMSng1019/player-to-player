@@ -7,7 +7,7 @@ import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 
 /**
- * 玩家上行的连接内顺序与执行时授权门控。
+ * 每次成员归属各有一份玩家上行顺序表，交接时与原成员记录一起撤销。
  * <p>客户端超时不代表服务端IO任务被取消。只有记录已经耐久写入的最高序号，
  * 才能阻止较早排队的上传在最终快照ACK后覆盖新状态。连接采用弱引用键：旧连接
  * 的所有排队任务释放引用后，这份去重状态可回收；新控制连接拥有独立序号空间。</p>
@@ -45,7 +45,6 @@ final class PlayerUploadOrder {
     static boolean isAuthorized(GroupTable groups, UUID peer, UUID playerId) {
         if (groups == null || peer == null || playerId == null) return false;
         // 上行只由正在运行权威集成服的主客户端产生；本人身份不等于当前世界写权限。
-        UUID group = groups.groupOf(playerId);
-        return group != null && peer.equals(groups.primaryOf(group));
+        return groups.playerUploads(peer, playerId) != null;
     }
 }

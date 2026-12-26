@@ -46,7 +46,6 @@ public final class PlayerDataHandlers {
     private final MinecraftServer server;
     private final GroupTable groups;
     private final ExitTransactionHandlers exits;
-    private final PlayerUploadOrder uploadOrder = new PlayerUploadOrder();
 
     private PlayerDataHandlers(MinecraftServer server, GroupTable groups,
                                ExitTransactionHandlers exits) {
@@ -73,12 +72,12 @@ public final class PlayerDataHandlers {
             conn.send(error(msg, "invalid_request", "playerUuid/uploadSequence 缺失、非法或未握手"));
             return;
         }
-        if (!PlayerUploadOrder.isAuthorized(groups, peer, playerId)) {
+        PlayerUploadOrder uploadOrder = groups.playerUploads(peer, playerId);
+        if (uploadOrder == null) {
             conn.send(error(msg, "not_authorized", "只有当前组主客户端可以上传玩家数据"));
             return;
         }
         byte[] gzipNbt = msg.binary();
-        var authority = groups.primaryAuthority(peer);
         ThreadPools.io().execute(() -> {
             try {
                 if (gzipNbt == null || gzipNbt.length == 0) {
@@ -92,8 +91,7 @@ public final class PlayerDataHandlers {
                         // 写回和合并各持一把锁等待对方，并可能在接管之后写入旧背包。
                         () -> groups.withMutationLock(() -> PlayerDataFileStore.withPlayerWriteLock(playerId,
                                 () -> uploadOrder.write(conn, playerId, sequence, digest,
-                                        () -> authority.getAsBoolean()
-                                                && PlayerUploadOrder.isAuthorized(groups, peer, playerId),
+                                        () -> groups.playerUploads(peer, playerId) == uploadOrder,
                                         () -> PlayerDataFileStore.write(dataDir, playerId, gzipNbt)))))) {
                     conn.send(error(msg, "invalid_data",
                             "玩家上行已失去权限、序号冲突、写回失败或退出已冻结"));

@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /**
  * 区块数据面处理器（服务端，Phase 2；DESIGN.md 路线图"区块数据上行与 MCA 单区块写回"）。
@@ -81,6 +82,7 @@ public final class ChunkDataHandlers {
     private final MinecraftServer server;
     private final ChunkRegistry registry;
     private final ChunkWriteCoordinator writes = new ChunkWriteCoordinator();
+    private final ChunkUploadQueue uploadQueue = new ChunkUploadQueue(ThreadPools.io());
     /** 批次 WAL append 与 ownership release 的线性化锁。 */
     private final Object durableBatchLock = new Object();
     /** 运行期批次的耐久索引；为空时保留无 WAL 的单区块写回行为。 */
@@ -255,14 +257,14 @@ public final class ChunkDataHandlers {
             return;
         }
         byte[] gzipNbt = msg.binary();
-        // 解压/校验/写盘全部转 io 池
-        ThreadPools.io().execute(() -> {
+        Predicate<ChunkKey> authority = registry.uploadAuthority(peer);
+        if (!uploadQueue.submit(conn, () -> {
             ExitTransactionHandlers currentExits = exits;
             boolean written = currentExits != null
                     && currentExits.writeRealtimeIfAllowed(conn,
                     () -> durableJournal != null
-                            ? appendLegacySingle(peer, key, gzipNbt, uploadId)
-                            : validateAndWrite(key, peer, gzipNbt, true, false));
+                            ? appendLegacySingle(peer, key, gzipNbt, uploadId, authority)
+                            : authority.test(key) && validateAndWrite(key, peer, gzipNbt, true, false));
             if (!written) {
                 conn.send(error(msg, "upload_rejected", "区块上行被拒: " + key.asString()));
                 return;
@@ -270,15 +272,15 @@ public final class ChunkDataHandlers {
             JsonObject out = new JsonObject();
             out.addProperty("written", true);
             conn.send(msg.reply(MessageType.CHUNK_DATA_UPLOAD, out, null));
-        });
+        })) conn.send(error(msg, "upload_busy", "前序区块写回尚未完成，请重试"));
     }
 
     /** v5 单区块快速路径同样进入 WAL，避免每次实时上行都 flush MCA。 */
     private boolean appendLegacySingle(UUID peer, ChunkKey key, byte[] gzipNbt,
-                                       UUID uploadId) {
+                                       UUID uploadId, Predicate<ChunkKey> authority) {
         synchronized (durableBatchLock) {
             try {
-                if (registry.isExitFrozen(peer)) {
+                if (!authority.test(key)) {
                     return false;
                 }
                 return appendDurableSingle(
@@ -336,11 +338,12 @@ public final class ChunkDataHandlers {
      * 因而 RTT 与区块数量无关，退出时只需等待最后一个批次的 durable ACK。
      */
     private void handleBatch(ControlConnection conn, ControlMessage msg) {
-        ThreadPools.io().execute(() -> {
+        UUID peer = conn.peerId();
+        Predicate<ChunkKey> authority = registry.uploadAuthority(peer);
+        if (!uploadQueue.submit(conn, () -> {
             JsonObject out = new JsonObject();
             boolean accepted = false;
             try {
-                UUID peer = conn.peerId();
                 ChunkDeltaBatch batch = ChunkDeltaBatch.decode(msg.binary());
                 if (peer == null || batch.deltas().isEmpty()
                         || msg.binary().length >= Protocol.MAX_FRAME_BYTES) {
@@ -359,7 +362,7 @@ public final class ChunkDataHandlers {
                 java.util.concurrent.atomic.AtomicReference<DurableChunkJournal.AppendResult>
                         resultRef = new java.util.concurrent.atomic.AtomicReference<>();
                 java.util.function.BooleanSupplier operation = () -> {
-                    resultRef.set(appendValidatedBatch(peer, batch));
+                    resultRef.set(appendValidatedBatch(peer, batch, authority));
                     return true;
                 };
                 accepted = currentExits == null
@@ -381,17 +384,16 @@ public final class ChunkDataHandlers {
                 out.addProperty("written", false);
                 conn.send(msg.reply(MessageType.CHUNK_DATA_BATCH, out, null));
             }
-        });
+        })) conn.send(error(msg, "upload_busy", "前序区块写回尚未完成，请重试"));
     }
 
     private DurableChunkJournal.AppendResult appendValidatedBatch(UUID peer,
-                                                                    ChunkDeltaBatch batch) {
+                                                                    ChunkDeltaBatch batch,
+                                                                    Predicate<ChunkKey> authority) {
         synchronized (durableBatchLock) {
             for (ChunkDelta delta : batch.deltas()) {
                 ChunkKey key = delta.key();
-                UUID owner = registry.ownerOf(key);
-                if (owner == null || !owner.equals(peer)
-                        || registry.isExitFrozen(peer)) {
+                if (!authority.test(key)) {
                     throw new IllegalStateException("批次区块 ownership 校验失败");
                 }
                 try {

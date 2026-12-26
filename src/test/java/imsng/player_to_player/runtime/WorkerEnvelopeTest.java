@@ -7,6 +7,25 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerEnvelopeTest {
+    @Test void localUploadNumbersRemainOrderedAcrossSeparateWorkers() throws Exception {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("uploadSequence", 1234567);
+        var request = WorkerEnvelope.wrap("remote_request", ControlMessage.of(MessageType.PLAYER_DATA_UPLOAD, payload));
+        var previous = new WorkerEnvelope.UploadSequences();
+        long last = previous.forCenter(request).json().get("uploadSequence").getAsLong();
+        payload.addProperty("uploadSequence", 1);
+        var restarted = WorkerEnvelope.wrap("remote_request", ControlMessage.of(MessageType.PLAYER_DATA_UPLOAD, payload));
+        var current = new WorkerEnvelope.UploadSequences();
+        var first = current.forCenter(restarted);
+        assertEquals(first.json(), current.forCenter(restarted).json(), "重试必须保留同一序号");
+        assertEquals(last, previous.forCenter(request).json().get("uploadSequence").getAsLong());
+        assertTrue(first.json().get("uploadSequence").getAsLong() > last, "子进程重启不能倒退父连接上的上行序号");
+        assertEquals(1, payload.get("uploadSequence").getAsLong());
+        payload.addProperty("uploadSequence", Long.MAX_VALUE);
+        var invalid = WorkerEnvelope.wrap("remote_request", ControlMessage.of(MessageType.PLAYER_DATA_UPLOAD, payload));
+        assertThrows(IllegalArgumentException.class, () -> current.forCenter(invalid));
+    }
+
     @Test void keepsNestedRequestIdSeparateFromIpcCorrelationAndPreservesBinary() throws Exception {
         Class<?> type = assertDoesNotThrow(() -> Class.forName(
                 "imsng.player_to_player.runtime.WorkerEnvelope"), "必须隔离父子IPC与远端请求序号");

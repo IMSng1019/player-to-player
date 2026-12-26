@@ -15,6 +15,44 @@ class PlayerUploadOrderTest {
     private final UUID player = UUID.randomUUID();
 
     @Test
+    void newPrimaryOnTheSameControlConnectionCanStartOverAfterMergeAndSplit() {
+        UUID host = UUID.randomUUID();
+        GroupTable groups = new GroupTable();
+        groups.createGroup(player);
+        groups.createGroup(host);
+        var original = groups.playerUploads(player, player);
+        var continuing = groups.playerUploads(host, host);
+        AtomicInteger stored = new AtomicInteger();
+        assertTrue(original.write(connection, player, 1000, "old",
+                () -> groups.playerUploads(player, player) == original, () -> {
+            stored.set(10);
+            return true;
+        }));
+        assertNotNull(groups.mergeGroups(player, host, host));
+        assertNull(groups.playerUploads(player, player));
+        var interim = groups.playerUploads(host, player);
+        assertNotNull(interim);
+        assertSame(continuing, groups.playerUploads(host, host));
+        assertNotNull(groups.splitGroup(host, java.util.Set.of(player), player));
+        var current = groups.playerUploads(player, player);
+        assertSame(continuing, groups.playerUploads(host, host));
+        assertTrue(current.write(connection, player, 1, "new",
+                () -> groups.playerUploads(player, player) == current, () -> {
+            stored.set(41);
+            return true;
+        }));
+        assertEquals(41, stored.get(), "跨进程再次升主的第一帧必须实际落盘");
+        assertFalse(original.write(connection, player, 1001, "late",
+                () -> groups.playerUploads(player, player) == original, () -> {
+            stored.set(-1);
+            return true;
+        }));
+        assertEquals(41, stored.get());
+        groups.mergeGroups(player, host, host);
+        assertNotSame(interim, groups.playerUploads(host, player), "副端再次加入同组不能复用旧写授权");
+    }
+
+    @Test
     void queuedOldFrameCannotOverwriteConfirmedFinalSnapshot() {
         AtomicReference<String> file = new AtomicReference<>("initial");
         assertTrue(uploads.write(connection, player, 9, "new", () -> true,

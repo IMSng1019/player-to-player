@@ -80,6 +80,24 @@ class ClaimBatchTest {
     }
 
     @Test
+    void delayedBatchCannotOverwriteAnyClaimGrantedAfterIngress() {
+        var registry = new ChunkRegistry(null, null, new RegistryMutationJournal(root.resolve("wal")));
+        assertTrue(registry.tryClaim(key(1), group).granted());
+        assertTrue(registry.tryClaim(key(2), group).granted());
+        var before = registry.uploadAuthority(group);
+        assertTrue(registry.tryClaim(key(2), group).granted());
+        assertTrue(registry.release(key(1), group));
+        assertTrue(registry.tryClaim(key(1), group).granted());
+        assertTrue(registry.tryClaim(key(3), group).granted());
+        assertFalse(before.test(key(1)), "同组重领必须撤销排队批次的写权");
+        assertTrue(before.test(key(2)), "同组重试不改变授权");
+        assertFalse(before.test(key(3)), "排队期间首次授权也不能接受旧帧");
+        assertEquals(1, registry.migrate(List.of(key(2)), group, rival));
+        assertEquals(1, registry.migrate(List.of(key(2)), rival, group));
+        assertFalse(before.test(key(2)));
+    }
+
+    @Test
     void invalidLastFrameCannotPublishEarlierGrants() {
         Path file = root.resolve("wal");
         var registry = new ChunkRegistry(null, null, new RegistryMutationJournal(file, 512));

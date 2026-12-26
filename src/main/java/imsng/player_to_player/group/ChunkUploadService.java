@@ -90,6 +90,9 @@ public final class ChunkUploadService {
      * 发送前用摘要去重，避免把已经耐久化的数据重新放入退出事务。
      */
     private final Map<ChunkKey, String> durableHashes = new java.util.HashMap<>();
+    // 每次真正发包之前撤销旧摘要，标明本次请求的版本。中心可能已刷盘但 ACK 丢失，
+    // 此后即使本地内容变回旧值也必须重发。仅该版本的 ACK 可以重新建立基线。
+    private final Map<ChunkKey, Long> sentVersions = new java.util.HashMap<>();
     /** 本地快照版本，仅用于批内去重与诊断，不作为服务端安全边界。 */
     private final Map<ChunkKey, Long> snapshotVersions = new java.util.HashMap<>();
     private long nextSnapshotVersion;
@@ -204,6 +207,24 @@ public final class ChunkUploadService {
                 synchronized (queue) { workerRunning = false; }
                 return;
             }
+            // 先重放未确认批次，再按当前快照数量选择单块/批量路径。不能让新单块越过旧批次。
+            InFlightBatch replay;
+            synchronized (queue) {
+                if (shutdown || exitFrozen || transferPaused) {
+                    workerRunning = false;
+                    return;
+                }
+                replay = inFlightBatch;
+            }
+            if (replay != null) {
+                try {
+                    sendBatch(replay);
+                } catch (Exception error) {
+                    scheduleRetry(null, error);
+                    return;
+                }
+                continue;
+            }
             List<Candidate> candidates;
             try {
                 candidates = collectCandidates();
@@ -308,7 +329,7 @@ public final class ChunkUploadService {
         }
         retryScheduler.accept(() -> {
             synchronized (queue) {
-                if (!workerRunning && !queue.isEmpty()
+                if (!workerRunning && (!queue.isEmpty() || inFlightBatch != null)
                         && !shutdown && !exitFrozen && !transferPaused && conn.isOpen()) {
                     workerRunning = true;
                     executor.execute(this::drainLoop);
@@ -334,6 +355,7 @@ public final class ChunkUploadService {
             if (shutdown || exitFrozen || transferPaused || queue.get(candidate.key()) != candidate.tag()) {
                 return;
             }
+            markSent(candidate);
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_UPLOAD, json, candidate.gzip()));
             lastRequest = responseFuture;
@@ -349,15 +371,6 @@ public final class ChunkUploadService {
     }
 
     private void sendBatches(List<Candidate> candidates) throws Exception {
-        InFlightBatch replay;
-        synchronized (queue) {
-            replay = inFlightBatch;
-        }
-        if (replay != null) {
-            sendBatch(replay);
-            return;
-        }
-
         List<ChunkDelta> deltas = new ArrayList<>(candidates.size());
         for (Candidate candidate : candidates) {
             deltas.add(ChunkDelta.of(candidate.key(), candidate.version(), candidate.gzip()));
@@ -429,6 +442,7 @@ public final class ChunkUploadService {
             if (shutdown || exitFrozen || transferPaused || inFlightBatch != pending) {
                 return;
             }
+            pending.candidates().forEach(this::markSent);
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_BATCH, json, pending.encoded()));
             inFlightBatchRequest = responseFuture;
@@ -480,10 +494,17 @@ public final class ChunkUploadService {
         return null;
     }
 
+    /** 必须在 queue 锁内且在 request 之前调用，覆盖发送方法同步抛错的情况。 */
+    private void markSent(Candidate candidate) {
+        durableHashes.remove(candidate.key());
+        sentVersions.put(candidate.key(), candidate.version());
+    }
+
     private void markDurable(Candidate candidate) {
         String digest = Sha256.hex(candidate.gzip());
         synchronized (queue) {
-            // 先记录 durable 基线，再按对象身份清理，避免旧 ACK 覆盖新版本状态。
+            // forget 已撤销旧请求时，即使同坐标重新申领也不能更新摘要或触发通知。
+            if (!sentVersions.remove(candidate.key(), candidate.version())) return;
             durableHashes.put(candidate.key(), digest);
         }
         if (claimedPredicate.test(candidate.key())) {
@@ -618,6 +639,7 @@ public final class ChunkUploadService {
             queue.remove(key);
             unacknowledgedSnapshots.remove(key);
             durableHashes.remove(key);
+            sentVersions.remove(key);
             snapshotVersions.remove(key);
         }
         if (requestToCancel != null) {
@@ -651,7 +673,7 @@ public final class ChunkUploadService {
         synchronized (queue) {
             if (!transferPaused) return;
             transferPaused = false;
-            if (!workerRunning && !queue.isEmpty() && !exitFrozen && !shutdown) {
+            if (!workerRunning && (!queue.isEmpty() || inFlightBatch != null) && !exitFrozen && !shutdown) {
                 workerRunning = true;
                 executor.execute(this::drainLoop);
             }
@@ -682,6 +704,7 @@ public final class ChunkUploadService {
             queue.clear();
             unacknowledgedSnapshots.clear();
             durableHashes.clear();
+            sentVersions.clear();
             snapshotVersions.clear();
         }
     }

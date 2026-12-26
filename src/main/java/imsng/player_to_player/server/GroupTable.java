@@ -37,7 +37,13 @@ public final class GroupTable {
     /** groupId → 组信息。 */
     private final Map<UUID, GroupInfo> groups = new ConcurrentHashMap<>();
     /** clientId → 所属 groupId（反向索引）。 */
-    private final Map<UUID, UUID> memberToGroup = new ConcurrentHashMap<>();
+    // 同一个 UUID 经并组、再分离后可以重新成为同名组的主端，甚至沿用原 TCP 连接。
+    // 以“这一次成员归属”持有上行顺序表。成员离组即撤销写权，旧 IO 任务只持有旧对象，
+    // 不能把旧序号带进新任期。未换组的接管方及其成员则必须保持原序号。
+    private record Membership(UUID group, PlayerUploadOrder uploads) {
+        Membership(UUID group) { this(group, new PlayerUploadOrder()); }
+    }
+    private final Map<UUID, Membership> memberToGroup = new ConcurrentHashMap<>();
 
     /** 写路径互斥锁。 */
     private final Object lock = new Object();
@@ -71,7 +77,7 @@ public final class GroupTable {
         }
 
         private boolean isFollower(UUID client, GroupInfo group) {
-            return client != null && group == groups.get(group.groupId()) && group.groupId().equals(memberToGroup.get(client))
+            return client != null && group == groups.get(group.groupId()) && group.groupId().equals(groupOf(client))
                     && !client.equals(group.primaryClientId());
         }
 
@@ -141,7 +147,7 @@ public final class GroupTable {
                     ConcurrentHashMap.newKeySet());
             info.members().add(primaryClientId);
             groups.put(primaryClientId, info);
-            memberToGroup.put(primaryClientId, primaryClientId);
+            memberToGroup.put(primaryClientId, new Membership(primaryClientId));
             LOGGER.info("组已创建: groupId={} (主客户端)", primaryClientId);
             return info;
         }
@@ -165,7 +171,7 @@ public final class GroupTable {
                 return false;
             }
             info.members().add(clientId);
-            memberToGroup.put(clientId, groupId);
+            memberToGroup.put(clientId, new Membership(groupId));
             LOGGER.info("副客户端 {} 加入组 {}", clientId, groupId);
             return true;
         }
@@ -187,10 +193,11 @@ public final class GroupTable {
     /** 锁内清理实现（见 {@link #removeClient}）。 */
     private UUID removeClientLocked(UUID clientId) {
         environmentTails.invalidate(clientId);
-        UUID groupId = memberToGroup.remove(clientId);
-        if (groupId == null) {
+        Membership old = memberToGroup.remove(clientId);
+        if (old == null) {
             return null;
         }
+        UUID groupId = old.group();
         GroupInfo info = groups.get(groupId);
         if (info == null) {
             return null;
@@ -199,7 +206,7 @@ public final class GroupTable {
             // 主客户端离线：整组解散，成员反向索引一并清理
             groups.remove(groupId);
             for (UUID member : info.members()) {
-                memberToGroup.remove(member, groupId);
+                if (groupId.equals(groupOf(member))) memberToGroup.remove(member);
             }
             LOGGER.info("组 {} 已解散（主客户端 {} 离线，{} 名成员）",
                     groupId, clientId, info.members().size());
@@ -212,7 +219,19 @@ public final class GroupTable {
 
     /** 查客户端所属组；无归属返回 null。 */
     public UUID groupOf(UUID clientId) {
-        synchronized (lock) { return memberToGroup.get(clientId); }
+        synchronized (lock) {
+            Membership member = memberToGroup.get(clientId);
+            return member == null ? null : member.group();
+        }
+    }
+
+    /** 入队时捕获，写盘前在同一把组表锁下按对象身份复核。玩家离组再返回也视为新任期。 */
+    PlayerUploadOrder playerUploads(UUID primary, UUID player) {
+        synchronized (lock) {
+            Membership member = memberToGroup.get(player);
+            if (member == null || !primary.equals(primaryOf(member.group()))) return null;
+            return member.uploads();
+        }
     }
 
     /** 查组的主客户端；组不存在返回 null。 */
@@ -283,7 +302,9 @@ public final class GroupTable {
             if (continuing != null) continuing.members().addAll(members);
             else groups.put(newPrimary, merged);
             for (UUID member : merged.members()) {
-                memberToGroup.put(member, newPrimary);
+                if (continuing == null || !newPrimary.equals(groupOf(member))) {
+                    memberToGroup.put(member, new Membership(newPrimary));
+                }
             }
             LOGGER.info("组已合并: {} + {} → {} (主客户端 {}, {} 名成员)",
                     groupA, groupB, newPrimary, newPrimary, merged.members().size());
@@ -345,7 +366,7 @@ public final class GroupTable {
             fresh.members().addAll(departing);
             groups.put(newPrimary, fresh);
             for (UUID member : departing) {
-                memberToGroup.put(member, newPrimary);
+                memberToGroup.put(member, new Membership(newPrimary));
             }
             LOGGER.info("组已分离: {} 名成员离开组 {} 组成新组 {}（主客户端 {}）",
                     departing.size(), groupId, newPrimary, newPrimary);

@@ -87,7 +87,8 @@ class ChunkDataHandlersWalTest {
             ChunkDataHandlers handlers = ChunkDataHandlers.register(
                     routes, null, registry, journal);
             Method appendBatch = ChunkDataHandlers.class.getDeclaredMethod(
-                    "appendValidatedBatch", UUID.class, ChunkDeltaBatch.class);
+                    "appendValidatedBatch", UUID.class, ChunkDeltaBatch.class, java.util.function.Predicate.class);
+            var original = registry.uploadAuthority(OWNER);
             appendBatch.setAccessible(true);
 
             byte[] finalState = chunk(10);
@@ -132,7 +133,7 @@ class ChunkDataHandlersWalTest {
             CompletableFuture<Boolean> lateWrite = CompletableFuture.supplyAsync(() -> {
                 lateStarted.countDown();
                 try {
-                    return invokeBatch(appendBatch, handlers, lateBatch);
+                    return invokeBatch(appendBatch, handlers, lateBatch, original);
                 } finally {
                     lateFinished.countDown();
                 }
@@ -154,6 +155,9 @@ class ChunkDataHandlersWalTest {
                     "运行期批次不得插入最终 WAL 写入与 ownership 提交之间");
             assertTrue(!lateWrite.get(5, TimeUnit.SECONDS),
                     "ownership 删除后迟到批次必须被拒绝");
+            assertTrue(registry.tryClaim(KEY, OWNER).granted());
+            assertTrue(!invokeBatch(appendBatch, handlers, lateBatch, original),
+                    "即使原组重新取得同一坐标，也不能补写上轮的旧批次");
             assertArrayEquals(finalState,
                     journal.latest(KEY).orElseThrow().payload());
         } finally {
@@ -164,9 +168,9 @@ class ChunkDataHandlersWalTest {
 
     private static boolean invokeBatch(Method appendBatch,
                                        ChunkDataHandlers handlers,
-                                       ChunkDeltaBatch batch) {
+                                       ChunkDeltaBatch batch, java.util.function.Predicate<ChunkKey> authority) {
         try {
-            appendBatch.invoke(handlers, OWNER, batch);
+            appendBatch.invoke(handlers, OWNER, batch, authority);
             return true;
         } catch (InvocationTargetException e) {
             if (e.getCause() instanceof IllegalStateException) {

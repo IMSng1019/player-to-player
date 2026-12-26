@@ -33,12 +33,10 @@ public final class PlayerStateUploadService {
     private static final Logger LOGGER =
             LoggerFactory.getLogger("player_to_player/player-upload");
 
-    /**
-     * 协议v7的上行序号跨集成服实例延续。同一控制连接可能经历多次主→副→主，
-     * 若每次新建上行器从1编号，服务端会把新宿主合法更新视为旧帧。进程重启会建立
-     * 新控制连接，服务端按连接对象隔离序号空间，因此不需要把该计数写入磁盘。
-     */
+    /** 子进程内序号跨上行器保持，父进程 WorkerEnvelope 在转发时加上本次计算进程的号段。 */
     private static final AtomicLong UPLOAD_SEQUENCE = new AtomicLong();
+    /** 同一玩家仅允许一条在途写。不同玩家独立等待，避免拥塞时无限放大中心刷盘压力。 */
+    private static final int MAX_IN_FLIGHT = 4;
 
     private final ControlConnection connection;
     private final Executor executor;
@@ -56,7 +54,8 @@ public final class PlayerStateUploadService {
 
     private boolean workerRunning;
     private boolean transferPaused;
-    private CompletableFuture<ControlMessage> lastRequest;
+    private final Map<UUID, CompletableFuture<ControlMessage>> inFlight = new java.util.HashMap<>();
+    private final Set<UUID> deferred = new HashSet<>();
     private volatile boolean shutdown;
 
     public PlayerStateUploadService(ControlConnection connection, Executor executor,
@@ -72,13 +71,14 @@ public final class PlayerStateUploadService {
         }
         synchronized (pending) {
             if (shutdown) return;
+            deferred.remove(playerId);
             pending.put(playerId, new QueuedState(state.copy(), UPLOAD_SEQUENCE.incrementAndGet()));
             startWorkerLocked();
         }
     }
 
     /**
-     * 分离最终玩家状态走与实时上行相同的串行 worker。仅在本快照（或其后的更新）
+     * 分离最终玩家状态与该玩家的实时上行共用串行通路。仅在本快照（或其后的更新）
      * 收到 durable ACK 后完成，防止“直接另发最终包”被较早的实时包反向覆盖。
      */
     public CompletableFuture<Void> offerConfirmed(UUID playerId, CompoundTag state) {
@@ -93,6 +93,7 @@ public final class PlayerStateUploadService {
             CompletableFuture<Void> future = new CompletableFuture<>();
             confirmations.computeIfAbsent(playerId, ignored -> new ArrayList<>())
                     .add(new Confirmation(version, future));
+            deferred.remove(playerId);
             pending.put(playerId, new QueuedState(state.copy(), version));
             startWorkerLocked();
             return future;
@@ -101,77 +102,85 @@ public final class PlayerStateUploadService {
 
     private void startWorkerLocked() {
         // 失联后保留最新 NBT 供最终本地保存。退出重连不会恢复这一代玩家写权。
-        if (!workerRunning && !pending.isEmpty() && !shutdown && !transferPaused && connection.isOpen()) {
+        if (!workerRunning && !pending.isEmpty() && !shutdown && !transferPaused
+                && inFlight.size() < MAX_IN_FLIGHT && connection.isOpen()) {
             workerRunning = true;
             executor.execute(this::drainLoop);
         }
     }
 
+    /**
+     * 编码仅使用一个工作线程，不阻塞等待网络。轮到某玩家后就把它移到队尾，即使新的
+     * offer 在编码、等待响应时覆盖同一键，也不会长时间抢占其他玩家的机会。
+     */
     private void drainLoop() {
-        while (!shutdown) {
-            UUID playerId;
+        while (true) {
+            UUID id;
             QueuedState state;
             synchronized (pending) {
-                Map.Entry<UUID, QueuedState> entry = pending.entrySet().stream()
-                        .findFirst().orElse(null);
-                if (entry == null || transferPaused || !connection.isOpen()) {
+                if (shutdown || transferPaused || !connection.isOpen() || inFlight.size() >= MAX_IN_FLIGHT) {
                     workerRunning = false;
                     return;
                 }
-                playerId = entry.getKey();
-                state = entry.getValue();
+                id = pending.keySet().stream()
+                        .filter(key -> !inFlight.containsKey(key) && !deferred.contains(key))
+                        .findFirst().orElse(null);
+                if (id == null) {
+                    workerRunning = false;
+                    return;
+                }
+                state = pending.remove(id);
+                pending.put(id, state);
             }
             try {
                 byte[] gzip = PlayerStateNbt.encode(state.tag());
-                boolean duplicate;
-                CompletableFuture<ControlMessage> responseFuture = null;
+                CompletableFuture<ControlMessage> request;
                 synchronized (pending) {
-                    // 编码在锁外；真正发包前与shutdown使用同一锁，避免权限移交后再启动旧上行。
-                    if (shutdown) return;
-                    if (transferPaused) {
-                        workerRunning = false;
-                        return;
-                    }
-                    if (pending.get(playerId) != state) continue;
-                    duplicate = !uncertainWrites.contains(playerId)
-                            && Arrays.equals(confirmed.get(playerId), gzip);
-                    if (!duplicate) {
+                    // 与 pauseForTransfer 共用发包临界区，迁移不会漏等正在派发的玩家。
+                    if (shutdown || transferPaused || !connection.isOpen() || pending.get(id) != state) continue;
+                    if (!uncertainWrites.contains(id) && Arrays.equals(confirmed.get(id), gzip)) {
+                        request = null;
+                    } else {
                         JsonObject json = new JsonObject();
-                        json.addProperty("playerUuid", playerId.toString());
-                        // 重试复用QueuedState，因此序号和内容稳定；新快照才取新序号。
+                        json.addProperty("playerUuid", id.toString());
                         json.addProperty("uploadSequence", state.version());
-                        // 在真实request前标记：即使request抛错/超时，服务端也可能已经排队。
-                        // 只有后续完整ACK才能恢复去重，普通实时offer与最终offerConfirmed共用。
-                        uncertainWrites.add(playerId);
-                        responseFuture = connection.request(ControlMessage.of(
-                                MessageType.PLAYER_DATA_UPLOAD, json, gzip));
-                        lastRequest = responseFuture;
+                        uncertainWrites.add(id);
+                        request = connection.request(ControlMessage.of(MessageType.PLAYER_DATA_UPLOAD, json, gzip))
+                                .orTimeout(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                        inFlight.put(id, request);
                     }
                 }
-                if (duplicate) {
-                    confirm(playerId, state, gzip);
+                if (request == null) {
+                    confirm(id, state, gzip);
                     continue;
                 }
-                ControlMessage response = responseFuture.get(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-                if (response.type() != MessageType.PLAYER_DATA
-                        || !JsonUtil.getBoolean(response.json(), "written", false)) {
-                    throw new IllegalStateException("玩家实时上行未获写盘确认");
-                }
-                confirm(playerId, state, gzip);
-            } catch (Exception e) {
-                synchronized (pending) {
-                    workerRunning = false;
-                }
-                if (!connection.isOpen()) return;
-                LOGGER.warn("玩家实时状态上行失败，保留最新状态等待重试: {}", playerId, e);
-                retryScheduler.accept(() -> {
-                    synchronized (pending) {
-                        startWorkerLocked();
-                    }
+                request.whenComplete((reply, error) -> {
+                    if (error != null) failed(id, state, error);
+                    else if (reply == null || reply.type() != MessageType.PLAYER_DATA
+                            || !JsonUtil.getBoolean(reply.json(), "written", false)) {
+                        failed(id, state, new IllegalStateException("玩家实时上行未获写盘确认"));
+                    } else confirm(id, state, gzip);
                 });
-                return;
+            } catch (Exception error) {
+                failed(id, state, error);
             }
         }
+    }
+
+    /** 退避只作用于失败的那个版本，较新的快照可以直接取代它，其他玩家继续发送。 */
+    private void failed(UUID id, QueuedState state, Throwable error) {
+        synchronized (pending) {
+            inFlight.remove(id);
+            if (shutdown || !connection.isOpen()) return;
+            if (pending.get(id) == state) deferred.add(id);
+            startWorkerLocked();
+        }
+        LOGGER.warn("玩家实时状态上行失败，保留最新状态等待重试: {}", id, error);
+        retryScheduler.accept(() -> {
+            synchronized (pending) {
+                if (pending.get(id) == state && deferred.remove(id)) startWorkerLocked();
+            }
+        });
     }
 
     /** ACK只确认不晚于该快照的等待者，较新的最终快照仍须等待自己的写盘。 */
@@ -179,11 +188,11 @@ public final class PlayerStateUploadService {
         List<CompletableFuture<Void>> completed = new ArrayList<>();
         synchronized (pending) {
             if (shutdown) return;
+            inFlight.remove(playerId);
             confirmed.put(playerId, gzip.clone());
             uncertainWrites.remove(playerId);
-            if (pending.get(playerId) == state) {
-                pending.remove(playerId);
-            }
+            QueuedState current = pending.remove(playerId);
+            if (current != null && current != state) pending.put(playerId, current);
             List<Confirmation> waiting = confirmations.get(playerId);
             if (waiting != null) {
                 waiting.removeIf(confirmation -> {
@@ -193,6 +202,7 @@ public final class PlayerStateUploadService {
                 });
                 if (waiting.isEmpty()) confirmations.remove(playerId);
             }
+            startWorkerLocked();
         }
         completed.forEach(future -> future.complete(null));
     }
@@ -218,8 +228,7 @@ public final class PlayerStateUploadService {
         synchronized (pending) {
             if (shutdown) throw new IllegalStateException("玩家上行已停止，无法开始迁移");
             transferPaused = true;
-            return lastRequest == null || lastRequest.isDone()
-                    ? CompletableFuture.completedFuture(null) : lastRequest.thenApply(ignored -> null);
+            return CompletableFuture.allOf(inFlight.values().toArray(CompletableFuture[]::new));
         }
     }
 
@@ -238,6 +247,8 @@ public final class PlayerStateUploadService {
             confirmations.values().forEach(list -> list.forEach(c -> abandoned.add(c.future())));
             confirmations.clear();
             pending.clear();
+            inFlight.clear();
+            deferred.clear();
         }
         abandoned.forEach(future -> future.completeExceptionally(
                 new IllegalStateException("玩家上行器在最终状态确认前停止")));

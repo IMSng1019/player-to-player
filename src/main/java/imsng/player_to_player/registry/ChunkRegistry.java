@@ -56,8 +56,9 @@ public final class ChunkRegistry {
     /** 自动 checkpoint 周期（秒）；ACK 前变更已在 WAL，周期任务只负责压缩快照。 */
     private static final long AUTO_PERSIST_SECONDS = 30;
 
-    /** 占用信息：占用组 + 授予时刻（诊断用）。 */
-    public record ClaimInfo(UUID groupId, long claimedAtMillis) {
+    /** grantVersion 仅在本次进程内比较。跨重启没有有效的旧连接或 IO 任务。 */
+    public record ClaimInfo(UUID groupId, long claimedAtMillis, long grantVersion) {
+        public ClaimInfo(UUID groupId, long claimedAtMillis) { this(groupId, claimedAtMillis, 0); }
     }
 
     /**
@@ -337,7 +338,8 @@ public final class ChunkRegistry {
             if (!additions.isEmpty()) {
                 journal.appendPuts(additions, groupId);
                 long now = System.currentTimeMillis();
-                for (ChunkKey key : additions) claims.put(key, new ClaimInfo(groupId, now));
+                long grant = changeVersion.get() + 1;
+                for (ChunkKey key : additions) claims.put(key, new ClaimInfo(groupId, now, grant));
                 markDirtyLocked();
             }
         }
@@ -785,7 +787,7 @@ public final class ChunkRegistry {
                         && !manifestChunks.contains(entry.getKey()));
                 long now = System.currentTimeMillis();
                 for (ChunkKey key : manifestChunks) {
-                    claims.put(key, new ClaimInfo(groupId, now));
+                    claims.put(key, new ClaimInfo(groupId, now, changeVersion.get() + 1));
                 }
                 removeRecoveryLocked(groupId);
                 exitFrozenGroups.add(groupId);
@@ -932,7 +934,7 @@ public final class ChunkRegistry {
     private void migrateLocked(UUID from, UUID to, List<ChunkKey> moving, MergeDecision decision) {
         if (moving.isEmpty() && decision == null) return;
         Map<ChunkKey, ClaimInfo> updated = moving.isEmpty() ? claims : new ConcurrentHashMap<>(claims);
-        ClaimInfo next = new ClaimInfo(to, System.currentTimeMillis());
+        ClaimInfo next = new ClaimInfo(to, System.currentTimeMillis(), changeVersion.get() + 1);
         for (ChunkKey key : moving) updated.put(key, next);
         if (decision == null) journal.appendMigrateGroup(from, to);
         else {
@@ -1030,7 +1032,7 @@ public final class ChunkRegistry {
             if (!actual.isEmpty()) {
                 journal.appendMigrateKeys(from, to, actual);
                 for (ChunkKey key : actual) {
-                    claims.put(key, new ClaimInfo(to, System.currentTimeMillis()));
+                    claims.put(key, new ClaimInfo(to, System.currentTimeMillis(), changeVersion.get() + 1));
                     migrated++;
                 }
             }
@@ -1057,6 +1059,20 @@ public final class ChunkRegistry {
             }
         }
         return result;
+    }
+
+    /**
+     * 网络线程只固定收帧时已经发布的注册表版本，不展开批次或阻塞等刷盘。
+     * IO 线程在写回屏障内逐格核对，即使同名组重新取得原坐标，新的授权代次也会更大。
+     * 正在发布中的新 grant 暂按未生效处理，合法主端可在收到授权后重试。
+     */
+    public Predicate<ChunkKey> uploadAuthority(UUID group) {
+        long received = changeVersion.get();
+        return key -> {
+            ClaimInfo info = claims.get(key);
+            return info != null && info.grantVersion() <= received
+                    && info.groupId().equals(group) && !isExitFrozen(group);
+        };
     }
 
     /** 查询区块占用组；空闲返回 null。 */

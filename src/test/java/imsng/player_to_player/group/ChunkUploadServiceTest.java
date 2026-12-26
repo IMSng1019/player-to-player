@@ -262,6 +262,77 @@ class ChunkUploadServiceTest {
     }
 
     @Test
+    void lostWriteThenReturnToPreviousBytesMustBeDurableAgain() {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(success());
+        connection.responses.add(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException()));
+        connection.responses.add(success());
+        Queue<Runnable> retries = new ArrayDeque<>();
+        var service = new ChunkUploadService(connection, GROUP_ID, Runnable::run, retries::add, key -> true);
+        service.enqueue(KEY, chunkAt(1));
+        service.enqueue(KEY, chunkAt(2));
+        service.enqueue(KEY, chunkAt(1));
+        retries.remove().run();
+
+        assertEquals(3, connection.requests.get(), "第二版可能已经落盘，不能用第一版摘要吞掉第三版");
+        assertNull(service.latestUnacknowledged(KEY));
+        var first = connection.messages.remove();
+        connection.messages.remove();
+        var last = connection.messages.remove();
+        assertTrue(java.util.Arrays.equals(first.binary(), last.binary()));
+        org.junit.jupiter.api.Assertions.assertNotEquals(first.json().get("uploadId"), last.json().get("uploadId"));
+    }
+
+    @Test
+    void exitMustKeepFinalSnapshotForEveryUncertainWriteInBatch() {
+        ChunkKey second = new ChunkKey("minecraft:overworld", -6, 0);
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(batchSuccess());
+        connection.responses.add(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException()));
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        var service = new ChunkUploadService(connection, GROUP_ID, tasks::add, tasks::add, key -> true);
+        for (int i = 1; i <= 2; ++i) {
+            service.enqueue(KEY, chunkAt(i));
+            service.enqueue(second, chunkAt(second, 10 * i));
+            tasks.remove().run();
+        }
+        service.freezeForExit();
+        service.enqueue(KEY, chunkAt(1));
+        service.enqueue(second, chunkAt(second, 10));
+        service.compactForExit();
+        assertEquals(chunkAt(1), service.latestUnacknowledged(KEY));
+        assertEquals(chunkAt(second, 10), service.latestUnacknowledged(second));
+    }
+
+    @Test
+    void exitCompactionCannotDiscardEarlierContentOnLostSingleAck() {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(success());
+        connection.responses.add(CompletableFuture.failedFuture(new java.io.IOException("dropped")));
+        var service = new ChunkUploadService(connection, GROUP_ID, Runnable::run, ignored -> { }, key -> true);
+        service.enqueue(KEY, chunkAt(1));
+        service.enqueue(KEY, chunkAt(2));
+        service.freezeForExit();
+        service.enqueue(KEY, chunkAt(1));
+        service.compactForExit();
+        assertEquals(chunkAt(1), service.latestUnacknowledged(KEY));
+    }
+
+    @Test
+    void lateSingleAckAfterForgetDoesNotConfirmANewClaimWithTheSameBytes() {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(success());
+        connection.responses.add(success());
+        var service = new ChunkUploadService(connection, GROUP_ID, Runnable::run, ignored -> { }, key -> true);
+        connection.beforeResponse = () -> {
+            service.forget(KEY);
+            service.enqueue(KEY, chunkAt(1));
+        };
+        service.enqueue(KEY, chunkAt(1));
+        assertEquals(2, connection.requests.get(), "已释放的旧授权不能给新授权建立内容基线");
+    }
+
+    @Test
     void identicalSnapshotAfterDurableAcknowledgementIsNotUploadedAgain() {
         FakeConnection connection = new FakeConnection();
         connection.responses.add(success());
@@ -582,6 +653,7 @@ class ChunkUploadServiceTest {
     }
 
     private static final class FakeConnection implements ControlConnection {
+        private Runnable beforeResponse;
         private final Queue<CompletableFuture<ControlMessage>> responses =
                 new ArrayDeque<>();
         private final Queue<ControlMessage> messages = new ArrayDeque<>();
@@ -597,6 +669,11 @@ class ChunkUploadServiceTest {
                 requests.incrementAndGet();
                 messages.add(message);
                 notifyAll();
+            }
+            if (beforeResponse != null) {
+                var action = beforeResponse;
+                beforeResponse = null;
+                action.run();
             }
             return responses.remove();
         }

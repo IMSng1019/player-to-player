@@ -69,6 +69,7 @@ public final class WorkerProcess {
         final Map<String, Consumer<String>> progress = new ConcurrentHashMap<>();
         final ExecutorService streamExecutor = Executors.newFixedThreadPool(2, ThreadPools.namedFactory("worker-stream"));
         final WorkerRpc rpc;
+        final WorkerEnvelope.UploadSequences uploads = new WorkerEnvelope.UploadSequences();
         final String token;
         final Path sessionFile, bundleFile;
         volatile Path workingDirectory;
@@ -475,7 +476,10 @@ public final class WorkerProcess {
                 throw new IOException("本地隔离退出期间禁止写入中心");
             switch (op) {
                 case "remote_request" -> {
-                    return session.remote.request(WorkerEnvelope.unwrap(message)).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
+                    ControlMessage nested = session.uploads.forCenter(message);
+                    if (session.retired && nested.type() == MessageType.PLAYER_DATA_UPLOAD)
+                        throw new IOException("已交接的子进程不能继续上传玩家");
+                    return session.remote.request(nested).thenApply(reply -> WorkerEnvelope.wrap("remote_reply", reply));
                 }
                 case "exit_metadata" -> {
                     ControlMessage nested = WorkerEnvelope.unwrap(message);

@@ -25,6 +25,77 @@ class PlayerStateUploadServiceTest {
             UUID.fromString("9207ce8d-2b04-4fd8-a9f7-a437ce1211a0");
 
     @Test
+    void repeatedlyChangingFirstPlayerCannotStarveTheSecondPlayer() {
+        FakeConnection connection = new FakeConnection();
+        for (int i = 0; i < 12; i++) connection.responses.add(success());
+        Queue<Runnable> tasks = new ArrayDeque<>();
+        var service = new PlayerStateUploadService(connection, tasks::add, tasks::add);
+        UUID second = UUID.randomUUID();
+        service.offer(PLAYER_ID, playerAt(1));
+        service.offer(second, playerAt(2));
+        connection.beforeReply = () -> {
+            if (connection.requests < 9) service.offer(PLAYER_ID, playerAt(connection.requests + 2));
+        };
+        tasks.remove().run();
+        assertEquals(second, connection.sent.get(1));
+    }
+
+    @Test
+    void failedPlayerDoesNotBlockOthersAndItsRetryKeepsTheSequence() {
+        FakeConnection connection = new FakeConnection();
+        connection.responses.add(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException()));
+        connection.responses.add(success());
+        connection.responses.add(success());
+        Queue<Runnable> tasks = new ArrayDeque<>(), retry = new ArrayDeque<>();
+        var service = new PlayerStateUploadService(connection, tasks::add, retry::add);
+        UUID second = UUID.randomUUID();
+        service.offer(PLAYER_ID, playerAt(1));
+        var saved = service.offerConfirmed(second, playerAt(2));
+        tasks.remove().run();
+        assertTrue(saved.isDone() && !saved.isCompletedExceptionally(), "另一名玩家不能跟着等待超时退避");
+        retry.remove().run();
+        tasks.remove().run();
+        assertEquals(java.util.List.of(PLAYER_ID, second, PLAYER_ID), connection.sent);
+        assertEquals(connection.sequences.get(0), connection.sequences.get(2));
+    }
+
+    @Test
+    void oneSlowPlayerDoesNotBlockAnotherButTransferWaitsForAll() throws Exception {
+        FakeConnection connection = new FakeConnection();
+        var slow = new CompletableFuture<ControlMessage>();
+        var other = new CompletableFuture<ControlMessage>();
+        connection.responses.add(slow);
+        connection.responses.add(other);
+        connection.responses.add(success());
+        var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var service = new PlayerStateUploadService(connection, pool, ignored -> { });
+            service.offer(PLAYER_ID, playerAt(1));
+            assertTrue(connection.first.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            var newer = service.offerConfirmed(PLAYER_ID, playerAt(2));
+            var another = service.offerConfirmed(UUID.randomUUID(), playerAt(3));
+            assertTrue(connection.second.await(2, java.util.concurrent.TimeUnit.SECONDS),
+                    "不同玩家应能分别等待回执");
+            var barrier = service.pauseForTransfer();
+            other.complete(success().join());
+            another.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(barrier.isDone());
+            assertFalse(newer.isDone());
+            slow.complete(success().join());
+            barrier.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(2, connection.requests);
+            service.resumeAfterAbort();
+            newer.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(3, connection.requests);
+        } finally {
+            slow.complete(success().join());
+            other.complete(success().join());
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void disconnectedWorkerRetainsPlayerWithoutResubmitting() throws Exception {
         FakeConnection connection = new FakeConnection();
         Queue<Runnable> tasks = new ArrayDeque<>();
@@ -199,6 +270,11 @@ class PlayerStateUploadServiceTest {
                 new ArrayDeque<>();
         private int requests;
         private ControlMessage lastRequest;
+        private Runnable beforeReply;
+        private final java.util.concurrent.CountDownLatch first = new java.util.concurrent.CountDownLatch(1);
+        private final java.util.concurrent.CountDownLatch second = new java.util.concurrent.CountDownLatch(2);
+        private final java.util.List<UUID> sent = new java.util.ArrayList<>();
+        private final java.util.List<Long> sequences = new java.util.ArrayList<>();
 
         @Override
         public void send(ControlMessage message) {
@@ -208,6 +284,11 @@ class PlayerStateUploadServiceTest {
         public CompletableFuture<ControlMessage> request(ControlMessage message) {
             requests++;
             lastRequest = message;
+            sent.add(UUID.fromString(message.json().get("playerUuid").getAsString()));
+            sequences.add(message.json().get("uploadSequence").getAsLong());
+            first.countDown();
+            second.countDown();
+            if (beforeReply != null) beforeReply.run();
             return responses.remove();
         }
 
