@@ -76,6 +76,23 @@ public abstract class MinecraftServerMixin {
         return GroupControlTasks.tickWait((MinecraftServer) (Object) this, elapsed);
     }
 
+    /** 退休后的独立计算实例已经停止模拟。普通存盘、快速退出、中心和单人世界一律不改顺序。 */
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "saveAllChunks",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;save(Lnet/minecraft/util/ProgressListener;ZZ)V"),
+            require = 0)
+    private void player_to_player$retiredLevel(net.minecraft.server.level.ServerLevel level,
+            net.minecraft.util.ProgressListener listener, boolean flush, boolean skip,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        MinecraftServer server = (MinecraftServer) (Object) this;
+        if (!flush || skip || !server.isStopped() || !GroupRuntime.writerRetired()
+                || !GroupRuntime.isManagedLevel(level) || !server.isSameThread()) {
+            original.call(level, listener, flush, skip);
+            return;
+        }
+        imsng.player_to_player.group.RetiredFlush.dimension(level.getChunkSource().chunkMap,
+                () -> original.call(level, listener, flush, skip));
+    }
+
     @Unique private long player_to_player$drainWait;
     @Unique private int player_to_player$drainCycles;
 

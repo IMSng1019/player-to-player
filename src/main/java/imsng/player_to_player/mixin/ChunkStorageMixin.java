@@ -37,6 +37,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ChunkStorage.class)
 public abstract class ChunkStorageMixin {
 
+    /** IOWorker 已经收到原版带 force 的请求。只允许当前维度的退休屏障代为执行这一次 join。 */
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "flushWorker",
+            at = @At(value = "INVOKE", remap = false,
+                    target = "Ljava/util/concurrent/CompletableFuture;join()Ljava/lang/Object;"), require = 0)
+    private Object player_to_player$joinTerrain(java.util.concurrent.CompletableFuture<?> pending,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Object> original) {
+        if (GroupRuntime.writerRetired() && imsng.player_to_player.group.RetiredFlush.defer(
+                this, pending, () -> original.call(pending))) return null;
+        return original.call(pending);
+    }
+
     @Inject(method = "write", at = @At("HEAD"))
     private void player_to_player$captureChunkWrite(ChunkPos pos, CompoundTag tag, CallbackInfo ci) {
         // 只关心 ChunkMap 的区块写（ChunkStorage 也被其他存储场景实例化）

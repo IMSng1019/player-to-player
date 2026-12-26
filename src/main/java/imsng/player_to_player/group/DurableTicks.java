@@ -77,6 +77,18 @@ public final class DurableTicks {
 
     public static boolean enabled() { return active != null; }
 
+    /** 每次实际封帧最多一次宽限。已经暂停的控制轮次、合并和离线收尾不延长。 */
+    static java.util.function.BooleanSupplier commitWindow(
+            MinecraftServer server, java.util.function.BooleanSupplier elapsed) {
+        var tick = active;
+        if (tick == null || tick.server != server || tick.held || !tick.armed || tick.failed
+                || GroupRuntime.isTickFrozen() || GroupRuntime.exitPending()) return elapsed;
+        var pending = tick.outbox.drained();
+        if (pending.isDone()) return elapsed;
+        return new CommitWindow(elapsed, pending, () -> !server.isRunning() || !tick.current()
+                || GroupRuntime.isTickFrozen() || GroupRuntime.exitPending(), System::nanoTime);
+    }
+
     static CompletableFuture<Void> drained() {
         var tick = active;
         return tick == null ? CompletableFuture.completedFuture(null) : tick.outbox.drained();
@@ -152,6 +164,8 @@ public final class DurableTicks {
             tick.send(capture, tick.forceBaseline).whenComplete((ignored, error) -> {
                 if (error == null) done.complete(null);
                 else done.completeExceptionally(error);
+                // 只唤醒已绑定的事件循环，任何游戏包与世界写入仍在主线程放行。
+                java.util.concurrent.locks.LockSupport.unpark(server.getRunningThread());
             });
         } catch (Exception failure) { tick.fail(failure); }
     }

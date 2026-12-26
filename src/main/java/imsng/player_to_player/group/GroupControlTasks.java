@@ -52,8 +52,9 @@ public final class GroupControlTasks {
      * stopServer 也会调用同一等待入口来处理保存依赖，必须原样保留那个条件。
      */
     public static BooleanSupplier tickWait(MinecraftServer server, BooleanSupplier elapsed) {
-        if (!isCurrent(server)) return elapsed;
-        return tickWait(elapsed, server::isRunning, GroupRuntime::writerRetired, server.isStopped());
+        if (!isCurrent(server) || server.isStopped()) return elapsed;
+        var deadline = DurableTicks.commitWindow(server, elapsed);
+        return tickWait(deadline, server::isRunning, GroupRuntime::writerRetired, server.isStopped());
     }
 
     static BooleanSupplier tickWait(BooleanSupplier elapsed, BooleanSupplier running,

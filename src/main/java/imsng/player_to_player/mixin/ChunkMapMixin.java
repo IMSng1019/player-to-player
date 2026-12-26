@@ -357,6 +357,15 @@ public abstract class ChunkMapMixin {
                 + " 最近拒绝=" + diagnostics.lastDeniedAtMillis() + "ms";
     }
 
+    /** 仅作用于原版整批保存末尾的 flushWorker，缺少兼容注入点时退回原版同步实现。 */
+    @WrapOperation(method = "saveAllChunks", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkMap;flushWorker()V"), require = 0)
+    private void player_to_player$finalTerrainFlush(ChunkMap map, Operation<Void> original) {
+        if (GroupRuntime.writerRetired())
+            imsng.player_to_player.group.RetiredFlush.terrain(map, () -> original.call(map));
+        else original.call(map);
+    }
+
     // -------------------------------------------- 注入点三：物理服务端存盘取消
     @Inject(method = "save", at = @At("HEAD"), cancellable = true)
     private void player_to_player$blockPhysicalServerSave(
