@@ -35,6 +35,13 @@ Select-String -LiteralPath .\logs\latest.log -Pattern 'WARN|ERROR|Exception|time
 | 空白区块或模拟暂停 | 计算进程中查 `chunk_blocked` 的 `blocking_group` 和 `mergeable`，以及 `chunk_claim_failed`、`chunk_fetch_failed`、`chunk_decode_failed`。对照 `metadata_resync` 到 `metadata_acked` 的任期和版本。 |
 | 合并、分离或主端退出卡住 | 用同一 UUID 搜索 `tx`、`shutdownId` 和计时日志的 `id`，查 `merge_*`、`split_*`、`exit_*`、`handoff_*`。中心服发出 `redirect_sent` 后，再到留服客户端确认实际登录和可玩时间。 |
 
+## 断主、预同步与存储
+
+- 断主时先看中心的 `recovery_prepare` 和 `recovery_committed`。客户端可能先记录 `secondary_wait_center`。确定实际恢复时间请看同一事务的 `workflow=primary_lost` 和 `phase=playable`。没有足够的玩家与落点证明时，中心保留原有的断连恢复路径。
+- 预热是否命中看 `worker_prewarm_hit`。搜索 `event=standby_reuse`，按相同的 `runtime` 查找 `phase=closed` 查看最终累计量。`clock_hits` 包含在 `hits` 内，`payload_bytes` 只统计中心省下的压缩载荷。详情见[备用副本验证](verification/2026-12-26-primary-recovery.md)。
+- 合并时用 `checkpoint_reuse` 查看实际复用的预存列。计算服日志里的冻结窗口到尾部确认截止，`freeze.total_ms` 包含旧世界停服。渲染端同一笔 `workflow=merge` 的 `phase=playable` 还包括重新登录。三个时间段互相重叠，不能相加。
+- 封段时查 `wal_compacted` 和整个区块日志目录的大小。发现目录或帧校验失败，先停服并保留整个目录，按[恢复说明](CHUNK_JOURNAL.md)核对备份。
+
 ## 读数口径
 
 - `group` 标识组，`primary` 标识主端。换主后组号可能改变。先用事务号定位新组，再按新组查后续连接。

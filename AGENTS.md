@@ -9,7 +9,7 @@ This is a Fabric 1.20.4 mod targeting Java 17. Common and server code lives unde
 Use the checked-in Gradle wrapper; on Unix, replace `.\gradlew.bat` with `./gradlew`.
 
 - `.\gradlew.bat build`: compiles, remaps, and runs configured checks. The mod JAR is written to `build/libs/`.
-- `.\gradlew.bat test`: runs Gradle tests; no automated test suite is currently committed.
+- Run `.\gradlew.bat test` for the standard JUnit 5 suite. The [README](README.md#构建与测试) lists the opt-in multi-process checks.
 - `.\gradlew.bat runClient`: launches a development Minecraft client.
 - `.\gradlew.bat runServer`: launches a development dedicated server.
 - `.\gradlew.bat genSources`: generates Minecraft sources for IDE navigation.

@@ -1,5 +1,8 @@
 # player_to_player 架构设计文档
 
+> 2026-12-26 的 **v14** 增加按任期校验的断主恢复、备用快照、合并时间校正、跨组强加载查询、区块数据适配器和管理监控。
+> 现行行为和备份要求见[版本说明](RELEASE-1.2.0-beta.1.md)与[区块日志](CHUNK_JOURNAL.md)。
+>
 > 2026-12-13 联机一致性更新采用 **v11**。中心先提交合并世界检查点，再持久化归属与合并决定。
 > 备份要求、实体与兴趣点交接、恢复顺序及实测范围见[一致性说明](CONSISTENCY.md)。
 > 后文早期设计与当前实现有差异时，以该说明为准。
@@ -340,7 +343,7 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
 - 不改动原版存档格式与网络协议语义；Mixin 全部配置门控（关掉即回退原版行为）。
 - 不引入第三方依赖：Netty/GSON 用 MC 自带，加密用 JDK，HTTP 用 `java.net.http`。
 - Mojang 官方映射；`src/main` 不得引用客户端专用类。
-- 当前控制协议为 **v12**，升级和存档隔离见[一致性说明](CONSISTENCY.md)。
+- 当前控制协议为 **v14**，升级和存档隔离见[一致性说明](CONSISTENCY.md)。
 - v4 引入了以下退出与回执字段。`EXIT_COMMIT` 增加 `writtenChunks[]` 并取消新事务的
   preserveExisting 区块帧；`CHUNK_RELEASE` 增加稳定 `releaseId`，新增
   `CHUNK_RELEASE_RECEIPT_CONFIRM(29)`。这是显式的不向后兼容变更，v3/v4 节点握手时
@@ -520,7 +523,7 @@ PLAYER_DATA_UPLOAD(87) / PLAYER_DATA_REQUEST(88) / PLAYER_DATA(89)  玩家数据
   必然被占用组挡住 → 走上面同一条链路），规范"加入玩家算力更强则合并"零专用协议。
 - 如果预连接完成时需求已经消失，中心撤销计划，通知双方重试，不消耗失败冷却。
   真正的传输失败仍保留组对退避。进入提交阶段后，已提交决定不可撤销。
-- 合并流程沿用当前 v12 和原有消息编号。`mergeable`、`requestedChunk`、`recheckContact`、
+- 这一阶段的合并流程沿用当时的 v12 和原有消息编号。`mergeable`、`requestedChunk`、`recheckContact`、
   `startReceiver` 等字段可选。旧申请端缺少反向核对能力时，中心仍检查本次真实拒绝和当前归属。
   建议各端一起更新以启用双向复核。
 

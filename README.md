@@ -34,7 +34,9 @@
 
 服务端、客户端和中转端需要使用兼容的模组版本、协议版本以及相同的环境文件。主客户端和副客户端随时可能切换，因此客户端侧应同时准备两类角色所需的模组和环境。
 
-当前构建版本为 `1.2.0-beta.1`。v14 增加跨组只读查询，并要求写入端保留第三方区块附加状态。v13 及更早版本无法混连。升级前请先备份，特别留意[区块日志格式变化](docs/CHUNK_JOURNAL.md)。
+当前构建版本为 `1.2.0-beta.1`。v14 增加跨组只读查询、监控和预同步时间修正，要求写入端保留第三方区块附加状态。v13 及更早版本无法混连。详见[本版改动与验证范围](docs/RELEASE-1.2.0-beta.1.md)。
+
+**升级前请全员离线，正常停服并备份完整世界和 `player-to-player/`。** 使用 MySQL 时同时备份相关表。中心默认在活动日志达到 64 MiB 后封段，第一次封段成功后旧版本无法读取新目录。回退需要恢复升级前的成套备份，详见[区块日志格式变化](docs/CHUNK_JOURNAL.md)。
 
 ## 安装
 
@@ -246,7 +248,7 @@ player-to-player/
 
 联机测试时，默认日志级别就能搜索 `[P2P-DIAG]`。请在重新启动前保存各端日志，尤其是当过主端的电脑上的 `runtime/worker-console.log`。具体路径和排查步骤见[联机测试日志指南](docs/TEST_LOGS.md)。
 
-使用仓库内置的 Gradle Wrapper。Windows：
+在 Windows 上使用仓库内置的 Gradle Wrapper。
 
 ```powershell
 .\gradlew.bat build
@@ -256,7 +258,13 @@ player-to-player/
 .\gradlew.bat genSources
 ```
 
-Linux/macOS 将 `./gradlew.bat` 替换为 `./gradlew`。
+常规测试使用 JUnit 5。需要验证独立计算进程、重启助手和跨服元数据同步时，安装 Java 17 作为测试工具链并开启以下项目属性。该命令在测试目录启动多个 Minecraft 进程。
+
+```powershell
+.\gradlew.bat test --rerun build -Pp2pSmokeJavaVersion=17 -Pp2pWorkerSmoke -Pp2pRestartSmoke -Pp2pMetadataSmoke
+```
+
+Linux/macOS 将 `.\gradlew.bat` 替换为 `./gradlew`。检查结果见 `build/reports/tests/test/index.html`。
 
 构建产物位于 `build/libs/`。修改网络、区块所有权、合并/分离或生命周期逻辑后，除了自动化测试，还应在真实客户端/服务端及不同 NAT 条件下进行冒烟测试。
 
@@ -264,7 +272,10 @@ Linux/macOS 将 `./gradlew.bat` 替换为 `./gradlew`。
 
 ```text
 src/main/java/imsng/player_to_player/
+  api/        第三方模组的区块数据适配器
   core/       节点模式、运行上下文和启动引导
+  compute/    硬件采样、动态负载和选主
+  monitor/    监控视图坐标与区块快照
   config/     总配置、世界配置和数据路径
   env/        环境扫描、快照和同步
   netproto/   控制协议、编解码和消息类型
@@ -276,6 +287,7 @@ src/main/java/imsng/player_to_player/
   mixin/      服务端区块、世界 tick、指令和特殊实体注入
 src/client/java/imsng/player_to_player/client/
   boot/       客户端引导
+  monitor/    管理员只读地图、分组状态与 /p2p 命令
   group/      本地组世界、主副客户端和合并切换
   session/    世界会话和退出协调
 ```
