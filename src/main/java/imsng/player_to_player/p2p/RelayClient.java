@@ -64,6 +64,7 @@ public final class RelayClient implements P2PTransport {
     private final String sessionId;
     private final boolean initiator;
     private final RelayUpgrade upgrade;
+    private final int payloadLimit;
 
     private final AtomicReference<Consumer<byte[]>> receiver = new AtomicReference<>();
     private final AtomicBoolean open = new AtomicBoolean(true);
@@ -86,6 +87,17 @@ public final class RelayClient implements P2PTransport {
 
     RelayClient(ControlConnection relayConn, UUID selfClientId, UUID targetClientId, String sessionId,
                 boolean initiator, boolean canUpgrade) {
+        this(relayConn, selfClientId, targetClientId, sessionId, initiator, canUpgrade, MAX_PAYLOAD_BYTES);
+    }
+
+    /** 备用通道转发完整的加密数据报，额外空间只留给封装。普通业务帧上限保持不变。 */
+    static RelayClient forDatagrams(ControlConnection relay, UUID self, UUID peer, String id) {
+        return new RelayClient(relay, self, peer, id, false, false, 65_535);
+    }
+
+    private RelayClient(ControlConnection relayConn, UUID selfClientId, UUID targetClientId, String sessionId,
+                        boolean initiator, boolean canUpgrade, int payloadLimit) {
+        this.payloadLimit = payloadLimit;
         this.relayConn = relayConn;
         this.selfClientId = selfClientId;
         this.targetClientId = targetClientId;
@@ -142,10 +154,9 @@ public final class RelayClient implements P2PTransport {
         if (data == null) {
             throw new IllegalArgumentException("data 不得为 null");
         }
-        if (data.length > MAX_PAYLOAD_BYTES) {
-            // 与 P2PChannel 相同的上限（透明降级）；分片留 Phase 2
+        if (data.length > payloadLimit) {
             throw new IllegalArgumentException(
-                    "中转单帧载荷上限 " + MAX_PAYLOAD_BYTES + " 字节，实际 " + data.length);
+                    "中转单帧载荷上限 " + payloadLimit + " 字节，实际 " + data.length);
         }
         if (!open.get()) return;
         // 只有可靠层真正超时才要求双方复查。普通乱序触发的快速重传不改变路径。

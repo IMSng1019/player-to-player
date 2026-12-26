@@ -147,7 +147,8 @@ public final class P2PSessions {
         int direct = 0, relayed = 0;
         for (var transport : SESSIONS.values()) {
             if (!transport.isOpen()) continue;
-            if (transport instanceof RelayClient relay && !relay.usingDirect()) ++relayed;
+            if ((transport instanceof RelayClient relay && !relay.usingDirect())
+                    || (transport instanceof DirectFallback path && path.usingRelay())) ++relayed;
             else ++direct;
         }
         return new PathCounts(direct, relayed);
@@ -552,13 +553,19 @@ public final class P2PSessions {
                 if (prepared || coordinated) {
                     // 单侧拿到公钥时，对侧可能尚未收到最后一个 KEY。新版即使禁用中转
                     // 也等双端成功才交付，避免半条通道触发登录或合并。
-                    serverConn.request(result(sessionId, true)).whenComplete((reply, failure) -> {
+                    var success = result(sessionId, true);
+                    var config = NodeContext.get().config();
+                    boolean offered = coordinated && (config == null || config.p2pDirectFallback)
+                            && RelayConnector.available();
+                    if (offered) success.json().addProperty("directFallback", true);
+                    serverConn.request(success).whenComplete((reply, failure) -> {
                         boolean direct = failure == null && reply != null && reply.type() == MessageType.P2P_RESULT
                                 && JsonUtil.getBoolean(reply.json(), "direct", false);
-                        finishPunch(sessionId, peerClientId, channel, initiator, generation, direct);
+                        boolean backup = direct && offered && JsonUtil.getBoolean(reply.json(), "directFallback", false);
+                        finishPunch(sessionId, peerClientId, channel, initiator, generation, direct, backup);
                     });
                 } else {
-                    finishPunch(sessionId, peerClientId, channel, initiator, generation, true);
+                    finishPunch(sessionId, peerClientId, channel, initiator, generation, true, false);
                     reportResult(serverConn, sessionId, true);
                 }
             } catch (Exception e) {
@@ -584,7 +591,8 @@ public final class P2PSessions {
 
     /** 与 closeAll 串行发布，监听器则在锁外通知。 */
     private static void finishPunch(String id, UUID peer, P2PChannel channel,
-                                    boolean initiator, long generation, boolean direct) {
+                                    boolean initiator, long generation, boolean direct, boolean backup) {
+        P2PTransport transport;
         synchronized (P2PSessions.class) {
             Reservation punch = generation == GENERATION.get() ? PUNCHES.remove(id) : null;
             if (punch == null || !direct || !channel.isOpen()) {
@@ -597,9 +605,35 @@ public final class P2PSessions {
                 return;
             }
             if (peer != null) RECENT_RELAY.remove(peer);
-            put(id, channel);
+            transport = backup && peer != null
+                    ? new DirectFallback(channel, () -> reserveRelay(id, peer, generation))
+                    : channel;
+            put(id, transport);
         }
-        fireSessionReady(id, peer, channel, initiator);
+        if (transport instanceof DirectFallback fallback) fallback.start();
+        fireSessionReady(id, peer, transport, initiator);
+    }
+
+    /** 中转预登记不能成为第二条业务会话。换世界、关闭或同号被替换后，迟到的连接不得挂回。 */
+    private static CompletableFuture<P2PTransport> reserveRelay(String id, UUID peer, long generation) {
+        P2PTransport original;
+        CompletableFuture<ControlConnection> ready;
+        synchronized (P2PSessions.class) {
+            original = SESSIONS.get(id);
+            if (generation != GENERATION.get() || !(original instanceof DirectFallback) || !original.isOpen()) {
+                return CompletableFuture.failedFuture(new IllegalStateException("直连会话已结束"));
+            }
+            ready = RelayConnector.prepare();
+        }
+        return ready.thenApply(connection -> {
+            synchronized (P2PSessions.class) {
+                if (generation != GENERATION.get() || original != SESSIONS.get(id)
+                        || !original.isOpen() || !connection.isOpen()) {
+                    throw new IllegalStateException("备用路径登记期间会话已失效");
+                }
+                return RelayClient.forDatagrams(connection, NodeContext.get().clientId(), peer, id);
+            }
+        });
     }
 
     /** 直连先独享一个重发窗口。预备任务不占用打洞 IO 线程，失败仍走完整 5 秒探测。

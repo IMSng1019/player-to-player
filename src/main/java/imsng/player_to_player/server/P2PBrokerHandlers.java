@@ -100,6 +100,8 @@ public final class P2PBrokerHandlers {
         final int attempt;
         final java.util.Set<UUID> offers = new java.util.HashSet<>();
         final Map<UUID, ControlMessage> successes = new java.util.HashMap<>();
+        // 只信双方本次成功请求的能力。不能用一次旧的撮合结果替当前连接决定是否预备中转。
+        final java.util.Set<UUID> backups = new java.util.HashSet<>();
         volatile boolean relayPreparation;
 
         PunchSession(ControlConnection first, ControlConnection second, GlobalConfig config) {
@@ -278,14 +280,20 @@ public final class P2PBrokerHandlers {
                         sessionId, reporter, success);
                 if (success) {
                     // 只保留关联号，不把入站消息中无关的二进制附件留在待定表中。
-                    session.successes.putIfAbsent(reporter, message.reply(MessageType.P2P_RESULT, null, null));
+                    var first = session.successes.putIfAbsent(reporter, message.reply(MessageType.P2P_RESULT, null, null));
+                    if (first == null && message.hasRid() && JsonUtil.getBoolean(message.json(), "directFallback", false)) {
+                        session.backups.add(reporter);
+                    }
                     if (session.successes.size() < 2) return;
                 }
             }
             SESSIONS.remove(sessionId, session);
             boolean direct = !offer && success;
-            confirm(session.first, session.successes.get(session.requester), direct);
-            confirm(session.second, session.successes.get(session.target), direct);
+            // 中转升级的子会话已经有父连接，不应再开一条反向备用流。
+            boolean backup = direct && session.upgradeOf == null && session.relayPreparation
+                    && session.config.p2pDirectFallback && session.backups.size() == 2;
+            confirm(session.first, session.successes.get(session.requester), direct, backup);
+            confirm(session.second, session.successes.get(session.target), direct, backup);
             if (session.upgradeOf != null) {
                 // 仅汇总本次握手。客户端还要验证加密数据能往返，不能把这条记录混入首次直连率。
                 LOGGER.info("[P2P-DIAG] event=broker_upgrade session={} probe={} attempt={} handshake={}",
@@ -378,9 +386,14 @@ public final class P2PBrokerHandlers {
 
     /** 仅新端在协商直连时带请求号。旧版单向回报不需要新的响应处理器。 */
     private static void confirm(ControlConnection connection, ControlMessage message, boolean direct) {
+        confirm(connection, message, direct, false);
+    }
+
+    private static void confirm(ControlConnection connection, ControlMessage message, boolean direct, boolean backup) {
         if (message == null || !message.hasRid()) return;
         JsonObject json = new JsonObject();
         json.addProperty("direct", direct);
+        if (backup) json.addProperty("directFallback", true);
         connection.send(message.reply(MessageType.P2P_RESULT, json, null));
     }
 

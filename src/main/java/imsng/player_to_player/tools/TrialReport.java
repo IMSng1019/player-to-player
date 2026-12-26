@@ -25,6 +25,7 @@ public final class TrialReport {
     private static final Set<String> EVENTS = Set.of(
             "punch_ready", "punch_timeout", "punch_failed", "punch_skipped", "punch_rejected",
             "relay_ready", "relay_failed", "upgrade_direct", "upgrade_fallback", "control_exception",
+            "direct_backup_ready", "direct_fallback", "direct_restored",
             "worker_prewarm_hit", "worker_prewarm_fallback", "worker_prewarm_failed",
             "merge_committed", "merge_withdrawn", "merge_aborted", "merge_drain_incomplete",
             "split_committed", "split_cancelled", "split_resume_timeout", "recovery_prepare",

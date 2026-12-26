@@ -228,6 +228,41 @@ class P2PBrokerRelayTest {
     }
 
     @Test
+    void backupRequiresBothSuccessfulRequestsAndCenterRelayPermission(@TempDir Path temp) throws Exception {
+        var config = new GlobalConfig();
+        start(config, temp);
+        try (Peer first = new Peer(); Peer second = new Peer()) {
+            checkDirectBackup(first, second, true, true, true);
+            checkDirectBackup(first, second, true, false, false);
+            checkDirectBackup(first, second, false, true, false);
+            config.p2pDirectFallback = false;
+            checkDirectBackup(first, second, true, true, false);
+            config.p2pDirectFallback = true;
+            config.serverActsAsRelay = false;
+            checkDirectBackup(first, second, true, true, false);
+        } finally {
+            center.stop();
+        }
+    }
+
+    private void checkDirectBackup(Peer first, Peer second, boolean a, boolean b, boolean expected) throws Exception {
+        String id = first.connect(second);
+        first.exchange(id);
+        second.exchange(id);
+        var from = first.result(id, true);
+        var to = second.result(id, true);
+        if (a) from.json().addProperty("directFallback", true);
+        if (b) to.json().addProperty("directFallback", true);
+        var left = first.connection.request(from);
+        var right = second.connection.request(to);
+        for (var response : List.of(left.get(5, TimeUnit.SECONDS), right.get(5, TimeUnit.SECONDS))) {
+            assertTrue(response.json().get("direct").getAsBoolean());
+            assertEquals(expected, response.json().has("directFallback"));
+            if (expected) assertTrue(response.json().get("directFallback").getAsBoolean());
+        }
+    }
+
+    @Test
     void bothMustOfferAndLateDirectCannotOverrideRelay(@TempDir Path temp) throws Exception {
         var config = new GlobalConfig();
         config.serverActsAsRelay = true;

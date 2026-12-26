@@ -17,6 +17,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * 可靠有序字节流（ARQ），运行在 {@link P2PTransport} 之上（Phase 2，DESIGN.md 第 7 节）。
@@ -141,7 +142,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
         this.transport = transport;
         this.label = label;
         this.session = transport.diagnosticSession();
-        transport.setReceiver(this::onFrame);
+        transport.setFrameReceiver(this::onFrame);
         // 每次调度只处理一小批，不等待确认或休眠。
         this.retransmitTask = ThreadPools.scheduler().scheduleWithFixedDelay(
                 this::checkRetransmit, RTO_CHECK_MILLIS, RTO_CHECK_MILLIS, TimeUnit.MILLISECONDS);
@@ -376,7 +377,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     // ---------------------------------------------------------------- 接收侧
 
     /** 入站帧分发（transport 接收线程；契约：不阻塞）。 */
-    private void onFrame(byte[] frame) {
+    private void onFrame(byte[] frame, Consumer<byte[]> reply) {
         if (frame.length < 5) {
             return; // 畸形帧（入站不可信）：静默丢弃
         }
@@ -388,9 +389,9 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             case TYPE_DATA -> {
                 byte[] payload = new byte[buf.remaining()];
                 buf.get(payload);
-                onData(number, payload);
+                onData(number, payload, reply);
             }
-            case TYPE_FIN -> onData(number, null);
+            case TYPE_FIN -> onData(number, null, reply);
             default -> {
                 // 未知帧类型：容忍（未来扩展）
             }
@@ -398,7 +399,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     }
 
     /** 处理 DATA/FIN（payload=null 表示 FIN）：入乱序缓存、按序交付、回 ACK。 */
-    private void onData(int seq, byte[] payload) {
+    private void onData(int seq, byte[] payload, Consumer<byte[]> reply) {
         synchronized (recvLock) {
             if (seq >= expectedSeq && seq < expectedSeq + RECV_WINDOW
                     && !outOfOrder.containsKey(seq)) {
@@ -406,7 +407,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
             }
             drainInOrderLocked();
             // 无论新旧帧都回当前累计 ACK：迟到帧的 ACK 告知对端窗口已前移
-            sendAck(expectedSeq);
+            sendAck(expectedSeq, reply);
             recvLock.notifyAll();
         }
     }
@@ -442,12 +443,12 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
     }
 
     /** 发送累计 ACK（接收线程/读者线程均可）。 */
-    private void sendAck(int cumAck) {
+    private void sendAck(int cumAck, Consumer<byte[]> reply) {
         if (!transport.isOpen()) {
             return;
         }
         try {
-            transport.send(ByteBuffer.allocate(5).put(TYPE_ACK).putInt(cumAck).array());
+            reply.accept(ByteBuffer.allocate(5).put(TYPE_ACK).putInt(cumAck).array());
         } catch (Exception e) {
             LOGGER.debug("通道 {} ACK 发送失败: {}", label, e.toString());
         }
@@ -517,7 +518,7 @@ public final class ReliableChannel implements AutoCloseable, imsng.player_to_pla
                 int before = expectedSeq;
                 drainInOrderLocked();
                 if (expectedSeq != before) {
-                    sendAck(expectedSeq);
+                    sendAck(expectedSeq, transport::send);
                 }
                 return n;
             }

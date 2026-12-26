@@ -19,6 +19,7 @@
 | 双栈 | 保持 `p2pIpv6` 开启，换用有原生 IPv6 的节点，再对照关闭后的路线 | 核对实际 `family` 及最终传输。没有 IPv6 能力的节点不得计作 IPv6 成功 |
 | 运营商共享出口或移动网络 | 使用独立测试网络上的热点成员，双方各主动加入一次 | 记录探测失败、`relay_ready`、是否发生 `upgrade_direct` 或 `upgrade_fallback`，核对能否完成实际交互 |
 | 仅中转 | 在测试网络的隔离策略中仅禁用测试节点间 UDP，保留控制和中转通路。分别使用中心兼任和独立中转 | 两条流均经中转，备用副本数量继续变化。恢复 UDP 后另测重新建链和升级 |
+| 直连中途失效 | 中心与两端均保留 `p2pDirectFallback=true`，准备中转。先核对双方已直连并有 `direct_backup_ready`，再只中断已建立的测试 UDP 流。依次试单向、双向、只恢复小包、完全恢复 | 在游戏内改一件物品并由另一端核对，检查同一会话的 `direct_fallback`、`direct_restored`、副本进度。检查期间没有第二次登录、通道替换或重复交付。另做一端关闭开关的对照 |
 | 带宽与时延 | 使用测试网络已有的限速能力，逐级增加延迟、抖动、少量丢包，再限制主端上行 | 观察 `tick_confirmed`、`standby_tick`、`shadow_applied`、`tick_mode_end`，记录主动暂停、吞吐和可玩性。一次只对一种通道施加条件 |
 | 角色变更 | 两名玩家相邻冷启动，向不同区域移动，等待分离，再相互靠近。单独重复跨维度、传送和边界电路 | 中心只有一位写者。以中心提交和实际重新可玩为准。校验命令只执行一次、区块在授权前不可进入 |
 | 正常退出与异常掉线 | 使用测试账号在背包、箱子、机器各写入唯一标记。先正常退出，再用新的测试存档断开主端。另做备用链路落后时断主的对照 | 在中心核对 `recovery_prepare`、`recovery_committed`，在新主核对 `shadow_activated`、`shadow_restore` 与 `phase=playable`。旧主重进后也要核对总量，旧退出包不能覆盖新状态 |
@@ -36,6 +37,7 @@ java -cp .\mods\player_to_player-1.2.0-beta.2.jar imsng.player_to_player.tools.T
 ```
 
 - `--window` 可省略。按日志行首的本地 `[HH:mm:ss]` 左闭右开筛选，支持如 `23:40:00-00:10:00` 的跨午夜范围。按时分秒过滤没有日期选择功能，输入文件应只含目标日期和轮次。未带时间的诊断行计入 `skipped_no_clock`。
+- `direct_backup_ready` 只代表这一端已经登记备用路径。偶发丢包可以通过中转重传并沿原路返回 ACK，整条连接仍走直连。确认 UDP 失效后才计入 `direct_fallback`。首次走中转后升级的连接使用 `upgrade_direct` 与 `upgrade_fallback`，两类事件应分开统计。
 - 每份日志只输入一次，不混用同一内容的转存文件。每个文件独立匹配起止点。若一次交接恰跨轮转边界，请在本机核对原始时间线。缺少收尾的退休记录单列为 `incomplete_retirement`。无样本的耗时项不输出。
 - `merge_tail_ms` 从预同步冻结开始算到尾部确认，以同一预同步 ID 的两条毫秒记录相减。`merge_authority_retired_ms` 截止旧主交还写权。`merge_freeze_ms` 只统计含 `authority_retired` 且有 `freeze.total_ms` 的完整旧服冻结，含原版停服。`under_300` 统计严格小于 300 毫秒的样本。
 - `*_playable_ms` 来自客户端对应流程起点到重新可玩。`worker_ready_ms` 截止计算实例就绪。`sampled_tick_ack_ms` 只覆盖实际输出日志的确认样本。以上指标相互重叠，不相加。

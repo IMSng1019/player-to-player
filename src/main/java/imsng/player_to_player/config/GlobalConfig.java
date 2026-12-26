@@ -64,6 +64,9 @@ public final class GlobalConfig {
     /** 中转已可用时，允许中心安排两次有上限的后台直连探测。任一端关闭即保持原中转。 */
     public boolean p2pRelayUpgrade = true;
 
+    /** 首次直连成功后为这一条可靠流预登记加密备用路径。中心和任一端均可禁用。 */
+    public boolean p2pDirectFallback = true;
+
     /** 仅用于受信任的局域网。中心和两端都开启才允许交换控制连接所用的单个私网 IPv4。 */
     public boolean p2pLan = false;
 

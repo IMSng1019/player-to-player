@@ -36,6 +36,18 @@ public interface P2PTransport {
      */
     void setReceiver(Consumer<byte[]> receiver);
 
+    /** 确认沿本次入站路径返回。备用路径补包时，即使直连暂时不可用也能确认本次重试。 */
+    @FunctionalInterface
+    interface FrameReceiver {
+        void receive(byte[] data, Consumer<byte[]> reply);
+    }
+
+    /** 普通单路径继续使用原 send。仅有备用中转的直连会话需要区分入站路径。 */
+    default void setFrameReceiver(FrameReceiver receiver) {
+        Consumer<byte[]> reply = this::send;
+        setReceiver(data -> receiver.receive(data, reply));
+    }
+
     /** 传输是否仍然可用。 */
     boolean isOpen();
 
