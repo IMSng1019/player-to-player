@@ -58,7 +58,15 @@ public final class NetworkSoakTest {
     private long worstMillis, maxHeap, totalNanos;
 
     @Test void realControlClientsCommitAndRecoverDespiteDuplicateBatches(@TempDir Path temp) throws Exception {
-        run(temp, 2, 3, 0);
+        if (System.getProperty("p2p.soak.seconds") == null) run(temp, 2, 3, 0);
+        else main(soakArguments("network"));
+    }
+
+    /** 每次长测单独保留在构建目录，重跑不能改写旧的核对证据。 */
+    static String[] soakArguments(String name) throws java.io.IOException {
+        var root = Files.createDirectories(Path.of(System.getProperty("p2p.soak.root")));
+        return new String[]{root.resolve(name + "-" + UUID.randomUUID()).toString(),
+                System.getProperty("p2p.soak.seconds")};
     }
 
     public static void main(String[] args) throws Exception {

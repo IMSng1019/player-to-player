@@ -41,6 +41,13 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	// 手动延长回环负载，普通构建仍跑秒级用例。两组测试用不同子目录保留汇总和重启样本。
+	if (providers.gradleProperty('p2pSoakSeconds').isPresent()) {
+		def duration = Integer.parseInt(providers.gradleProperty('p2pSoakSeconds').get())
+		if (duration < 1 || duration > 86400) throw new GradleException('回环时长必须为 1 至 86400 秒。')
+		systemProperty 'p2p.soak.seconds', duration
+		systemProperty 'p2p.soak.root', layout.buildDirectory.dir('reports/p2p-soak').get().asFile.absolutePath
+	}
 	// 仅在显式的 Worker 冒烟中生成合成模组。测试不自动安装、下载或修改现场整合包。
 	if (providers.gradleProperty('p2pSyntheticMods').isPresent()) {
 		if (!providers.gradleProperty('p2pWorkerSmoke').isPresent() &&
