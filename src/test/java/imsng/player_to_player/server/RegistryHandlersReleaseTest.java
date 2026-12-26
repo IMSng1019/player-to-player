@@ -158,6 +158,64 @@ class RegistryHandlersReleaseTest {
         awaitReceiptRemoval(registry);
     }
 
+    /** 在首批写入期间模拟重试和原坐标重获。第二批必须使用收帧时的授权，逐项保留请求号。 */
+    @Test
+    void productionReleaseQueueKeepsFrameIdsAndRejectsReclaimedKeys() throws Exception {
+        var registry = new ChunkRegistry(new MemoryRegistryStore(), null);
+        for (int i = 0; i < 4; i++) {
+            assertTrue(registry.tryClaim(new ChunkKey(KEY.dimension(), KEY.x() + i, KEY.z()), GROUP).granted());
+        }
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var sizes = new java.util.concurrent.CopyOnWriteArrayList<Integer>();
+        var sink = new ChunkWriteback.Batched() {
+            @Override
+            public Map<UUID, Outcome> finalizeBatch(UUID group, java.util.List<Release> batch) {
+                sizes.add(batch.size());
+                if (sizes.size() == 1) {
+                    entered.countDown();
+                    await(resume);
+                }
+                Map<UUID, Outcome> results = new HashMap<>();
+                for (var item : batch) {
+                    results.put(item.id(), item.authority().getAsBoolean() ? Outcome.RELEASED : Outcome.REJECTED);
+                }
+                return results;
+            }
+
+            @Override
+            public ReleaseResult finalizeAndRelease(ChunkKey key, UUID uploader, byte[] data, ReleaseTransaction tx) {
+                throw new IllegalStateException("生产写回必须走批量路径");
+            }
+        };
+        var handlers = new FakeHandlerRegistry();
+        RegistryHandlers.register(handlers, registry, new PlayerTable(), sink, exits(), new GroupTable());
+        var connection = new FakeConnection(GROUP);
+        try {
+            for (int i = 0; i < 4; i++) {
+                var msg = releaseRequest();
+                msg.json().addProperty("x", KEY.x() + i);
+                msg.json().addProperty("releaseId", UUID.randomUUID().toString());
+                msg.json().addProperty("_rid", i + 100);
+                handlers.handle(connection, msg);
+                if (i == 0) assertTrue(entered.await(3, TimeUnit.SECONDS));
+            }
+            var renewed = new ChunkKey(KEY.dimension(), KEY.x() + 2, KEY.z());
+            assertTrue(registry.release(renewed, GROUP));
+            assertTrue(registry.tryClaim(renewed, GROUP).granted());
+        } finally {
+            resume.countDown();
+        }
+        for (int i = 0; i < 4; i++) {
+            var response = connection.sent.poll(3, TimeUnit.SECONDS);
+            assertNotNull(response);
+            assertEquals(i + 100, response.rid());
+            assertEquals(i == 2 ? MessageType.ERROR : MessageType.CHUNK_RELEASE_ACK, response.type());
+            if (i != 2) assertTrue(response.json().get("finalDataWritten").getAsBoolean());
+        }
+        assertEquals(java.util.List.of(1, 3), sizes);
+    }
+
     private ControlMessage invokeRelease(ChunkRegistry registry,
                                          ChunkWriteback writeback,
                                          ControlMessage request)

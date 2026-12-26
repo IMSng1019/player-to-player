@@ -27,6 +27,57 @@ class ChunkRegistryReleaseReceiptTest {
     Path temporary;
 
     @Test
+    void groupedReleasesRecoverEachReceiptAndKeepAReclaimedColumn() {
+        MemoryStore store = new MemoryStore();
+        Path file = temporary.resolve("release-batch.log");
+        var registry = new ChunkRegistry(store, null, new RegistryMutationJournal(file));
+        var receipts = java.util.stream.IntStream.range(0, 32).mapToObj(index -> {
+            var key = new ChunkKey(KEY.dimension(), KEY.x() + index, KEY.z());
+            assertTrue(registry.tryClaim(key, GROUP).granted());
+            return new ChunkReleaseReceipt(UUID.randomUUID(), key, GROUP, 0, Sha256.hex(new byte[0]), false);
+        }).toList();
+        var notifications = new java.util.ArrayList<UUID>();
+        registry.setOwnershipChangeListener(notifications::add);
+        assertEquals(32, registry.completeReleases(receipts).size());
+        assertEquals(java.util.List.of(GROUP), notifications);
+        assertTrue(registry.tryClaim(KEY, GROUP).granted());
+        // 直接重放 WAL，不借助注册表检查点。所有旧回执重试都只能返回已持久化的结果。
+        var recovered = new ChunkRegistry(store, null, new RegistryMutationJournal(file));
+        recovered.load();
+        assertEquals(32, recovered.completeReleases(receipts).size());
+        assertEquals(GROUP, recovered.ownerOf(KEY));
+        for (var receipt : receipts) {
+            assertEquals(receipt, recovered.findReleaseReceipt(receipt.releaseId(), receipt.key(),
+                    GROUP, receipt.payloadBytes(), receipt.payloadSha256()));
+            if (!KEY.equals(receipt.key())) assertNull(recovered.ownerOf(receipt.key()));
+        }
+    }
+
+    @Test
+    void invalidLastReceiptCannotPublishAPrefixOrDropOwnership() {
+        MemoryStore store = new MemoryStore();
+        Path file = temporary.resolve("bad-release-batch.log");
+        var registry = new ChunkRegistry(store, null, new RegistryMutationJournal(file, 1024));
+        var far = new ChunkKey(KEY.dimension(), KEY.x() + 20, KEY.z());
+        assertTrue(registry.tryClaim(KEY, GROUP).granted());
+        assertTrue(registry.tryClaim(far, GROUP).granted());
+        var good = new ChunkReleaseReceipt(RELEASE_ID, KEY, GROUP, 0, Sha256.hex(new byte[0]), false);
+        var large = new ChunkReleaseReceipt(UUID.randomUUID(), far, GROUP, 0, "a".repeat(1024), false);
+        assertThrows(IllegalStateException.class, () -> registry.completeReleases(java.util.List.of(good, large)));
+        assertThrows(IllegalArgumentException.class, () -> registry.completeReleases(java.util.List.of(good, good)));
+        var recovered = new ChunkRegistry(store, null, new RegistryMutationJournal(file));
+        recovered.load();
+        for (var state : java.util.List.of(registry, recovered)) {
+            assertEquals(GROUP, state.ownerOf(KEY));
+            assertEquals(GROUP, state.ownerOf(far));
+            assertNull(state.findReleaseReceipt(RELEASE_ID, KEY, GROUP, 0, good.payloadSha256()));
+        }
+        registry.freezeForDisconnect(GROUP);
+        assertTrue(registry.completeReleases(java.util.List.of(good)).isEmpty());
+        assertEquals(GROUP, registry.ownerOf(KEY));
+    }
+
+    @Test
     void successfulReceiptSurvivesCheckpointAndServerRestart() {
         MemoryStore store = new MemoryStore();
         Path journalFile = temporary.resolve("mutations.jsonl");

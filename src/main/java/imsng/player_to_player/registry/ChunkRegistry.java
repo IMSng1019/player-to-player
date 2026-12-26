@@ -484,27 +484,47 @@ public final class ChunkRegistry {
         if (receipt == null) {
             throw new IllegalArgumentException("释放回执不能为空");
         }
+        return completeReleases(List.of(receipt)).contains(receipt.releaseId()) ? receipt : null;
+    }
+
+    /**
+     * 最终列数据已写入世界日志。这里只在同一把注册表锁内筛选、持久化和摘除本组的占用。
+     * 先检查所有回执，再共享一次刷盘；整批发布后一次唤醒等待这组区块的申请者。
+     * 已经成功的旧操作只能重放原回执，即使原组又拿到了相同坐标也不再执行删除。
+     */
+    public Set<UUID> completeReleases(List<ChunkReleaseReceipt> receipts) {
+        if (receipts.isEmpty()) return Set.of();
+        UUID group = receipts.get(0).groupId();
+        List<ChunkReleaseReceipt> fresh = new ArrayList<>(receipts.size());
+        Set<UUID> success = new HashSet<>();
+        Set<ChunkKey> keys = new HashSet<>();
+        Set<UUID> ids = new HashSet<>();
         synchronized (claimLock) {
-            ChunkReleaseReceipt existing = findReleaseReceipt(
-                    receipt.releaseId(), receipt.key(), receipt.groupId(),
-                    receipt.payloadBytes(), receipt.payloadSha256());
-            if (existing != null) {
-                return existing;
+            for (var receipt : receipts) {
+                if (!group.equals(receipt.groupId()) || !keys.add(receipt.key()) || !ids.add(receipt.releaseId())) {
+                    throw new IllegalArgumentException("释放批次包含不同组、重复坐标或重复操作号");
+                }
+                if (findReleaseReceipt(receipt.releaseId(), receipt.key(), group,
+                        receipt.payloadBytes(), receipt.payloadSha256()) != null) {
+                    success.add(receipt.releaseId());
+                    continue;
+                }
+                ClaimInfo owner = claims.get(receipt.key());
+                if (owner != null && group.equals(owner.groupId()) && !exitFrozenGroups.contains(group)) {
+                    fresh.add(receipt);
+                }
             }
-            if (exitFrozenGroups.contains(receipt.groupId())) {
-                return null;
+            if (fresh.isEmpty()) return success;
+            journal.appendReleases(fresh);
+            for (var receipt : fresh) {
+                claims.remove(receipt.key());
+                releaseReceipts.put(receipt.releaseId(), receipt);
+                success.add(receipt.releaseId());
             }
-            ClaimInfo owner = claims.get(receipt.key());
-            if (owner == null || !receipt.groupId().equals(owner.groupId())) {
-                return null;
-            }
-            journal.appendRelease(receipt);
-            claims.remove(receipt.key());
-            releaseReceipts.put(receipt.releaseId(), receipt);
             markDirtyLocked();
         }
-        notifyOwnershipChanged(receipt.groupId());
-        return receipt;
+        notifyOwnershipChanged(group);
+        return success;
     }
 
     /**

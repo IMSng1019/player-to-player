@@ -31,7 +31,7 @@ import java.util.function.BooleanSupplier;
  *   <li>{@code CHUNK_RELEASE}（json: dimension, x, z, groupId, releaseId；binary 可携带最终
  *       区块数据）→ {@code CHUNK_RELEASE_ACK}。规范"玩家卸载区块……将最后的区块
  *       数据由主客户端发给服务端"：binary 非空时先经 {@link ChunkWriteback} 写回
- *       MCA 并刷盘，<b>再</b>释放占用 —— 顺序保证释放一经确认，其他组随后的申请
+ *       世界日志并刷盘，<b>再</b>释放占用。顺序保证释放一经确认，其他组随后的申请
  *       立刻能看到 hasServerData=true；</li>
  *   <li>{@code CHUNK_PROBE_REQUEST}（json: dimension, x, z, groupId）→
  *       {@code CHUNK_PROBE_RESPONSE}（blocked / blockingChunk / blockingGroup）：
@@ -41,7 +41,7 @@ import java.util.function.BooleanSupplier;
  * </ul>
  * <p>
  * 线程模型：claim 在同一会话内合批，耐久化后按区域探测存档，转 io() 池后应答；
- * release 因可能携带写回数据（解压 + MCA 写 + 刷盘），一律转 io() 池。
+ * release 在同一连接内收集独立坐标，解压、验证、世界日志和注册表刷盘都转入 IO 池。
  */
 public final class RegistryHandlers {
 
@@ -67,9 +67,14 @@ public final class RegistryHandlers {
                 (conn, batch) -> processClaims(conn, batch, registry, exits), RegistryHandlers::stale);
         reg.on(MessageType.CHUNK_CLAIM_REQUEST,
                 (conn, msg) -> handleClaim(conn, msg, groups, claims));
+        ChunkReleaseQueue releases = writeback instanceof ChunkWriteback.Batched batch
+                ? new ChunkReleaseQueue(ThreadPools.io(),
+                        (conn, items) -> processReleaseBatch(conn, items, registry, batch, exits, releaseTracker),
+                        (conn, item) -> rejectRelease(conn, item, registry, releaseTracker))
+                : null;
         reg.on(MessageType.CHUNK_RELEASE,
                 (conn, msg) -> handleRelease(
-                        conn, msg, registry, writeback, exits, releaseTracker));
+                        conn, msg, registry, writeback, exits, releaseTracker, releases));
         reg.on(MessageType.CHUNK_RELEASE_RECEIPT_CONFIRM,
                 (conn, msg) -> handleReleaseConfirmation(
                         conn, msg, registry, exits, releaseTracker));
@@ -90,7 +95,7 @@ public final class RegistryHandlers {
                                     GroupTable groups, ChunkClaimQueue<Claim> claims) {
         ChunkKey key = parseKey(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
-        if (key == null || groupId == null || !groupId.equals(conn.peerId())) {
+        if (key == null || !key.hasEncodableDimension() || groupId == null || !groupId.equals(conn.peerId())) {
             conn.send(error(msg, "invalid_request", "dimension/x/z/groupId 缺失或非法"));
             return;
         }
@@ -161,7 +166,8 @@ public final class RegistryHandlers {
     private static void handleRelease(ControlConnection conn, ControlMessage msg,
                                       ChunkRegistry registry, ChunkWriteback writeback,
                                       ExitTransactionHandlers exits,
-                                      ChunkReleaseExecutionTracker releaseTracker) {
+                                      ChunkReleaseExecutionTracker releaseTracker,
+                                      ChunkReleaseQueue queue) {
         ChunkKey key = parseKey(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         UUID releaseId = parseUuid(JsonUtil.getString(
@@ -179,7 +185,14 @@ public final class RegistryHandlers {
             return;
         }
         byte[] finalData = msg.binary();
-        // 写回（解压 + MCA 写 + 刷盘）是重活，整体转 io 池；顺序必须是先写回后释放
+        if (queue != null) {
+            var release = new ChunkWriteback.Release(releaseId, key, finalData, registry.claimAuthority(key, groupId));
+            // 排队只需操作数据和请求号，不能因附带无关的巨大 JSON 而突破二进制队列预算。
+            var header = msg.reply(MessageType.CHUNK_RELEASE, null, null);
+            queue.submit(conn, new ChunkReleaseQueue.Item(groupId, header, release));
+            return;
+        }
+        // 未启用世界日志的兼容路径仍逐个交给 IO 池，不改变单列写回接口的调用方式。
         Runnable releaseTask = () -> {
             try {
                 processRelease(conn, msg, registry, writeback, exits,
@@ -199,6 +212,48 @@ public final class RegistryHandlers {
                     key.asString(), groupId, releaseId, schedulingFailure);
             conn.send(error(msg, "release_scheduling_failed",
                     schedulingFailure.toString()));
+        }
+    }
+
+    /** 同一短批只进入一次会话及退出保护，逐帧保留原请求号和独立回执。 */
+    private static void processReleaseBatch(ControlConnection conn, List<ChunkReleaseQueue.Item> items,
+                                            ChunkRegistry registry, ChunkWriteback.Batched writer,
+                                            ExitTransactionHandlers exits, ChunkReleaseExecutionTracker tracker) {
+        UUID group = items.get(0).group();
+        Map<UUID, ChunkWriteback.Outcome> results = new LinkedHashMap<>();
+        try {
+            boolean accepted = exits != null && exits.writeRealtimeIfAllowed(conn, () -> {
+                if (!group.equals(conn.peerId())) return false;
+                results.putAll(writer.finalizeBatch(group, items.stream().map(ChunkReleaseQueue.Item::release).toList()));
+                return true;
+            });
+            if (!accepted) results.clear();
+        } catch (RuntimeException failure) {
+            // 不推断磁盘提交位置。客户端使用相同 releaseId 重试，由回执判断谁已成功。
+            results.clear();
+            LOGGER.warn("区块释放批次未能确认，保留原操作号等待重试: 组={} 数量={}", group, items.size(), failure);
+        } finally {
+            for (var item : items) tracker.finish(item.release().id(), group, registry);
+        }
+        for (var item : items) {
+            var request = item.release();
+            switch (results.getOrDefault(request.id(), ChunkWriteback.Outcome.REJECTED)) {
+                case RELEASED -> sendReleaseAck(conn, item.message(), true, request.payload().length > 0);
+                case CONFLICT -> conn.send(error(item.message(), "release_id_conflict", "释放操作号绑定的内容不一致"));
+                case REJECTED -> conn.send(error(item.message(), "release_rejected",
+                        "会话、区块授权已失效或最终数据未落盘"));
+            }
+        }
+    }
+
+    /** 过载只拒绝本次尝试。先结算入队前的登记，关闭中的连接即便发不出应答也不能留下计数。 */
+    private static void rejectRelease(ControlConnection conn, ChunkReleaseQueue.Item item,
+                                      ChunkRegistry registry, ChunkReleaseExecutionTracker tracker) {
+        tracker.finish(item.release().id(), item.group(), registry);
+        try {
+            conn.send(error(item.message(), "release_busy", "区块释放队列已满或已关闭，请重试"));
+        } catch (RuntimeException closed) {
+            LOGGER.debug("连接已关闭，未能发送区块释放繁忙应答", closed);
         }
     }
 
@@ -300,10 +355,13 @@ public final class RegistryHandlers {
             LOGGER.warn("区块释放未生效（未占用或占用者不符）: {} 组={}",
                     key.asString(), groupId);
         }
+        sendReleaseAck(conn, msg, result != null && result.released(), result != null && result.finalDataWritten());
+    }
+
+    private static void sendReleaseAck(ControlConnection conn, ControlMessage msg, boolean released, boolean written) {
         JsonObject out = new JsonObject();
-        out.addProperty("released", result != null && result.released());
-        out.addProperty("finalDataWritten",
-                result != null && result.finalDataWritten());
+        out.addProperty("released", released);
+        out.addProperty("finalDataWritten", written);
         conn.send(msg.reply(MessageType.CHUNK_RELEASE_ACK, out, null));
     }
 

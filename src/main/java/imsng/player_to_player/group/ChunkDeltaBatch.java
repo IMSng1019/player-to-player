@@ -26,7 +26,7 @@ public final class ChunkDeltaBatch {
     private static final int MAGIC = 0x50545042; // "PTPB"
     private static final int FORMAT_VERSION = 1;
     private static final int MAX_DELTAS = 65_536;
-    private static final int MAX_DIMENSION_BYTES = 256;
+    private static final int MAX_DIMENSION_BYTES = ChunkKey.MAX_DIMENSION_BYTES;
     private static final int HEADER_BYTES = 4 + 1 + 16 + 8 + 4 + 4;
 
     private final UUID batchId;

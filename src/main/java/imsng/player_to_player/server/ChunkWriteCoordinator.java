@@ -3,6 +3,7 @@ package imsng.player_to_player.server;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkWriteback;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -107,7 +108,31 @@ final class ChunkWriteCoordinator {
         return transaction.commit(written);
     }
 
+    /**
+     * 分离时可能有多组同时归还相邻坐标。按分片编号递增取锁，不按网络到达顺序取锁。
+     * 先去重，再在最内层取得批次写屏障，保持与单列写入和退出事务相同的锁序。
+     */
+    <T> T withLocks(List<ChunkKey> keys, Supplier<T> action) {
+        if (keys.isEmpty() || keys.size() > ChunkWriteback.Batched.MAX_ITEMS) {
+            throw new IllegalArgumentException("区块释放批次大小不合法");
+        }
+        int[] stripes = keys.stream().mapToInt(this::stripe).distinct().sorted().toArray();
+        return withLocks(stripes, 0, action);
+    }
+
+    /** 递归深度由单批上限限定，不随世界大小增长。 */
+    private <T> T withLocks(int[] stripes, int index, Supplier<T> action) {
+        if (index == stripes.length) return action.get();
+        synchronized (locks[stripes[index]]) {
+            return withLocks(stripes, index + 1, action);
+        }
+    }
+
+    private int stripe(ChunkKey key) {
+        return (key.hashCode() & Integer.MAX_VALUE) % locks.length;
+    }
+
     private Object lockFor(ChunkKey key) {
-        return locks[(key.hashCode() & Integer.MAX_VALUE) % locks.length];
+        return locks[stripe(key)];
     }
 }

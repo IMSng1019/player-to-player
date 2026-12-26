@@ -1,5 +1,6 @@
 package imsng.player_to_player.registry;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -13,6 +14,14 @@ import java.util.List;
  * @param z         区块 Z 坐标
  */
 public record ChunkKey(String dimension, int x, int z) {
+    /** 世界日志与增量批次对维度名称使用同一 UTF-8 字节上限。 */
+    public static final int MAX_DIMENSION_BYTES = 256;
+
+    /** 先剔除显然过长的字符串，避免为无效请求分配大块编码缓冲区。 */
+    public boolean hasEncodableDimension() {
+        return dimension != null && !dimension.isBlank() && dimension.length() <= MAX_DIMENSION_BYTES
+                && dimension.getBytes(StandardCharsets.UTF_8).length <= MAX_DIMENSION_BYTES;
+    }
 
     /**
      * 东西南北四个直接相邻区块（规范定义的"周围四个区块"，即申请时的缓冲检查范围；

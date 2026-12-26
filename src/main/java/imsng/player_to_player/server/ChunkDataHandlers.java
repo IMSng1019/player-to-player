@@ -12,6 +12,8 @@ import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ExitPayloadProtocol;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.ChunkRegistry;
+import imsng.player_to_player.registry.ChunkReleaseReceipt;
+import imsng.player_to_player.util.Sha256;
 import imsng.player_to_player.registry.ChunkWriteback;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
@@ -32,7 +34,11 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.Optional;
 import java.util.function.Predicate;
@@ -69,7 +75,7 @@ import java.util.function.Predicate;
  * <p>
  * 线程模型：handler 在 Netty 事件循环上，解压/校验/磁盘 IO 一律转 {@link ThreadPools#io()}。
  */
-public final class ChunkDataHandlers {
+public final class ChunkDataHandlers implements ChunkWriteback.Batched {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/chunk-data");
 
@@ -518,7 +524,8 @@ public final class ChunkDataHandlers {
      * 后台物化视图，不进入释放 ACK 的关键路径。无 WAL 的兼容路径仍同步刷 IOWorker。
      * 调用方（RegistryHandlers）已在 io 池上，WAL 与兼容磁盘等待都不会阻塞 Netty。
      */
-    ChunkWriteback.ReleaseResult finalizeAndRelease(
+    @Override
+    public ChunkWriteback.ReleaseResult finalizeAndRelease(
             ChunkKey key, UUID uploader, byte[] gzipNbt,
             ChunkWriteback.ReleaseTransaction transaction) {
         boolean hasFinalData = gzipNbt != null && gzipNbt.length > 0;
@@ -562,9 +569,80 @@ public final class ChunkDataHandlers {
         }
     }
 
-    /** RegistryHandlers 使用的最终释放写回接口。 */
+    /** RegistryHandlers 只为持有权威 WAL 的中心开启合批。兼容实例依旧逐列同步写回。 */
     ChunkWriteback releaseWriteback() {
-        return this::finalizeAndRelease;
+        return durableJournal == null ? this::finalizeAndRelease : this;
+    }
+
+    /**
+     * 同一会话已通过退出保护检查。入站时冻结的是每列那一次授权，不能在这里重新捕获。
+     * 摘要在 IO 线程上生成，不在 Netty 线程或跨组的写屏障内处理大块数据。
+     */
+    @Override
+    public Map<UUID, Outcome> finalizeBatch(UUID uploader, List<Release> requests) {
+        if (durableJournal == null) throw new IllegalStateException("批量释放需要世界日志");
+        if (requests.isEmpty() || requests.size() > MAX_ITEMS) throw new IllegalArgumentException("释放批次大小越界");
+        Map<UUID, ChunkReleaseReceipt> expected = new LinkedHashMap<>();
+        var keys = new LinkedHashSet<ChunkKey>();
+        long total = 0;
+        for (var request : requests) {
+            var payload = request.payload();
+            total += payload.length;
+            if (total > Protocol.MAX_FRAME_BYTES || !keys.add(request.key()) || expected.containsKey(request.id())) {
+                throw new IllegalArgumentException("释放批次过大或坐标、操作号重复");
+            }
+            expected.put(request.id(), new ChunkReleaseReceipt(request.id(), request.key(), uploader,
+                    payload.length, Sha256.hex(payload), payload.length > 0));
+        }
+        return writes.withLocks(List.copyOf(keys), () -> withWriteBarrier(
+                () -> commitReleases(uploader, requests, expected)));
+    }
+
+    /**
+     * 持有所有相关的列锁和写屏障，顺序与单列路径一致。先查原回执，再筛除错误项。
+     * 只有真实的新写入会进入本轮世界日志。刷盘失败不得摘除占用或给任何新操作发正回执。
+     */
+    private Map<UUID, Outcome> commitReleases(UUID group, List<Release> requests,
+                                              Map<UUID, ChunkReleaseReceipt> expected) {
+        Map<UUID, Outcome> results = new LinkedHashMap<>();
+        List<ChunkDelta> dirty = new ArrayList<>();
+        List<ChunkReleaseReceipt> fresh = new ArrayList<>();
+        for (var request : requests) {
+            UUID id = request.id();
+            ChunkKey key = request.key();
+            var receipt = expected.get(id);
+            try {
+                if (registry.findReleaseReceipt(id, key, group, receipt.payloadBytes(), receipt.payloadSha256()) != null) {
+                    results.put(id, Outcome.RELEASED);
+                    continue;
+                }
+            } catch (IllegalArgumentException conflict) {
+                results.put(id, Outcome.CONFLICT);
+                continue;
+            }
+            results.put(id, Outcome.REJECTED);
+            if (!request.authority().getAsBoolean() || !group.equals(registry.ownerOf(key))) continue;
+            if (receipt.finalDataWritten()) {
+                // 维度长度限制属于批次编码，须逐列预检，不能让一项拖累其他已验证的快照。
+                if (!key.hasEncodableDimension()) continue;
+                try {
+                    if (decodeValidatedChunk(key, request.payload(), MAX_COMPRESSED_BYTES) == null) continue;
+                    dirty.add(new ChunkDelta(key, 0, request.payload(), receipt.payloadSha256()));
+                } catch (IOException | RuntimeException invalid) {
+                    // 一个损坏的 NBT 只能阻止自己的释放，不能拖住整片岛的其他有效坐标。
+                    LOGGER.warn("拒绝无效的区块释放快照: {} 原因={}", key.asString(), invalid.toString());
+                    continue;
+                }
+            }
+            fresh.add(receipt);
+        }
+        if (!dirty.isEmpty()) {
+            // 每次获准的新写入生成独立事件号。操作号由注册表回执去重，避免按内容误合并 A→B→A。
+            durableJournal.append(group, new ChunkDeltaBatch(UUID.randomUUID(), 0, 0, dirty));
+            scheduleBatchMaterialization(dirty);
+        }
+        for (UUID id : registry.completeReleases(fresh)) results.put(id, Outcome.RELEASED);
+        return results;
     }
 
     /**

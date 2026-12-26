@@ -1,6 +1,9 @@
 package imsng.player_to_player.registry;
 
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /**
  * 区块最终数据写回接口（Phase 2）。
@@ -14,6 +17,21 @@ import java.util.UUID;
 public interface ChunkWriteback {
 
     record ReleaseResult(boolean finalDataWritten, boolean released) {
+    }
+
+    /** 一条已登记在途计数的请求。入队时固定此列的授权代次；二进制沿用入站帧，不再改写。 */
+    record Release(UUID id, ChunkKey key, byte[] payload, BooleanSupplier authority) { }
+
+    enum Outcome { RELEASED, REJECTED, CONFLICT }
+
+    /**
+     * 仅具备世界 WAL 的实现提供合批能力。每项仍是单独的释放事务，不能把邻项的成功
+     * 当成本项的 ACK。同一批次内保证组相同、坐标和操作号各自唯一，重试排到下一批。
+     */
+    interface Batched extends ChunkWriteback {
+        int MAX_ITEMS = 32;
+
+        Map<UUID, Outcome> finalizeBatch(UUID uploader, List<Release> requests);
     }
 
     /**

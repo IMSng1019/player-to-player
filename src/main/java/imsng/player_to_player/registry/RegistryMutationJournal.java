@@ -135,7 +135,18 @@ public final class RegistryMutationJournal {
      */
     public void appendRelease(ChunkReleaseReceipt receipt) {
         Objects.requireNonNull(receipt, "receipt");
-        append(releaseJson(receipt));
+        appendReleases(List.of(receipt));
+    }
+
+    /**
+     * 多个坐标共享一次 force，仍用原来的逐条 release 帧。断电后若只留下一段完整前缀，
+     * 其中每一帧都同时包含回执和删除指令，其余帧对应的占用仍在，可以独立重试。
+     */
+    synchronized void appendReleases(List<ChunkReleaseReceipt> receipts) {
+        if (file == null || receipts.isEmpty()) return;
+        List<ByteBuffer> frames = new ArrayList<>(receipts.size());
+        for (var receipt : receipts) frames.add(encodeFrame(releaseJson(receipt)));
+        appendFrames(frames);
     }
 
     /** 兼容旧调用：读取上次 checkpoint 已整体落盘的成功回执。 */
