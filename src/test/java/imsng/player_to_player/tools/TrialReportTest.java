@@ -1,0 +1,96 @@
+package imsng.player_to_player.tools;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.zip.GZIPOutputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class TrialReportTest {
+    @TempDir Path root;
+
+    @Test void countOnlyCompleteRetiredWorkersAndNeverEchoRawData() throws Exception {
+        Path worker = Files.writeString(root.resolve("private-machine-name.log"), """
+                [Render thread/INFO]: [CHAT] PrivatePlayer verification-text
+                [main/INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=freeze_begin total_ms=234
+                [main/INFO]: [P2P-DIAG] event=timing workflow=presync id=a phase=tail_ack total_ms=327
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=127
+                [main/INFO]: [P2P-DIAG] event=tick_mode_end group=user-secret commits=700 deferred=49 failed=false
+                [Server thread/INFO]: 世界冻结结束: freeze.total_ms=268
+                [Server thread/INFO]: 世界冻结结束: freeze.total_ms=530
+                [main/INFO]: [P2P-DIAG] event=timing workflow=primary_lost id=x phase=playable total_ms=5012
+                [main/INFO]: [P2P-DIAG] event=timing workflow=merge id=y phase=playable total_ms=2100
+                [main/INFO]: [P2P-DIAG] event=secret_uncounted cause=private-message
+                [main/INFO]: [P2P-DIAG] event=punch_ready verified=true
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=199
+                """);
+        Path second = Files.writeString(root.resolve("another.log"), """
+                [Server thread/INFO]: freeze.total_ms=1
+                [main/INFO]: [P2P-DIAG] event=shadow_restore sequence=12 hits=45 bytes=300
+                [main/INFO]: [P2P-DIAG] event=timing workflow=merge id=secret phase=playable total_ms=nope
+                [main/INFO]: [P2P-DIAG] event=merge_aborted tx=another-secret
+                """);
+        String report = TrialReport.summarize(worker, second);
+        assertTrue(report.contains("merge_freeze_ms n=1 p50=268 p95=268 max=268 under_300=1"), report);
+        assertTrue(report.contains("merge_tail_ms n=1 p50=93"), report);
+        assertTrue(report.contains("primary_lost_playable_ms n=1 p50=5012"), report);
+        assertTrue(report.contains("merge_playable_ms n=1 p50=2100"), report);
+        assertTrue(report.contains("incomplete_retirement=1"), report);
+        assertTrue(report.contains("merge_aborted=1"), report);
+        assertTrue(report.contains("punch_ready=1"), report);
+        assertTrue(report.contains("ended_worker_commits=700"), report);
+        assertTrue(report.contains("ended_worker_deferred=49"), report);
+        for (String sensitive : new String[]{"PrivatePlayer", "secret", "private", "another", "verification-text", "世界"})
+            assertFalse(report.contains(sensitive));
+    }
+
+    @Test void nearestRankDoesNotHideSlowOutliersAndAcceptsRotatedLogs() throws Exception {
+        Path archive = root.resolve("worked.log.1.gz");
+        try (var out = new GZIPOutputStream(Files.newOutputStream(archive))) {
+            for (int i = 1; i <= 20; ++i) {
+                out.write(("[INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=5\n"
+                        + "[INFO]: freeze.total_ms=" + (i == 20 ? 610 : 280 + i) + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        var result = TrialReport.summarize(archive);
+        assertTrue(result.contains("merge_freeze_ms n=20 p50=290 p95=299 max=610 under_300=19"), result);
+        assertThrows(IOException.class, () -> TrialReport.summarize(root));
+        assertThrows(IOException.class, () -> TrialReport.summarize(root.resolve("absent.log")));
+    }
+
+    @Test void selectOneTimeWindowAcrossMidnightWithoutMixingOtherBuilds() throws Exception {
+        var log = Files.writeString(root.resolve("several.log"), """
+                [17:12:31] [INFO]: [P2P-DIAG] event=merge_aborted
+                [23:41:02] [INFO]: [P2P-DIAG] event=merge_committed total_ms=265
+                [00:12:10] [INFO]: [P2P-DIAG] event=merge_committed total_ms=320
+                [01:00:00] [INFO]: [P2P-DIAG] event=merge_aborted
+                [main/INFO]: [P2P-DIAG] event=merge_aborted
+                """);
+        var result = TrialReport.summarize("23:41:02-01:00:00", log);
+        assertEquals(1, result.lines().filter(line -> line.contains("merge_committed=2")).count());
+        assertFalse(result.contains("merge_aborted"));
+        assertTrue(result.contains("skipped_no_clock=1"));
+        assertTrue(TrialReport.summarize("00:00:00-00:15:00", log).contains("merge_committed=1"));
+        for (String bad : new String[]{"24:00:00-00:02:01", "00:00:00-00:00:00", "12:59:61-00:03:00"})
+            assertThrows(IllegalArgumentException.class, () -> TrialReport.summarize(bad, log));
+    }
+
+    @Test void neverPairTwoMergesOrTreatAnUnfinishedRunAsZeroLatency() throws Exception {
+        Path worker = Files.writeString(root.resolve("mixed.log"), """
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=before phase=freeze_begin total_ms=15
+                [INFO]: [P2P-DIAG] event=timing workflow=presync id=after phase=tail_ack total_ms=25
+                [INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=50
+                [INFO]: [P2P-DIAG] event=worker_init
+                [INFO]: freeze.total_ms=560
+                """);
+        var output = TrialReport.summarize(worker);
+        assertFalse(output.contains("merge_tail_ms"));
+        assertFalse(output.contains("merge_freeze_ms"));
+        assertTrue(output.contains("incomplete_retirement=1"));
+    }
+}
