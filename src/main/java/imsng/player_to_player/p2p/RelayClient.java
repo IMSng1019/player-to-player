@@ -54,7 +54,9 @@ public final class RelayClient implements P2PTransport {
     private static final Map<String, RelayClient> ACTIVE = new ConcurrentHashMap<>();
 
     /** 与中转端的控制连接（共享，不归本类关闭）。 */
-    private final ControlConnection relayConn;
+    private volatile ControlConnection relayConn;
+    private final AtomicBoolean renewing = new AtomicBoolean();
+    private long nextRenewal;
     /** 本机 clientId（RELAY_FORWARD.fromClientId）。 */
     private final UUID selfClientId;
     /** 对端 clientId（RELAY_FORWARD.targetClientId）。 */
@@ -67,7 +69,9 @@ public final class RelayClient implements P2PTransport {
     /** 只有 forDatagrams 私有通路已经由直连传输完成加密和认证。 */
     private final RelayFrames protection;
 
-    private final AtomicReference<Consumer<byte[]>> receiver = new AtomicReference<>();
+    private final AtomicReference<FrameReceiver> receiver = new AtomicReference<>();
+    private final Consumer<byte[]> replyToRelay = bytes -> sendViaRelay(bytes, false);
+    private final Consumer<byte[]> replyToCurrent = this::send;
     private final AtomicBoolean open = new AtomicBoolean(true);
 
     /**
@@ -107,7 +111,9 @@ public final class RelayClient implements P2PTransport {
         this.targetClientId = targetClientId;
         this.sessionId = sessionId;
         this.initiator = initiator;
-        this.upgrade = canUpgrade ? new RelayUpgrade(diagnosticSession(), this::receive) : null;
+        this.upgrade = canUpgrade
+                ? new RelayUpgrade(diagnosticSession(), this::receive, System::nanoTime, this::maintainRelay)
+                : null;
 
         RelayClient previous = ACTIVE.put(sessionId, this);
         if (previous != null && previous != this) {
@@ -137,6 +143,33 @@ public final class RelayClient implements P2PTransport {
         return direct() != null;
     }
 
+    /**
+     * 仅在确实有可用的直连时尝试恢复备用中转。定时检查在锁外调用本方法，异步登记时
+     * 不阻塞游戏线程。新登记不更换可靠流、序号和加密上下文，也不会重复触发登录。
+     */
+    private void maintainRelay() {
+        if (!open.get() || relayConn.isOpen()) return;
+        long now = System.nanoTime();
+        if ((nextRenewal != 0 && now - nextRenewal < 0) || !renewing.compareAndSet(false, true)) return;
+        nextRenewal = now + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        try {
+            P2PSessions.renewRelay(sessionId, this).whenComplete((connection, failure) -> {
+                try {
+                    if (failure == null && connection != null && connection.isOpen()
+                            && open.get() && ACTIVE.get(sessionId) == this) {
+                        relayConn = connection;
+                        LOGGER.info("[P2P-DIAG] event=upgrade_relay_ready session={}", diagnosticSession());
+                    }
+                } finally {
+                    renewing.set(false);
+                }
+            });
+        } catch (RuntimeException unavailable) {
+            renewing.set(false);
+            LOGGER.debug("中转暂不可用，保留现有直连: {}", diagnosticSession(), unavailable);
+        }
+    }
+
     // ------------------------------------------------------------ P2PTransport
 
     @Override
@@ -163,14 +196,19 @@ public final class RelayClient implements P2PTransport {
                     "中转单帧载荷上限 " + payloadLimit + " 字节，实际 " + data.length);
         }
         if (!open.get()) return;
-        // 只有可靠层真正超时才要求双方复查。普通乱序触发的快速重传不改变路径。
-        boolean recheck = timeout && upgrade != null && relayConn.isOpen() && upgrade.recheck();
         P2PChannel path = direct();
         if (path != null) {
             path.send(data);
-            return;
+            // 未确认的旧帧仍可在原路径补发。只在确认超时时向备用中转发一份加密补包。
+            if (!timeout || !relayConn.isOpen()) return;
+            upgrade.retrySent();
         }
-        if (!relayConn.isOpen()) {
+        sendViaRelay(data, timeout);
+    }
+
+    private void sendViaRelay(byte[] data, boolean recheck) {
+        ControlConnection current = relayConn;
+        if (!open.get() || !current.isOpen()) {
             LOGGER.debug("中转会话 {} 已关闭，丢弃出站帧", sessionId);
             return;
         }
@@ -180,12 +218,18 @@ public final class RelayClient implements P2PTransport {
         json.addProperty("sessionId", sessionId);
         // 换路标记置于已认证载荷中，不能根据中转端可改写的路由头决定回退。
         byte[] envelope = protection == null ? data : protection.seal(data, recheck);
-        relayConn.send(ControlMessage.of(MessageType.RELAY_FORWARD, json, envelope));
+        current.send(ControlMessage.of(MessageType.RELAY_FORWARD, json, envelope));
     }
 
     @Override
-    public void setReceiver(Consumer<byte[]> receiver) {
-        this.receiver.set(receiver);
+    public void setReceiver(Consumer<byte[]> listener) {
+        setFrameReceiver(listener == null ? null : (data, ignored) -> listener.accept(data));
+    }
+
+    @Override
+    public void setFrameReceiver(FrameReceiver listener) {
+        receiver.set(listener);
+        if (!open.get()) receiver.set(null);
     }
 
     @Override
@@ -233,18 +277,21 @@ public final class RelayClient implements P2PTransport {
         }
         var packet = client.protection.open(msg.binary());
         if (packet == null) return;
-        // 让本次重传的累计 ACK 也从中转返回，避免单向断网时仍把应答发往失效的 UDP 路径。
-        if (client.upgrade != null && packet.request()) client.upgrade.recheck();
-        client.receive(packet.data());
+        if (client.upgrade != null) client.upgrade.verifyLoss(packet.request());
+        client.receive(packet.data(), client.replyToRelay);
     }
 
     /** 换路前后的两个收包线程可短暂重叠，可靠层按原序号排序、去重并确认。 */
     private void receive(byte[] data) {
-        Consumer<byte[]> cb = receiver.get();
+        receive(data, replyToCurrent);
+    }
+
+    private void receive(byte[] data, Consumer<byte[]> reply) {
+        FrameReceiver cb = receiver.get();
         if (cb != null && open.get()) {
             try {
                 // 回调在 Netty 事件循环上执行；契约要求回调不阻塞
-                cb.accept(data);
+                cb.receive(data, reply);
             } catch (Exception e) {
                 LOGGER.error("中转会话 {} receiver 回调异常", sessionId, e);
             }

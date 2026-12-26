@@ -44,9 +44,11 @@ class RelayUpgradeTest {
         String id = UUID.randomUUID().toString();
         UUID parent = UUID.randomUUID();
         var received = new LinkedBlockingQueue<byte[]>();
+        var offset = new java.util.concurrent.atomic.AtomicLong();
+        java.util.function.LongSupplier clock = () -> System.nanoTime() + offset.get();
         try (var a = new LimitedSocket(); var b = new LimitedSocket();
-             var first = new RelayUpgrade(parent, received::add);
-             var second = new RelayUpgrade(parent, received::add)) {
+             var first = new RelayUpgrade(parent, received::add, clock, () -> { });
+             var second = new RelayUpgrade(parent, received::add, clock, () -> { })) {
             var left = SessionCrypto.generateKeyPair();
             var right = SessionCrypto.generateKeyPair();
             var outgoing = new P2PChannel(a, (InetSocketAddress) b.getLocalSocketAddress(),
@@ -66,6 +68,13 @@ class RelayUpgradeTest {
                 await(() -> first.direct() != null && second.direct() != null);
                 assertSame(outgoing, first.direct());
                 assertSame(incoming, second.direct());
+                first.retrySent();
+                first.verifyLoss(false);
+                second.verifyLoss(true);
+                assertSame(outgoing, first.direct(), "单次补帧不立即切换主路径");
+                TimeUnit.MILLISECONDS.sleep(500);
+                assertSame(outgoing, first.direct());
+                assertSame(incoming, second.direct());
                 first.direct().send(new byte[]{3, 2, 1});
                 assertArrayEquals(new byte[]{3, 2, 1}, received.poll(2, TimeUnit.SECONDS));
                 assertTrue(first.recheck(), "数据超时应立即恢复中转发送");
@@ -73,6 +82,25 @@ class RelayUpgradeTest {
                 assertFalse(first.recheck(), "同一批剩余超时帧无需重置验证进度");
                 await(() -> first.direct() != null);
                 a.maxBytes = 0; // 仅阻断 A → B，B 的单向心跳不能使任一端继续选用直连。
+                await(() -> first.direct() == null && second.direct() == null);
+                assertFalse(a.isClosed() || b.isClosed(), "验证过的映射仍应有恢复机会");
+                // 模拟长于旧版两秒截止的中断。只能放行小包时不得复用旧握手。
+                offset.addAndGet(TimeUnit.SECONDS.toNanos(12));
+                a.maxBytes = 256;
+                TimeUnit.MILLISECONDS.sleep(1100);
+                assertNull(first.direct());
+                assertNull(second.direct());
+                a.maxBytes = 65535;
+                await(() -> first.direct() != null && second.direct() != null);
+                assertSame(outgoing, first.direct());
+                assertSame(incoming, second.direct());
+                first.direct().send(new byte[]{10, 9});
+                assertArrayEquals(new byte[]{10, 9}, received.poll(2, TimeUnit.SECONDS));
+                // 新一轮中断超过宽限期，两端仍须关闭接收线程和 UDP 端口。
+                a.maxBytes = 0;
+                assertTrue(first.recheck());
+                assertTrue(second.recheck());
+                offset.addAndGet(TimeUnit.SECONDS.toNanos(91));
             }
             await(() -> a.isClosed() && b.isClosed());
             assertNull(first.direct());

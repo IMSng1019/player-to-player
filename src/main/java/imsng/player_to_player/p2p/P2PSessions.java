@@ -604,6 +604,14 @@ public final class P2PSessions {
         fireSessionReady(id, peer, transport, initiator);
     }
 
+    /** 已从中转升级至直连的会话在中转重启后重新登记。原传输实例必须仍属于当前世界。 */
+    static synchronized CompletableFuture<ControlConnection> renewRelay(String id, RelayClient current) {
+        if (SESSIONS.get(id) != current || broker == null || !broker.isOpen() || !current.usingDirect()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("已升级的中转会话已失效"));
+        }
+        return RelayConnector.prepare();
+    }
+
     /** 中转预登记不能成为第二条业务会话。换世界、关闭或同号被替换后，迟到的连接不得挂回。 */
     private static CompletableFuture<P2PTransport> reserveRelay(String id, UUID peer, long generation) {
         P2PTransport original;

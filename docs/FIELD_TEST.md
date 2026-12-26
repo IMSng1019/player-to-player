@@ -5,7 +5,7 @@
 ## 准备
 
 1. 将中心、可选的独立中转、至少两台不同网络的客户端都升级到同一份 v15 JAR。记下 Java、Fabric Loader、Fabric API、模组版本、JAR SHA-256、游戏视距与模拟距离。给每台机器取一个代号。
-2. 新建测试世界或使用脱敏副本。备份世界、`player-to-player/` 和相关数据库表。中心保留真实登录验证，只让受信成员连接。先核对环境清单及排除项，不分发账号、密钥、日志、权限表或数据库文件。只给测试成员临时管理权限。
+2. 新建测试世界或使用脱敏副本。备份世界、`player-to-player/` 和相关数据库表。中心保留真实登录验证，只让受信成员连接。核对[物理服登录配对](CONTROL_LOGIN.md)的 `play_bound` 事件，离线兼容模式需单独标明。先核对环境清单及排除项，不分发账号、密钥、日志、权限表或数据库文件。只给测试成员临时管理权限。
 3. 使用已批准的游戏、控制和中转入口。按部署配置检查 `controlPort`、`relayPort`、`serverActsAsRelay` 和 `relayServerAddress`。不要公开本机计算服的端口。记录各节点的时区和钟差，统一轮次起止时间。传输原始日志前先脱敏。
 4. 先用默认配置建立对照。再正常停服，在中心设 `durableTickCommits=true` 后重启，客户端保持 `automaticPrimaryRecovery=true`。分别记录 `standbyCacheMiB`、`standbyUploadKiBPerSecond`、`workerPrewarmMinFreeBytes`。为一次失败留够备份和回退时间。
 
@@ -22,6 +22,7 @@
 | 直连中途失效 | 中心与两端均保留 `p2pDirectFallback=true`，准备中转。先核对双方已直连并有 `direct_backup_ready`，再只中断已建立的测试 UDP 流。依次试单向、双向、只恢复小包、完全恢复 | 在游戏内改一件物品并由另一端核对，检查同一会话的 `direct_fallback`、`direct_restored`、副本进度。检查期间没有第二次登录、通道替换或重复交付。另做一端关闭开关的对照 |
 | 带宽与时延 | 使用测试网络已有的限速能力，逐级增加延迟、抖动、少量丢包，再限制主端上行 | 观察 `tick_confirmed`、`standby_tick`、`shadow_applied`、`tick_mode_end`，记录主动暂停、吞吐和可玩性。一次只对一种通道施加条件 |
 | 角色变更 | 两名玩家相邻冷启动，向不同区域移动，等待分离，再相互靠近。单独重复跨维度、传送和边界电路 | 中心只有一位写者。以中心提交和实际重新可玩为准。校验命令只执行一次、区块在授权前不可进入 |
+| 退出中断 | 在站点的隔离测试环境中，仅于 `exit_protected` 之后断开一次合成主端的控制连接，原版登录的中心保持运行 | 对照 `play_bound exit_only=true`、`exit_reconnected` 与退出事务号。若已转本地隔离，保留退出包和中心最后确认点供复核 |
 | 正常退出与异常掉线 | 使用测试账号在背包、箱子、机器各写入唯一标记。先正常退出，再用新的测试存档断开主端。另做备用链路落后时断主的对照 | 在中心核对 `recovery_prepare`、`recovery_committed`，在新主核对 `shadow_activated`、`shadow_restore` 与 `phase=playable`。旧主重进后也要核对总量，旧退出包不能覆盖新状态 |
 | 取消与重连 | 在快照、尾部确认之前分别取消本次测试交接。另测控制连接断开 | 未提交不得换主，控制不确定时停止演算。单独中转中断不能授权第二名写者 |
 | 目标整合包 | 仅安装明确授权的测试清单，在同一存档副本做无 P2P、默认模式、严格模式对照 | 同时核对 Loader 实际加载清单、内置数据包顺序、配置、机器、跨列红石、区块附加状态和全局数据。通过启动不能替代玩法验证 |
@@ -37,9 +38,12 @@ java -cp .\mods\player_to_player-1.2.0-beta.2.jar imsng.player_to_player.tools.T
 ```
 
 - `--window` 可省略。按日志行首的本地 `[HH:mm:ss]` 左闭右开筛选，支持如 `23:40:00-00:10:00` 的跨午夜范围。按时分秒过滤没有日期选择功能，输入文件应只含目标日期和轮次。未带时间的诊断行计入 `skipped_no_clock`。
-- `direct_backup_ready` 只代表这一端已经登记备用路径。偶发丢包可以通过中转重传并沿原路返回 ACK，整条连接仍走直连。确认 UDP 失效后才计入 `direct_fallback`。首次走中转后升级的连接使用 `upgrade_direct` 与 `upgrade_fallback`，两类事件应分开统计。
+- `direct_backup_ready` 只代表这一端已经登记备用路径。偶发丢包可以通过中转重传并沿原路返回 ACK，整条连接仍走直连。确认 UDP 失效后才计入 `direct_fallback`。首次走中转后升级的连接使用 `upgrade_direct` 与 `upgrade_fallback`，两类事件应分开统计。若此时中转重启，观察 `upgrade_relay_ready`。初次探测未成功时关注 `upgrade_unconfirmed`，已经验证过的端口失效后关注 `upgrade_expired`。见[独立中转实验](verification/2026-12-27-live-relay.md#已升级路径的二次中断与恢复)。
 - 每份日志只输入一次，不混用同一内容的转存文件。每个文件独立匹配起止点。若一次交接恰跨轮转边界，请在本机核对原始时间线。缺少收尾的退休记录单列为 `incomplete_retirement`。无样本的耗时项不输出。
 - `merge_tail_ms` 从预同步冻结开始算到尾部确认，以同一预同步 ID 的两条毫秒记录相减。`merge_authority_retired_ms` 截止旧主交还写权。`merge_freeze_ms` 只统计含 `authority_retired` 且有 `freeze.total_ms` 的完整旧服冻结，含原版停服。`under_300` 统计严格小于 300 毫秒的样本。
+- 采集过程提供完整分项时，`merge_frozen_validation_ms` 是冻结后进入主线程核验的时间，`merge_frozen_columns_ms` 包含旧增量和最终区块采集、压缩及暂存。普通上行回执与采集重叠，`merge_upload_wait_ms` 只计采集结束后的剩余等待。`merge_final_stage_ms` 包含玩家最终数据与检查点尾部，`merge_peer_ack_ms` 为随后等待对端确认的耗时。
+- 分离冻结从原主的 `runtime/worker-console.log` 读取。只有同一份日志中 `freeze_stage phase=split_commit` 后的完整 `freeze.total_ms` 才进入 `split_freeze_ms`。回滚和正常停服不计入。汇总合并与分离时，加入两台计算服日志和实际发生角色切换的客户端日志，中心日志只传一次。
+- `relay_sealed` 只统计明确带有 `sealed=true` 的首次中转就绪事件。它的单位是各端的事件数，不能直接当成独立会话数。
 - `*_playable_ms` 来自客户端对应流程起点到重新可玩。`worker_ready_ms` 截止计算实例就绪。`sampled_tick_ack_ms` 只覆盖实际输出日志的确认样本。以上指标相互重叠，不相加。
 - `p50` 和 `p95` 按最近秩法取值，保留最大值和样本数。事件字段为日志出现次数，同一操作在多端出现会分别计数。此工具只作诊断，不能代替状态核对或用作审计凭证。
 

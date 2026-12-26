@@ -20,6 +20,21 @@ class P2PSessionsRelayTest {
     /** 本机 UDP 黑洞 + 真实 TCP 中转注册。预备期间不得通知上层，中心指令到达才交付。 */
     @Test
     void preparedConnectionIsSharedAndOnlyBrokerMayChooseRelay() throws Exception {
+        exerciseRelay(false);
+    }
+
+    @Test
+    void upgradedSessionCanBindANewRelayConnectionAndContinueItsExistingStream() throws Exception {
+        exerciseRelay(true);
+    }
+
+    private static void awaitReady(java.util.function.BooleanSupplier ready) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!ready.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertTrue(ready.getAsBoolean());
+    }
+
+    private static void exerciseRelay(boolean restart) throws Exception {
         var loopback = InetAddress.getLoopbackAddress();
         var relay = new ControlServer(loopback.getHostAddress(), 0);
         var registrations = new LinkedBlockingQueue<UUID>();
@@ -85,6 +100,7 @@ class P2PSessionsRelayTest {
             assertNull(P2PSessions.get(session));
             String context = UUID.randomUUID().toString();
             exchange.addProperty("relayContext", context);
+            if (restart) exchange.addProperty("relayUpgrade", true);
             exchange.addProperty("initiator", false);
             // 旧指示没有附带对端公钥。应明确拒绝，不创建会话，不向上层暴露未保护的业务通道。
             var invalid = exchange.deepCopy();
@@ -129,6 +145,49 @@ class P2PSessionsRelayTest {
             conn.request(ControlMessage.of(MessageType.HELLO)).get(5, TimeUnit.SECONDS);
             assertTrue(ready.isEmpty());
             assertTrue(registrations.isEmpty(), "共享同一控制连接时不应重复登记");
+            if (restart) {
+                // 已经在加密中转上传过真实帧，再升级到本机 UDP。这里只切断旧中转的 TCP，
+                // 验证原有 RelayClient 和计数器可绑定新的共享连接，不重复交付上层会话。
+                var parent = assertInstanceOf(RelayClient.class, channel);
+                var upgrade = parent.upgradeFor(peer, false);
+                assertNotNull(upgrade);
+                String probe = UUID.randomUUID().toString();
+                try (var a = new DatagramSocket(0, loopback); var b = new DatagramSocket(0, loopback)) {
+                    var x = SessionCrypto.generateKeyPair();
+                    var y = SessionCrypto.generateKeyPair();
+                    var local = new P2PChannel(a, (java.net.InetSocketAddress) b.getLocalSocketAddress(),
+                            SessionCrypto.establish(x, SessionCrypto.encodePublicKey(y), probe, true), probe, null);
+                    var other = new P2PChannel(b, (java.net.InetSocketAddress) a.getLocalSocketAddress(),
+                            SessionCrypto.establish(y, SessionCrypto.encodePublicKey(x), probe, false), probe, null);
+                    try {
+                        assertTrue(upgrade.reserve(probe, a));
+                        other.onPathReply(token -> { });
+                        other.start();
+                        local.start();
+                        upgrade.attach(a, local);
+                        awaitReady(parent::usingDirect);
+                        var old = downstream.get();
+                        old.close();
+                        assertEquals(self, registrations.poll(6, TimeUnit.SECONDS));
+                        assertNotSame(old, downstream.get());
+                        assertSame(parent, P2PSessions.get(session));
+                        assertTrue(parent.usingDirect());
+                        local.close();
+                        awaitReady(parent::isOpen);
+                        // 用原有对端会话读取后续帧，确认 TCP 重连后没有重置已经使用的会话。
+                        parent.send(replyBytes);
+                        var after = frames.poll(3, TimeUnit.SECONDS);
+                        assertNotNull(after);
+                        assertArrayEquals(replyBytes, caller.open(after.binary()).data());
+                        downstream.get().send(ControlMessage.of(MessageType.RELAY_FORWARD, envelope, caller.seal(game, false)));
+                        assertArrayEquals(game, incoming.poll(3, TimeUnit.SECONDS));
+                        assertTrue(ready.isEmpty());
+                    } finally {
+                        local.close();
+                        other.close();
+                    }
+                }
+            }
         } finally {
             P2PSessions.closeAll();
             RelayConnector.closeAll();
