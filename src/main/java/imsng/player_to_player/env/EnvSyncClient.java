@@ -407,13 +407,28 @@ public final class EnvSyncClient {
                 prepare(staging, new ManifestSnapshot(info.snapshotId(), changed.globalHash(), changed), reuse, current, source);
             }
         };
-        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, download);
+        var allowed = dataPaths(reply.json(), "dynamicPaths");
+        var center = dataPaths(reply.json(), "centerDataPaths");
+        var writable = dataPaths(reply.json(), "writableDataPaths");
+        if (reply.json().has("centerDataPaths") != reply.json().has("writableDataPaths"))
+            throw new IOException("动态数据归属表不完整");
+        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, download, center, writable);
         if (frozen == null) return null;
-        var allowed = new java.util.ArrayList<String>();
-        if (reply.json().has("dynamicPaths")) {
-            for (var value : reply.json().getAsJsonArray("dynamicPaths")) allowed.add(value.getAsString());
-        }
         return WorkerData.prepare(frozen, snapshot.manifest(), overlay, worldPath, allowed, current, download);
+    }
+
+    private static java.util.List<String> dataPaths(JsonObject json, String key) throws IOException {
+        var paths = new java.util.ArrayList<String>();
+        if (!json.has(key)) return paths;
+        if (!json.get(key).isJsonArray()) throw new IOException("动态数据目录格式错误 " + key);
+        for (var value : json.getAsJsonArray(key)) {
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
+                throw new IOException("动态数据目录不是字符串");
+            String path = value.getAsString();
+            EnvironmentDirectoryTransaction.validateRelativePath(path);
+            paths.add(path);
+        }
+        return paths;
     }
 
     private ManifestSnapshot requestManifest(ModPrefixResolver.Target target, String expectedSnapshotId)

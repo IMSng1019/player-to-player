@@ -21,6 +21,20 @@ class WorldSavedDataTest {
     private static final String WORLD = "saves/custom";
     private static final String FILE = WORLD + "/data/mod.dat";
 
+    @Test void explicitlyReadOnlySavedDataCannotCarryAnUnuploadedLocalChangeIntoPromotion() throws Exception {
+        write(save.resolve("data/mod.dat"), "authority");
+        write(save.resolve("data/other.dat"), "baseline");
+        WorldSavedData.recordInitial(save);
+        write(save.resolve("data/mod.dat"), "stray");
+        write(save.resolve("data/other.dat"), "player");
+        var files = Map.of(FILE,"authority",WORLD+"/data/other.dat","baseline");
+        WorldSavedData.refresh(save,WORLD,manifest(files),()->true,prepare(files),
+                java.util.List.of(WORLD+"/data"),java.util.List.of(WORLD+"/data/other.dat"));
+        assertEquals("authority",read("data/mod.dat"));
+        assertEquals("player",read("data/other.dat"));
+        assertEquals("stray",read(WorldSavedData.CONFLICTS+"/"+Sha256.hex("stray")+"/data/mod.dat"));
+    }
+
     @Test void reusingWorldTracksCustomFoldersButNeverTouchesPlayerOrDimensionFiles() throws Exception {
         String name = "ExampleMod/子目录/progress.json";
         write(save.resolve(name), "v1");

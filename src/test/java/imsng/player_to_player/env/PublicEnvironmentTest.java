@@ -13,6 +13,29 @@ import static org.junit.jupiter.api.Assertions.*;
 class PublicEnvironmentTest {
     @TempDir Path temp;
 
+    @Test void commonCredentialFieldsAreNeverPublishedOrAcceptedAsOrdinaryConfig() throws Exception {
+        Path source = temp.resolve("settings");
+        var config = Files.createDirectories(source.resolve("config"));
+        var store = publishing(source,"{}");
+        var safe = Files.writeString(config.resolve("example.json"),
+                "{\"password\":\"\",\"tokenEnabled\":true,\"message\":\"enter password here\"}");
+        var previous = store.buildSnapshot();
+        assertTrue(previous.manifest().files().containsKey("config/example.json"));
+        String dummy = UUID.randomUUID().toString();
+        for (String body : List.of("{\"service\":{\"accessToken\":\""+dummy+"\"}}", "password = '"+dummy+"'",
+                "api-key: "+dummy, "db.password="+dummy, "{\"webhookUrl\":\""+dummy+"\"}")) {
+            Files.writeString(safe, body);
+            var failed = assertThrows(IOException.class,store::buildSnapshot);
+            assertTrue(failed.getMessage().contains("config/example.json"));
+            assertFalse(failed.toString().contains(dummy));
+            assertEquals("forbidden", EnvironmentUploadStore.apply(source,List.of("config"),"config/other.toml","",
+                    body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        assertFalse(Files.exists(config.resolve("other.toml")));
+        var privateOnly = publishing(source,"{\"pathRoles\":{\"config/example.json\":[\"server\"]}}");
+        assertFalse(privateOnly.buildSnapshot().manifest().files().containsKey("config/example.json"));
+    }
+
     private EnvironmentSnapshotStore publishing(Path source, String rules) throws IOException {
         return new EnvironmentSnapshotStore(source, temp.resolve("repo"), List.of(),
                 new EnvironmentPublisher(PackRules.parse(rules), Set.of(), "0.19.3", null));

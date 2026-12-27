@@ -157,10 +157,13 @@ public final class EnvironmentSnapshotStore {
                     next = new CachedFile(observed, cached.entry());
                     reusedFiles++;
                 } else {
-                    next = materializeStableBlob(source, verified, buffer);
+                    next = materializeStableBlob(relative, source, verified, buffer);
                     copiedFiles++;
                     copiedBytes += next.entry().size();
                 }
+            } catch (EnvironmentSecrets.PrivateConfig secret) {
+                // 这是发布策略拒绝，不能按短暂读失败继续给该路径沿用旧版。
+                throw secret;
             } catch (IOException failure) {
                 // 已有可靠副本才允许延用。新文件、坏缓存和不完整目录绝不伪装成删除或成功。
                 if (cached == null || !validBlob(cached.entry(), true, verified, buffer)) throw failure;
@@ -579,7 +582,7 @@ public final class EnvironmentSnapshotStore {
      * 复制前后比较大小、修改时间和 fileKey，避免原子替换或写入中间态混入已发布版本。
      * 临时文件与仓库在同一文件系统。每轮共用一块缓冲区，小文件数量增大时不产生海量临时数组。
      */
-    private CachedFile materializeStableBlob(Path source, Set<String> verified, byte[] buffer) throws IOException {
+    private CachedFile materializeStableBlob(String relative, Path source, Set<String> verified, byte[] buffer) throws IOException {
         IOException lastFailure = null;
         for (int attempt = 1; attempt <= MAX_STABLE_COPY_ATTEMPTS; attempt++) {
             Path staged = stagingDir.resolve(UUID.randomUUID() + ".blob.tmp");
@@ -595,12 +598,15 @@ public final class EnvironmentSnapshotStore {
                     lastFailure = new IOException("复制期间源文件发生变化: " + source);
                     continue;
                 }
+                if (publisher != null) EnvironmentSecrets.check(relative, staged);
                 var entry = new EnvironmentManifest.Entry(copied.sha256(), copied.size());
                 if (!validBlob(entry, true, verified, buffer)) {
                     publishBlob(staged, blobPath(copied.sha256()));
                     verified.add(entry.sha256());
                 }
                 return new CachedFile(after, entry);
+            } catch (EnvironmentSecrets.PrivateConfig secret) {
+                throw secret;
             } catch (IOException e) {
                 lastFailure = e;
             } finally {

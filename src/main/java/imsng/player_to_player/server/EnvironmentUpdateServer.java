@@ -25,6 +25,8 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env-update");
     private final AutoCloseable subscription;
     private final List<String> dynamicPaths;
+    private final List<String> centerPaths;
+    private final List<String> uploadPaths;
     private volatile boolean closed;
     private volatile String lastRuntimeHash = "";
 
@@ -34,8 +36,10 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
         // 快照管理器还包含自定义世界路径的完整排除表，不能只读取总配置中的手动排除项。
         var policy = snapshots.pathPolicy();
         List<String> paths = normalized(config.environmentUploadPaths, policy);
-        dynamicPaths = java.util.stream.Stream.concat(paths.stream(),
-                normalized(config.environmentDynamicPaths, policy).stream()).distinct().toList();
+        uploadPaths = paths;
+        centerPaths = normalized(config.environmentDynamicPaths, policy);
+        dynamicPaths = java.util.stream.Stream.concat(paths.stream(), centerPaths.stream()).distinct().toList();
+        var writers = new EnvironmentWriters(normalized(config.environmentSingleWriterPaths, policy));
         int maximum = Math.max(1, Math.min(EnvironmentUploadBatch.MAX_BYTES, config.environmentUploadMaxBytes));
         handlers.on(MessageType.ENV_CHANGED, (connection, request) -> {
             // 动态数据必须能看到刚收到 ACK 的修改；普通轮询不等待磁盘构建。
@@ -107,9 +111,11 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                                             String signature = Sha256.hex(path + "\n" + file.base() + "\n"
                                                     + (file.bytes() == null ? "delete" : Sha256.hex(file.bytes())));
                                             status = groups.environmentTails.apply(connection, merge, path, signature,
-                                                    () -> store(source, paths, file));
+                                                    () -> writers.write(path, client, authority, true,
+                                                            () -> store(source, paths, file)));
                                         } else {
-                                            status = store(source, paths, file);
+                                            status = writers.write(path, client, authority, false,
+                                                    () -> store(source, paths, file));
                                         }
                                         if (status.equals("applied")) changed.add(path);
                                     }
@@ -174,6 +180,11 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                 var dynamic = new JsonArray();
                 dynamicPaths.forEach(dynamic::add);
                 json.add("dynamicPaths", dynamic);
+                // 旧端只认识 dynamicPaths。新端能区分中心维护的只读数据和显式允许回传的嵌套子树。
+                if (!centerPaths.isEmpty()) {
+                    json.add("centerDataPaths", JsonUtil.GSON.toJsonTree(centerPaths));
+                    json.add("writableDataPaths", JsonUtil.GSON.toJsonTree(uploadPaths));
+                }
             }
             connection.send(request.reply(MessageType.ENV_CHANGED, json, null));
         }

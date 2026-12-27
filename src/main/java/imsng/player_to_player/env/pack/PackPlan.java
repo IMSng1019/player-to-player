@@ -85,6 +85,10 @@ public final class PackPlan {
             });
             // 中转可独立部署，中心安装库无需满足另一台机器的全部可选依赖。
             if (!validate.contains(target)) continue;
+            for (String required : List.of("player_to_player", "fabric-api")) {
+                if (byId.containsKey(required) && !byId.get(required).contains(target))
+                    errors.add(target + " 缺少必装模组 " + required + "，请检查角色与排除表");
+            }
             var resolved = new RoleDependencies(target, platform, errors, warnings).resolve(roots);
             var expected = new TreeMap<String, Pin>();
             resolved.forEach((id, mod) -> {
@@ -106,8 +110,10 @@ public final class PackPlan {
                 if (!versions.containsKey(id)) errors.add("指定同版校验的模组不存在 " + id);
             }
             for (String pack : new TreeSet<>(enabledPacks)) {
-                Set<Target> usable = byId.get(pack);
-                if (usable != null && !usable.contains(PRIMARY_CLIENT)) errors.add("已启用数据包缺少计算服模组 " + pack);
+                String owner = rules.packOwners().getOrDefault(pack, pack);
+                Set<Target> usable = byId.get(owner);
+                if (usable != null ? !usable.contains(PRIMARY_CLIENT) : rules.packOwners().containsKey(pack))
+                    errors.add("已启用数据包 " + pack + " 缺少计算服模组 " + owner);
             }
         }
         for (String id : rules.pathOwners().values()) {
@@ -183,24 +189,43 @@ public final class PackPlan {
         if (lower.startsWith("mods/")) {
             // 未被发现的顶层候选可能是 Windows 隐藏文件。跨平台复制不能意外将其激活。
             if (ClientEnvironmentCompatibility.candidate(key)) return Set.of();
-            return Set.copyOf(ModPrefixResolver.targetsOf(key.substring(key.lastIndexOf('/') + 1)));
+            Set<Target> selected = ModPrefixResolver.targetsOf(key.substring(key.lastIndexOf('/') + 1));
+            int end = lower.indexOf('/', 5);
+            var parent = end == -1 ? null : matchOwner(lower.substring(5, end));
+            return parent == null ? Set.copyOf(selected) : intersect(selected, parent);
         }
-        int slash = lower.indexOf('/');
-        if (slash > 0 && CONFIG_ROOTS.contains(lower.substring(0, slash))) {
-            int end = lower.indexOf('/', slash + 1);
-            String file = lower.substring(slash + 1, end < 0 ? lower.length() : end);
-            String stem = normalizedOwner(file);
-            // 逐级移除后缀，优先完整名称，兼容 foo-common.toml、foo-server.json、foo/ 等布局。
-            while (!stem.isEmpty()) {
-                var found = owners.get(stem);
+        String world = policy.relativeInWorld(lower);
+        String relative = world == null ? lower : world;
+        int slash = relative.indexOf('/');
+        String first = slash < 0 ? relative : relative.substring(0, slash);
+        if (slash > 0 && (CONFIG_ROOTS.contains(first) || world != null && first.equals("data"))) {
+            int end = relative.indexOf('/', slash + 1);
+            String file = relative.substring(slash + 1, end < 0 ? relative.length() : end);
+            var found = matchOwner(file);
+            if (found != null) return found;
+            if (CONFIG_ROOTS.contains(first) && !rules.shareUnknownConfigs()) return HOSTS;
+        } else if (!Set.of("assets", "datapacks", "resourcepacks", "libraries", "versions", "kubejs",
+                "scripts", "resources", "mods", "world", "saves", "data", "config", "serverconfig").contains(first)) {
+            // 仅以独立目录或世界根配置推断归属，不解析启动 JAR 的文件名，也不误伤同名数据包。
+            if (slash > 0 || world != null) {
+                var found = matchOwner(first);
                 if (found != null) return found;
-                int last = Math.max(stem.lastIndexOf('.'), stem.lastIndexOf('_'));
-                if (last < 0) break;
-                stem = stem.substring(0, last);
             }
-            if (!rules.shareUnknownConfigs()) return HOSTS;
         }
         return ALL;
+    }
+
+    private Set<Target> matchOwner(String file) {
+        String stem = normalizedOwner(file);
+        // 逐级移除后缀，优先完整名称，兼容 foo-common.toml、foo-server.json、foo/ 等布局。
+        while (!stem.isEmpty()) {
+            var found = owners.get(stem);
+            if (found != null) return found;
+            int last = Math.max(stem.lastIndexOf('.'), stem.lastIndexOf('_'));
+            if (last < 0) break;
+            stem = stem.substring(0, last);
+        }
+        return null;
     }
 
     public Map<String, Artifact> artifacts() { return Collections.unmodifiableMap(artifacts); }

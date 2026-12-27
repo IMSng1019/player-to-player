@@ -143,6 +143,12 @@ public final class WorldSavedData {
      */
     static synchronized void refresh(Path save, String worldPath, EnvironmentManifest latest,
                                      BooleanSupplier current, Download download) throws IOException {
+        refresh(save, worldPath, latest, current, download, List.of(), List.of());
+    }
+
+    static synchronized void refresh(Path save, String worldPath, EnvironmentManifest latest,
+                                     BooleanSupplier current, Download download,
+                                     List<String> centerPaths, List<String> writablePaths) throws IOException {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         Index base = read(save);
         Map<String, Entry> desired = new TreeMap<>();
@@ -165,7 +171,11 @@ public final class WorldSavedData {
             if (Objects.equals(remote, local)) continue;
             // 仅本地发生变化时保留未上传的文件；中心版本仍作为下一次 CAS 的基础。
             // 存档丢失则从中心修复，不能把启动前的不完整缓存反传为删除操作。
-            if (local != null && Objects.equals(base.files().get(path), remote)
+            // 显式声明为中心维护的文件需在升主前恢复权威内容。即便仅本机改过，也先走下方
+            // 的冲突备份再替换。更细粒度的可回传路径仍保留未交付的本地进度。
+            boolean readOnly = EnvironmentUploadStore.allowed(prefix + path, centerPaths)
+                    && !EnvironmentUploadStore.allowed(prefix + path, writablePaths);
+            if (!readOnly && local != null && Objects.equals(base.files().get(path), remote)
                     && !base.installing().contains(path)) continue;
             observed.put(path, local);
             if (remote != null) changed.put(prefix + path, remote);

@@ -43,7 +43,8 @@ public final class EnvironmentPublisher {
         if (!unchanged(source, plan)) throw new IOException("分析期间模组目录发生变化，等待稳定版本");
         // 仅在本地仓库保存策略指纹。权限缩紧或模组归属变化后，不能通过旧快照继续读取已撤回文件。
         fingerprint = Sha256.hex(JsonUtil.GSON.toJson(List.of(new TreeMap<>(rules.pathOwners()),
-                sorted(rules.pathRoles()), sorted(rules.modRoles()), new TreeSet<>(rules.lockstepMods()),
+                sorted(rules.pathRoles()), sorted(rules.modRoles()), new TreeMap<>(rules.packOwners()),
+                new TreeSet<>(rules.lockstepMods()),
                 rules.shareUnknownConfigs(), policy.exclusions(), plan.artifacts().entrySet().stream().map(
                 item -> List.of(item.getKey(), item.getValue().sha256(), new TreeSet<>(item.getValue().roles()))).toList())));
         checked = plan;

@@ -141,6 +141,35 @@ public class PackPlanTest {
         assertTrue(plan.errors().toString().contains("example"));
     }
 
+    @Test void privateOwnersApplyToCustomWorldDataAndNestedRolePaths() throws Exception {
+        mod(root, "server-panel", "admin_panel", "*", "");
+        mod(root, "client-map", "hud", "client", "");
+        var config = PackRules.parse("""
+                {"pathRoles":{"Storage":["server"],"Storage/public":["server_client"]}}
+                """);
+        var plan = PackPlan.inspect(root, config, EnvironmentPathPolicy.create(
+                EnvironmentPathPolicy.worldMetadataExclusions("saves/实际存档")), Set.of());
+        for (String path : List.of("saves/实际存档/serverconfig/admin-panel.toml", "saves/实际存档/data/admin_panel.dat",
+                "saves/实际存档/Panel/state.json", "admin_panel/runtime/settings.json", "mods/panel/lib.jar")) {
+            assertFalse(plan.roles(path).contains(PRIMARY_CLIENT), path);
+            assertFalse(plan.roles(path).contains(SECONDARY_CLIENT), path);
+        }
+        assertEquals(Set.of(PRIMARY_CLIENT), plan.roles("Storage/public/list.json"));
+        assertEquals(Set.of(SERVER), plan.roles("Storage/private/data"));
+        assertTrue(plan.roles("saves/实际存档/datapacks/panel/pack.mcmeta").contains(PRIMARY_CLIENT));
+        assertFalse(plan.roles("config/hud.json").contains(PRIMARY_CLIENT));
+    }
+
+    @Test void invalidOrIncompleteCoreModRoleAndNamedPacksFailClosed() throws Exception {
+        mod(root, "server-core", "player_to_player", "*", "");
+        assertTrue(plan("{}").errors().toString().contains("player_to_player"));
+        mod(root, "server-feature", "feature", "server", "");
+        var check = PackPlan.inspect(root, PackRules.parse("""
+                {"packOwners":{"custom_builtin":"feature"}}
+                """), EnvironmentPathPolicy.create(List.of()), Set.of("custom_builtin"));
+        assertTrue(check.errors().toString().contains("custom_builtin"));
+    }
+
     @Test void malformedRulesAndMissingNestedFileFailClosed() throws Exception {
         for (String invalid : List.of("{\"modRole\":{}}", "{\"modRoles\":{\"id\":[\"worker\"]}}",
                 "{\"pathRoles\":{\"../secret\":[\"client\"]}}", "{\"shareUnknownConfigs\":\"true\"}",

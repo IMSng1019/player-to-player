@@ -61,6 +61,8 @@ public final class ProxyEnvService {
     /** 下游分发使用的不可变快照管理器；首次上游同步成功前不启动。 */
     private volatile EnvironmentSnapshotManager snapshots;
     private volatile String worldPath;
+    /** 只保存最近握手确认的公开准入版和候选版，不按磁盘历史自动续权。 */
+    private volatile java.util.Set<String> approved = java.util.Set.of();
     /** 仅同步线程修改。首次启动后即使首个快照构建失败，也须先关闭监听再重装源目录。 */
     private boolean managerStarted;
     private volatile java.util.Map<MessageType, imsng.player_to_player.netproto.MessageHandler> environmentHandlers = java.util.Map.of();
@@ -119,7 +121,7 @@ public final class ProxyEnvService {
         var manager = snapshots;
         boolean available = running && manager != null && connection.peerId() == null
                 && JsonUtil.getInt(request.json(), "version", -1) == Protocol.VERSION
-                && id.length() == 64 && manager.find(id) != null;
+                && id.length() == 64 && approved.contains(id) && manager.find(id) != null;
         if (available) {
             connection.restrictToEnvironment();
             reply.addProperty("snapshotId", id);
@@ -154,6 +156,7 @@ public final class ProxyEnvService {
             if (!running) return false;
             var manager = snapshots;
             if (manager == null || !admitted.worldPath().equals(worldPath)) {
+                approved = java.util.Set.of();
                 environmentHandlers = java.util.Map.of();
                 if (manager != null) manager.stop();
                 manager = new EnvironmentSnapshotManager(paths.proxyEnvDir(), paths.environmentSnapshotsDir(),
@@ -162,11 +165,14 @@ public final class ProxyEnvService {
                 managerStarted = false;
                 worldPath = admitted.worldPath();
                 java.util.Map<MessageType, imsng.player_to_player.netproto.MessageHandler> handlers = new java.util.HashMap<>();
-                EnvSyncServerHandlers.register(handlers::put, manager, config);
+                var active = manager;
+                EnvSyncServerHandlers.register(handlers::put, manager, config,
+                        id -> running && snapshots == active && approved.contains(id));
                 environmentHandlers = java.util.Map.copyOf(handlers);
             }
             // 两个版本共用一份内容寻址仓库。准入版一旦发布即可固定，后续预取无需
             // 再把源目录来回切换，旧组运行时长超过保留期也仍能服务新玩家。
+            approved = java.util.Set.of(admitted.snapshotId());
             boolean installed = !manager.pinForAdmission(admitted.snapshotId());
             if (installed) {
                 mirror(conn, manager, admitted);
@@ -177,8 +183,10 @@ public final class ProxyEnvService {
             if (!admitted.sameServer(latest)) throw new IOException("同步期间上游世界已切换");
             // 周期校验仍复核磁盘内容，防止仅凭快照记录长期忽略损坏的源目录。
             if (!installed || !admitted.snapshotId().equals(latest.snapshotId())) mirror(conn, manager, latest);
+            approved = java.util.Set.copyOf(List.of(admitted.snapshotId(), latest.snapshotId()));
             return true;
         } catch (Exception e) {
+            approved = java.util.Set.of();
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             if (running) LOGGER.warn("中转端环境同步失败（{} 秒后重试）: {}", RETRY_SECONDS, e.toString());
             return false;
@@ -232,6 +240,7 @@ public final class ProxyEnvService {
     /** 关闭时唤醒周期等待，终止本轮回源；不阻塞游戏停服线程等待网络。 */
     public void stop() {
         running = false;
+        approved = java.util.Set.of();
         environmentHandlers = java.util.Map.of();
         Thread thread = worker;
         if (thread != null) thread.interrupt();

@@ -73,6 +73,50 @@ class EnvironmentRelayTest {
         }
     }
 
+    @Test @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void cachedButNoLongerApprovedSnapshotIsUnavailableEvenOnAnActiveDownload() throws Exception {
+        try (var center = new Center()) {
+            var paths = new P2PPaths(root.resolve("previous-relay"));
+            var previous = Files.createDirectories(root.resolve("old-pack"));
+            Files.writeString(previous.resolve("withdrawn.json"), "{}");
+            var former = new EnvironmentSnapshotStore(previous,paths.environmentSnapshotsDir(),List.of()).buildSnapshot();
+            var config = new GlobalConfig();
+            config.parentServerAddress = HOST;
+            config.controlPort = center.server.boundPort();
+            var service = new ProxyEnvService(config, paths);
+            var relay = new RelayCore(0);
+            String oldBind = System.setProperty("p2p.bindAddress", HOST);
+            try {
+                assertTrue(service.attachAndStart(relay));
+                relay.start();
+                awaitMirror(center.latest.withEnvironmentRelay(HOST,relay.boundPort()));
+                var client = new ControlClient(HOST,relay.boundPort());
+                try {
+                    var link = client.connect();
+                    var query = new JsonObject();
+                    query.addProperty("version",Protocol.VERSION);
+                    query.addProperty("snapshotId", former.snapshotId());
+                    assertFalse(link.request(ControlMessage.of(MessageType.ENV_PREFLIGHT,query.deepCopy()))
+                            .get(5,TimeUnit.SECONDS).json().get("accepted").getAsBoolean());
+                    query.addProperty("snapshotId",center.latest.snapshotId());
+                    assertTrue(link.request(ControlMessage.of(MessageType.ENV_PREFLIGHT,query.deepCopy()))
+                            .get(5,TimeUnit.SECONDS).json().get("accepted").getAsBoolean());
+                    query.addProperty("snapshotId",former.snapshotId());
+                    query.addProperty("path","withdrawn.json");
+                    query.addProperty("offset",0);
+                    for (var type : List.of(MessageType.ENV_MANIFEST_REQUEST,MessageType.ENV_FILE_REQUEST))
+                        assertEquals(MessageType.ERROR,link.request(ControlMessage.of(type,query.deepCopy()))
+                                .get(5,TimeUnit.SECONDS).type());
+                } finally {client.close();}
+            } finally {
+                service.stop();
+                relay.stop();
+                if (oldBind == null) System.clearProperty("p2p.bindAddress");
+                else System.setProperty("p2p.bindAddress", oldBind);
+            }
+        }
+    }
+
     private static void awaitMirror(EnvironmentPreflightInfo info) throws Exception {
         var relay = new ControlClient(HOST, info.environmentRelay().port());
         try {

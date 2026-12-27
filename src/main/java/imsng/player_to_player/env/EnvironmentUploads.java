@@ -271,6 +271,11 @@ public final class EnvironmentUploads {
         if (bytes.length != before.size() || after.size() != before.size()
                 || !Objects.equals(before.fileKey(), after.fileKey())
                 || !before.lastModifiedTime().equals(after.lastModifiedTime())) return null;
+        // 普通配置也可能在运行中被模组写入认证信息。发送之前停止，服务器还会独立复检。
+        if (EnvironmentSecrets.rejected(path, bytes)) {
+            warn(path, "private", "可能包含凭据，已跳过回传");
+            return null;
+        }
         String next = Sha256.hex(bytes);
         return next.equals(base) || next.equals(blocked.get(path)) ? null : new Change(path, base, bytes);
     }

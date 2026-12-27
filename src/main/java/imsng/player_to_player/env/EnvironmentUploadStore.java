@@ -29,7 +29,7 @@ public final class EnvironmentUploadStore {
 
     public static synchronized String apply(Path root, List<String> allowedPaths, String path,
                                              String baseSha256, byte[] replacement) throws IOException {
-        if (!allowed(path, allowedPaths) || baseSha256 == null
+        if (!allowed(path, allowedPaths) || EnvironmentSecrets.rejected(path, replacement) || baseSha256 == null
                 || (!baseSha256.isEmpty() && !baseSha256.matches("[0-9a-f]{64}"))) return "forbidden";
         Path destination;
         try { destination = EnvironmentContentReuse.resolveDestination(root, path); }

@@ -16,7 +16,8 @@ import java.util.*;
  * 重复键和损坏内容时不回退到更宽松的规则。文件只由服主维护，不进入下载目录。
  */
 public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Target>> pathRoles,
-                        Map<String, String> pathOwners, Set<String> lockstepMods, boolean shareUnknownConfigs) {
+                        Map<String, String> pathOwners, Map<String, String> packOwners,
+                        Set<String> lockstepMods, boolean shareUnknownConfigs) {
     public static final String FILE = "environment-rules.json";
 
     public static PackRules load(Path file) throws IOException {
@@ -30,7 +31,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
 
     public static PackRules parse(String body) throws IOException {
         Map<String, Set<Target>> mods = new TreeMap<>(), paths = new TreeMap<>();
-        Map<String, String> owners = new TreeMap<>();
+        Map<String, String> owners = new TreeMap<>(), packs = new TreeMap<>();
         Set<String> pins = new TreeSet<>(), fields = new HashSet<>();
         // 兼容未编写规则的旧整合包。已识别的私有归属和全局排除始终优先于此开关。
         boolean share = true;
@@ -58,6 +59,15 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
                         }
                         reader.endObject();
                     }
+                    case "packOwners" -> {
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String name = reader.nextName();
+                            if (name.isBlank() || packs.putIfAbsent(name, validateId(string(reader))) != null)
+                                throw new IOException("空白或重复的数据包 ID " + name);
+                        }
+                        reader.endObject();
+                    }
                     case "lockstepMods" -> {
                         reader.beginArray();
                         while (reader.hasNext()) pins.add(validateId(string(reader)));
@@ -72,7 +82,8 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
         } catch (RuntimeException invalid) {
             throw new IOException(FILE + " 字段格式错误", invalid);
         }
-        return new PackRules(Map.copyOf(mods), Map.copyOf(paths), Map.copyOf(owners), Set.copyOf(pins), share);
+        return new PackRules(Map.copyOf(mods), Map.copyOf(paths), Map.copyOf(owners), Map.copyOf(packs),
+                Set.copyOf(pins), share);
     }
 
     private static String string(JsonReader in) throws IOException {

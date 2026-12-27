@@ -106,6 +106,7 @@ public final class EnvironmentPathPolicy {
     private static final java.util.regex.Pattern PLAYER_PROFILE = java.util.regex.Pattern.compile(
             "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.json");
     private final java.util.Set<String> profileDirectories;
+    private final List<String> worldPrefixes;
 
     private EnvironmentPathPolicy(List<String> exclusions) {
         this.exclusions = Collections.unmodifiableList(exclusions);
@@ -119,6 +120,18 @@ public final class EnvironmentPathPolicy {
             directories.add(world + "advancements");
         }
         profileDirectories = java.util.Set.copyOf(directories);
+        worldPrefixes = directories.stream().filter(name -> name.endsWith("stats"))
+                .map(name -> name.substring(0, name.length() - "stats".length()))
+                .sorted(java.util.Comparator.comparingInt(String::length).reversed()).toList();
+    }
+
+    /** 用与玩家数据排除相同的实际存档根匹配模组存档。多个候选时优先更深的目录。 */
+    public String relativeInWorld(String path) {
+        String lower = normalize(path).toLowerCase(Locale.ROOT);
+        for (String prefix : worldPrefixes) {
+            if (lower.startsWith(prefix)) return lower.substring(prefix.length());
+        }
+        return null;
     }
 
     /**

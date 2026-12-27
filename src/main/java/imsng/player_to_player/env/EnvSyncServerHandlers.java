@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * 环境同步 —— 服务端侧消息处理器（Phase 1 仅挂接在服务端；规范允许中转服务端也
@@ -55,13 +56,19 @@ public final class EnvSyncServerHandlers {
      */
     public static void register(HandlerRegistry reg, EnvironmentSnapshotManager snapshots,
                                 GlobalConfig config) {
+        register(reg, snapshots, config, id -> true);
+    }
+
+    /** 中转只转发当前上游明确确认的版本。即使文件仍在保留期内，缓存存在本身也不构成授权。 */
+    public static void register(HandlerRegistry reg, EnvironmentSnapshotManager snapshots,
+                                GlobalConfig config, Predicate<String> approved) {
         var cache = new EnvironmentManifestPages.Cache();
         reg.on(MessageType.ENV_MANIFEST_REQUEST, (conn, msg) ->
-                handleManifestRequest(conn, msg, snapshots, cache));
+                handleManifestRequest(conn, msg, snapshots, cache, approved));
         reg.on(MessageType.ENV_FILE_REQUEST, (conn, msg) ->
-                handleFileRequest(conn, msg, snapshots, config));
+                handleFileRequest(conn, msg, snapshots, config, approved));
         reg.on(MessageType.MOD_LIST_REQUEST, (conn, msg) ->
-                handleModListRequest(conn, msg, snapshots));
+                handleModListRequest(conn, msg, snapshots, approved));
     }
 
     // ------------------------------------------------------------ ENV_MANIFEST
@@ -80,11 +87,13 @@ public final class EnvSyncServerHandlers {
      * </ul>
      */
     private static void handleManifestRequest(ControlConnection conn, ControlMessage msg,
-                                              EnvironmentSnapshotManager snapshots, EnvironmentManifestPages.Cache cache) {
+                                              EnvironmentSnapshotManager snapshots, EnvironmentManifestPages.Cache cache,
+                                              Predicate<String> approved) {
         // 双角色以及预检后的正式同步必须能读取同一旧版本；不能无视请求 ID 回最新版。
         String requestedId = JsonUtil.getString(msg.json(), "snapshotId", "");
-        EnvironmentSnapshot snapshot = requestedId.isBlank() ? snapshots.currentForDownload() : snapshots.find(requestedId);
-        if (snapshot == null) {
+        EnvironmentSnapshot snapshot = requestedId.isBlank() ? snapshots.currentForDownload()
+                : approved.test(requestedId) ? snapshots.find(requestedId) : null;
+        if (snapshot == null || !approved.test(snapshot.snapshotId())) {
             conn.send(error(msg, requestedId.isBlank() ? "env_not_ready" : "snapshot_not_found",
                     requestedId.isBlank() ? "环境清单尚未就绪（扫描中或扫描失败）" : "环境快照不存在或已过期: " + requestedId));
             return;
@@ -129,7 +138,7 @@ public final class EnvSyncServerHandlers {
      */
     private static void handleFileRequest(ControlConnection conn, ControlMessage msg,
                                           EnvironmentSnapshotManager snapshots,
-                                          GlobalConfig config) {
+                                          GlobalConfig config, Predicate<String> approved) {
         String snapshotId = JsonUtil.getString(msg.json(), "snapshotId", "");
         String path = JsonUtil.getString(msg.json(), "path", "");
         long offset = JsonUtil.getLong(msg.json(), "offset", -1L);
@@ -138,7 +147,7 @@ public final class EnvSyncServerHandlers {
             conn.send(error(msg, "invalid_snapshot", "缺少 snapshotId"));
             return;
         }
-        EnvironmentSnapshot snapshot = snapshots.find(snapshotId);
+        EnvironmentSnapshot snapshot = approved.test(snapshotId) ? snapshots.find(snapshotId) : null;
         if (snapshot == null) {
             conn.send(error(msg, "snapshot_not_found", "环境快照不存在或已过期: " + snapshotId));
             return;
@@ -160,6 +169,10 @@ public final class EnvSyncServerHandlers {
         ThreadPools.io().execute(() -> {
             try {
                 int chunkBytes = Math.max(1, config.envFileChunkBytes);
+                if (!approved.test(snapshotId)) {
+                    conn.send(error(msg, "snapshot_not_found", "该环境版本已停用"));
+                    return;
+                }
                 byte[] chunk = snapshots.readChunk(snapshot, path, offset, chunkBytes);
                 boolean last = offset + chunk.length >= entry.size();
 
@@ -188,9 +201,9 @@ public final class EnvSyncServerHandlers {
      * 仅报告公开的实际角色，不返回宿主权限表或按文件名重复推断。
      */
     private static void handleModListRequest(ControlConnection conn, ControlMessage msg,
-                                             EnvironmentSnapshotManager snapshots) {
+                                             EnvironmentSnapshotManager snapshots, Predicate<String> approved) {
         EnvironmentSnapshot snapshot = snapshots.current();
-        if (snapshot == null) {
+        if (snapshot == null || !approved.test(snapshot.snapshotId())) {
             conn.send(error(msg, "env_not_ready", "环境清单尚未就绪（扫描中或扫描失败）"));
             return;
         }
