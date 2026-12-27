@@ -17,6 +17,13 @@ final class ImposterProbe {
                 seed.setBlockEntity(chest);
                 seed.setInhabitedTime(98765L);
                 var terrain = net.minecraft.world.level.chunk.storage.ChunkSerializer.write(level, seed);
+                // 比较同一整列的原版持久化字节。含有空气、生物群系单值区段及一个带箱子的混合区段。
+                // 仅对照 sections，排除原版保存时间和 P2P 附加数据的差异。
+                var snapshot = imsng.player_to_player.group.ChunkState.snapshot(level, seed);
+                if (terrain.getList("sections", 10).size() < 2
+                        || !java.util.Arrays.equals(sectionBytes(terrain), sectionBytes(snapshot)))
+                    throw new IllegalStateException("P2P 快照与原版区段持久化字节不一致");
+                System.out.println("SPLIT_PROBE_PALETTE_OK");
                 // 原版把光层交给异步任务。读完立刻保存时，如果光层还没有写进快照，
                 // 该快照必须允许下一次原版加载重新计算光照。
                 terrain.putBoolean("isLightOn", true);
@@ -57,6 +64,17 @@ final class ImposterProbe {
                 if (!imsng.player_to_player.group.ChunkState.snapshot(level, full).getList("block_entities", 10).isEmpty())
                     throw new IllegalStateException("已移除的箱子在后续快照复活");
                 System.out.println("SPLIT_PROBE_IMPOSTER_OK count=7 inhabited=98765 updated=true removed=true");
+            }
+            private static byte[] sectionBytes(net.minecraft.nbt.CompoundTag terrain) {
+                var sections = new net.minecraft.nbt.CompoundTag();
+                sections.put("sections", terrain.getList("sections", 10).copy());
+                var bytes = new java.io.ByteArrayOutputStream();
+                try {
+                    net.minecraft.nbt.NbtIo.writeCompressed(sections, bytes);
+                } catch (java.io.IOException failure) {
+                    throw new IllegalStateException("区段对照编码失败", failure);
+                }
+                return bytes.toByteArray();
             }
             private static net.minecraft.nbt.CompoundTag imposterLightSection(net.minecraft.nbt.CompoundTag terrain) {
                 var sections = terrain.getList("sections", 10);

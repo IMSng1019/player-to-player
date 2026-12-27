@@ -12,6 +12,7 @@
 		"ChunkMapSplitAccess",
 		"ChunkStorageMixin",
 		"ChunkSerializerMixin",
+		"PalettedContainerMixin",
 		"LevelChunkAccess",
 		"LevelChunkTicksMixin",
 		"LevelClockAccess",

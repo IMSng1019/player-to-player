@@ -378,9 +378,10 @@ class SplitMonitorProcessSmokeTest {
             assertTrue(WorkerProcess.mergeContacts(remote, UUID.randomUUID()).get(10, TimeUnit.SECONDS).isEmpty());
             if (!realChunks) {
                 assertEquals(1, corruptReleases.get(), "失败的安装必须归还旧授权");
-                assertTrue(new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
-                        java.nio.charset.Charset.forName(System.getProperty("native.encoding", "UTF-8")))
-                        .contains("SPLIT_PROBE_DIRECTION_OK"), "真实玩家的连续移动和停下均应被采样");
+                var console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
+                        java.nio.charset.Charset.forName(System.getProperty("native.encoding", "UTF-8")));
+                assertTrue(console.contains("SPLIT_PROBE_DIRECTION_OK"), "真实玩家的连续移动和停下均应被采样");
+                assertTrue(console.contains("SPLIT_PROBE_PALETTE_OK"), "区段编码应与同一列的原版保存字节一致");
             }
             request.addProperty("prepareAt", prepareAt.get());
             if (fullReadiness != null) {

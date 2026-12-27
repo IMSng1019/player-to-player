@@ -61,7 +61,11 @@ public final class ChunkState {
         if (chunk instanceof LevelChunk full && full.getLevel() != level) {
             throw new IllegalArgumentException("保存区块与所属世界不一致");
         }
-        return attach(level, chunk.getPos(), ChunkSerializer.write(level, chunk));
+        ChunkAccess current = chunk;
+        CompoundTag terrain = GroupRuntime.isManagedLevel(level) && level.getServer().isSameThread()
+                ? UniformSectionPacking.capture(() -> ChunkSerializer.write(level, current))
+                : ChunkSerializer.write(level, current);
+        return attach(level, current.getPos(), terrain);
     }
 
     /**

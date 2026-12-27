@@ -357,6 +357,16 @@ public abstract class ChunkMapMixin {
                 + " 最近拒绝=" + diagnostics.lastDeniedAtMillis() + "ms";
     }
 
+    /** 交权后的原版停服存盘也需要编码数百列。仅缩短单值调色板的编码，不跳过存盘或刷新。 */
+    @WrapOperation(method = "save", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/chunk/storage/ChunkSerializer;write(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;)Lnet/minecraft/nbt/CompoundTag;"),
+            require = 0)
+    private CompoundTag player_to_player$retiredTerrainWrite(ServerLevel world, ChunkAccess chunk,
+                                                             Operation<CompoundTag> original) {
+        if (!GroupRuntime.writerRetired()) return original.call(world, chunk);
+        return imsng.player_to_player.group.RetiredFlush.serialize(this, () -> original.call(world, chunk));
+    }
+
     /** 仅作用于原版整批保存末尾的 flushWorker，缺少兼容注入点时退回原版同步实现。 */
     @WrapOperation(method = "saveAllChunks", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/level/ChunkMap;flushWorker()V"), require = 0)

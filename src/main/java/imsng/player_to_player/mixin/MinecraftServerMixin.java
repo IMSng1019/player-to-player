@@ -76,6 +76,29 @@ public abstract class MinecraftServerMixin {
         return GroupControlTasks.tickWait((MinecraftServer) (Object) this, elapsed);
     }
 
+    /**
+     * 1.20.4 会在 saveAllChunks 之前执行一次或多次不模拟世界的区块维护。
+     * 其中的卸载路径同样会调用 ChunkMap.save，保留原有期限、票据和存盘顺序。
+     */
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "stopServer",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerChunkCache;tick(Ljava/util/function/BooleanSupplier;Z)V"),
+            require = 0)
+    private void player_to_player$retiredDrain(net.minecraft.server.level.ServerChunkCache source,
+            java.util.function.BooleanSupplier budget, boolean simulate,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        MinecraftServer server = (MinecraftServer) (Object) this;
+        if (simulate || !server.isStopped() || !GroupRuntime.writerRetired() || !server.isSameThread()
+                || !GroupRuntime.isManagedServer(server) || source.getLevel().getServer() != server) {
+            original.call(source, budget, simulate);
+            return;
+        }
+        long start = System.nanoTime();
+        int writes = imsng.player_to_player.group.RetiredFlush.drain(source.chunkMap,
+                () -> original.call(source, budget, simulate));
+        if (writes > 0) player_to_player$LOGGER.info("[P2P-DIAG] event=retired_pack phase=unload columns={} elapsed_ms={}",
+                writes, (System.nanoTime() - start) / 1_000_000);
+    }
+
     /** 退休后的独立计算实例已经停止模拟。普通存盘、快速退出、中心和单人世界一律不改顺序。 */
     @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "saveAllChunks",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;save(Lnet/minecraft/util/ProgressListener;ZZ)V"),
