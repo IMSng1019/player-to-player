@@ -89,6 +89,104 @@ class EnvironmentPublicationTest {
         } finally { manager.stop(); }
     }
 
+    @Test void aTakeoverAdvancesTheQueuedBuildAndTheNormalReaderGetsTheSameVersion() throws Exception {
+        var source = Files.createDirectories(directory.resolve("source"));
+        var file = Files.writeString(source.resolve("config.json"), "before");
+        var manager = new EnvironmentSnapshotManager(source, directory.resolve("repo"), List.of(),
+                Duration.ofSeconds(30), Duration.ofMinutes(2), Duration.ofMinutes(10));
+        try {
+            manager.start();
+            var initial = manager.publishedAfterUpdates().get(5, TimeUnit.SECONDS);
+            manager.applyFileBatch(batch -> {
+                write(file, "after");
+                batch.add("config.json");
+            });
+            var regular = manager.publishedAfterUpdates();
+            assertFalse(regular.isDone(), "普通读取不应跳过防抖窗口");
+            var urgent = manager.publishedForTakeover().get(5, TimeUnit.SECONDS);
+            assertNotEquals(initial.snapshotId(), urgent.snapshotId());
+            assertSame(urgent, regular.get(5, TimeUnit.SECONDS));
+            assertArrayEquals("after".getBytes(), manager.readChunk(urgent, "config.json", 0, 8));
+        } finally { manager.stop(); }
+    }
+
+    @Test void aTakeoverDuringAnUploadWaitsForTheWholeBatchBeforeExpediting() throws Exception {
+        var source = Files.createDirectories(directory.resolve("source"));
+        var manager = new EnvironmentSnapshotManager(source, directory.resolve("repo"), List.of(),
+                Duration.ofSeconds(30), Duration.ofMinutes(2), Duration.ofMinutes(10));
+        var waiting = new AtomicReference<CompletableFuture<EnvironmentSnapshot>>();
+        try {
+            manager.start();
+            var first = manager.publishedAfterUpdates().get(5, TimeUnit.SECONDS);
+            manager.applyFileBatch(batch -> {
+                write(source.resolve("first.json"), "one");
+                batch.add("first.json");
+                manager.publishedForTakeover().cancel(false);
+                waiting.set(manager.publishedForTakeover());
+                assertFalse(waiting.get().isDone());
+                assertSame(first, manager.current());
+                write(source.resolve("last.json"), "two");
+                batch.add("last.json");
+            });
+            var result = waiting.get().get(5, TimeUnit.SECONDS);
+            assertEquals(java.util.Set.of("first.json", "last.json"), result.manifest().files().keySet());
+            assertEquals(result.snapshotId(), manager.current().snapshotId());
+        } finally { manager.stop(); }
+    }
+
+    @Test void aLateChangeDuringPublicationRequiresAnotherFreshBuildForAllWaitingWorkers() throws Exception {
+        var source = Files.createDirectories(directory.resolve("source"));
+        var file = Files.writeString(source.resolve("config.json"), "one");
+        var manager = new EnvironmentSnapshotManager(source, directory.resolve("repo"), List.of(),
+                Duration.ofSeconds(30), Duration.ofMinutes(2), Duration.ofMinutes(10));
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            manager.start();
+            manager.publishedAfterUpdates().get(5, TimeUnit.SECONDS);
+            try (var listener = manager.onPublished(snapshot -> {
+                started.countDown();
+                try { release.await(10, TimeUnit.SECONDS); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+            })) {
+                write(file, "two");
+                manager.requestRefresh();
+                var first = manager.publishedForTakeover();
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                write(file, "three");
+                manager.requestRefresh();
+                var following = manager.publishedForTakeover();
+                var sameBuild = manager.publishedForTakeover();
+                assertFalse(following.isDone());
+                release.countDown();
+                var previous = first.get(5, TimeUnit.SECONDS);
+                var latest = following.get(5, TimeUnit.SECONDS);
+                assertSame(latest, sameBuild.get(5, TimeUnit.SECONDS));
+                assertNotEquals(previous.snapshotId(), latest.snapshotId());
+                assertArrayEquals("three".getBytes(), manager.readChunk(latest, "config.json", 0, 8));
+            }
+        } finally {
+            release.countDown();
+            manager.stop();
+        }
+    }
+
+    @Test void rejectedSourceReplacementCannotSatisfyAWaitingTakeoverWithTheOldSnapshot() throws Exception {
+        var manager = new EnvironmentSnapshotManager(directory.resolve("source"), directory.resolve("repo"), List.of(),
+                Duration.ofSeconds(30), Duration.ofMinutes(2), Duration.ofMinutes(10));
+        try {
+            manager.start();
+            var first = manager.publishedAfterUpdates().get(5, TimeUnit.SECONDS);
+            manager.beginSourceUpdate();
+            var waiting = manager.publishedForTakeover();
+            assertFalse(waiting.isDone());
+            manager.endSourceUpdate(false);
+            assertTrue(waiting.isCompletedExceptionally());
+            assertSame(first, manager.current());
+            assertEquals(first.snapshotId(), manager.publishedForTakeover().get(5, TimeUnit.SECONDS).snapshotId());
+        } finally { manager.stop(); }
+    }
+
     private static void write(Path file, String value) {
         try { Files.writeString(file, value); }
         catch (IOException error) { throw new UncheckedIOException(error); }

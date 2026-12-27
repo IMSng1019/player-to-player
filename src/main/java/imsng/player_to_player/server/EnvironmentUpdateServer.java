@@ -40,7 +40,10 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
         handlers.on(MessageType.ENV_CHANGED, (connection, request) -> {
             // 动态数据必须能看到刚收到 ACK 的修改；普通轮询不等待磁盘构建。
             if ("saved_data".equals(JsonUtil.getString(request.json(), "action", ""))) {
-                snapshots.publishedAfterUpdates().whenComplete((snapshot, failure) -> {
+                // 只有当前主端准备计算服时才提前发布。普通下载、预检和中转轮询仍共用原防抖。
+                var publication = groups.primaryAuthority(connection.peerId()).getAsBoolean()
+                        ? snapshots.publishedForTakeover() : snapshots.publishedAfterUpdates();
+                publication.whenComplete((snapshot, failure) -> {
                     if (failure == null && snapshot != null) sendLatest(connection, request);
                     else connection.send(request.reply(MessageType.ERROR, new JsonObject(), null));
                 });

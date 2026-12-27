@@ -87,6 +87,9 @@ public final class EnvironmentSnapshotManager {
     private CompletableFuture<EnvironmentSnapshot> activePublication;
     private CompletableFuture<EnvironmentSnapshot> nextPublication;
     private ScheduledFuture<?> debounceTask;
+    /** 接管请求只加速它正在等待的一次发布。定时器代次防止取消中的旧任务清掉新的防抖窗口。 */
+    private boolean takeoverWaiting;
+    private long scheduleGeneration;
     private ScheduledFuture<?> maintenanceTask;
     private WatchService watchService;
     private Thread watchThread;
@@ -184,14 +187,34 @@ public final class EnvironmentSnapshotManager {
      * 必须等下一轮。调用方可给自己的副本设超时，不会取消其他等待者或阻塞 Netty 线程。
      */
     public CompletableFuture<EnvironmentSnapshot> publishedAfterUpdates() {
+        return awaitPublication(false);
+    }
+
+    /**
+     * 已经当选的计算服正在等待最新存档。只把尚未开始的防抖构建提前，不能返回旧内容或
+     * 穿过批量写入、目录替换、校验重试等屏障。相同发布代次的后续请求共用原来的构建。
+     */
+    public CompletableFuture<EnvironmentSnapshot> publishedForTakeover() {
+        return awaitPublication(true);
+    }
+
+    private CompletableFuture<EnvironmentSnapshot> awaitPublication(boolean takeover) {
         synchronized (stateLock) {
             if (!running) return CompletableFuture.failedFuture(new IOException("环境服务已停止"));
-            if (dirty || writingFiles || (!building && (verifyAll || incomplete || pendingUploads))) {
+            if (dirty || writingFiles || sourceUpdateDepth > 0
+                    || (!building && (verifyAll || incomplete || pendingUploads))) {
                 // 失败后的首个读取必须重试校验，不能把上一次的磁盘内容当作已确认更新返回。
                 dirty = true;
                 if (nextPublication == null) nextPublication = new CompletableFuture<>();
-                if (!writingFiles && !building && sourceUpdateDepth == 0
-                        && debounceTask == null) scheduleBuildLocked(debounceMillis);
+                boolean expedite = takeover && !incomplete && !takeoverWaiting;
+                if (expedite) takeoverWaiting = true;
+                if (!building && sourceUpdateDepth == 0) {
+                    if (writingFiles) {
+                        if (expedite) buildDueAfterBatch = true;
+                    } else if (debounceTask == null || expedite) {
+                        scheduleBuildLocked(expedite ? 0L : debounceMillis);
+                    }
+                }
                 return nextPublication.copy();
             }
             if (building) return activePublication.copy();
@@ -297,6 +320,8 @@ public final class EnvironmentSnapshotManager {
                     // 以首批为窗口起点，持续回传也不能无限重置防抖计时。
                     if (buildDueAfterBatch) {
                         buildDueAfterBatch = false;
+                        // 接管可能发生在原定时器到期前。后续任务不能重复启动这一批。
+                        if (debounceTask != null) debounceTask.cancel(false);
                         beginBuild();
                     } else if (dirty && debounceTask == null) {
                         scheduleBuildLocked(debounceMillis);
@@ -357,6 +382,7 @@ public final class EnvironmentSnapshotManager {
                 } else {
                     abandoned = nextPublication;
                     nextPublication = null;
+                    takeoverWaiting = false;
                 }
                 stateLock.notifyAll();
             }
@@ -380,6 +406,7 @@ public final class EnvironmentSnapshotManager {
             downloadedAt.clear();
             buildDueAfterBatch = false;
             pending = nextPublication;
+            takeoverWaiting = false;
             active = activePublication;
             nextPublication = null;
             dirty = false;
@@ -427,8 +454,13 @@ public final class EnvironmentSnapshotManager {
         if (debounceTask != null) {
             debounceTask.cancel(false);
         }
-        debounceTask = ThreadPools.scheduler().schedule(
-                this::beginBuild, delayMillis, TimeUnit.MILLISECONDS);
+        long generation = ++scheduleGeneration;
+        debounceTask = ThreadPools.scheduler().schedule(() -> {
+            synchronized (stateLock) {
+                // cancel(false) 时旧任务可能已启动并正在等同一把锁，不能消费下一批的事件。
+                if (generation == scheduleGeneration && debounceTask != null) beginBuild();
+            }
+        }, delayMillis, TimeUnit.MILLISECONDS);
     }
 
     private void beginBuild() {
@@ -446,6 +478,7 @@ public final class EnvironmentSnapshotManager {
             building = true;
             activePublication = nextPublication == null ? new CompletableFuture<>() : nextPublication;
             nextPublication = null;
+            takeoverWaiting = false;
             changes = Set.copyOf(changedPaths);
             changedPaths.clear();
             fullVerification = verifyAll;
@@ -519,7 +552,7 @@ public final class EnvironmentSnapshotManager {
                 activePublication = null;
                 stateLock.notifyAll();
                 if (running && dirty) {
-                    scheduleBuildLocked(debounceMillis);
+                    scheduleBuildLocked(takeoverWaiting && !incomplete ? 0L : debounceMillis);
                 } else if (running && incomplete) {
                     // 文件解除独占时不一定有新事件，短暂等待后主动重试，避免打开失败时忙循环。
                     dirty = true;
