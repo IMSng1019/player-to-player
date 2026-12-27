@@ -236,17 +236,19 @@ player-to-player/
 
 ## Mod 前缀分发
 
-服务端环境同步可以根据 JAR 文件名前缀决定节点是否读取某个模组。前缀可叠加且顺序不影响匹配：
+文件名前缀决定 `mods/` 下的文件进入哪份下载清单。前缀区分大小写，可叠加，顺序任意。每位玩家都准备计算和渲染两份清单，成为主端后仍使用同一个渲染客户端。
 
-| 前缀 | 读取节点 |
-| --- | --- |
-| `server-` | 服务端 |
-| `proxy_server-` | 中转服务端 |
-| `server_client-` | 主客户端 |
-| `client-` | 副客户端 |
-| 无前缀 | 所有节点 |
+| 文件名前缀 | 预期用途 | 进入玩家的计算服清单 | 进入玩家的渲染清单 |
+| --- | --- | --- | --- |
+| `server-` | 中心服 | 否 | 否 |
+| `proxy_server-` | 独立中转服 | 否 | 否 |
+| `server_client-` | 玩家电脑上的独立 Fabric 专用服务端，含预热候选 | 是 | 否 |
+| `client-` | 主、副玩家各自的游戏窗口 | 否 | 是 |
+| 无前缀 | 所有端 | 是 | 是 |
 
-例如 `server-server_client-client-areas-hint-4.4.5.jar` 会提供给服务端、主客户端和副客户端。由于主副角色可切换，客户端环境同步时会同时准备 `server_client-` 和 `client-` 两类模组。
+例如 `server-server_client-client-areas-hint-4.4.5.jar` 会进入两份玩家清单。实际加载还要满足 Fabric 的物理端声明和依赖。计算服依赖的库也必须出现在计算服能使用的环境中。
+
+**前缀不限制中心服和中转服的本地 Fabric 加载，也不提供保密隔离。** 独立中转的上游快照缓存与其运行目录分开。`server-` 不会自动排除配套的 `config/` 文件。上线前请用 `nonEnvironmentPaths` 排除私有文件，按需缩小 `environmentUploadPaths`，并核对[混合模组实测与部署检查表](docs/verification/2026-12-27-environment-roles.md)。
 
 ## 网络与安全
 
