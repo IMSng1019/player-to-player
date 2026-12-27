@@ -1,5 +1,8 @@
 package imsng.player_to_player.runtime;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
@@ -7,13 +10,18 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
- * 同一世界的独立计算进程跨 JVM 互斥。从准备安装到操作系统确认子进程退出一直持锁。
+ * 同一世界的独立计算进程跨 JVM 互斥。安装开始至子进程退出且旧目录回收结束一直持锁。
  * 宿主意外退出会释放系统锁，额外保留子进程 PID，避免重连时清理仍被旧子服使用的文件。
  */
 final class WorkerRuntimeLease implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/worker-lease");
     private final FileChannel channel;
+    private CompletableFuture<Void> cleanup;
     private final Path pid;
 
     private WorkerRuntimeLease(FileChannel channel, Path pid) {
@@ -60,8 +68,41 @@ final class WorkerRuntimeLease implements AutoCloseable {
         Files.delete(pid);
     }
 
-    @Override public void close() throws IOException {
-        try { Files.deleteIfExists(pid); }
-        finally { channel.close(); }
+    /**
+     * READY、权限和元数据确认仍须在发布端口前完成。旧副本逐文件验签、去重、保留本机文件
+     * 只用上一代目录和已经安装的清单，不再占住登录线程。每份目录锁最多派发一个清理任务。
+     * 清理线程不访问当前实例和锁，避免 close 等待自己。调度失败则留待下次安装时重试。
+     */
+    synchronized void markReady(Path runtime, String runtimeHash, Executor executor) throws IOException {
+        Path target = runtime.toAbsolutePath().normalize();
+        if (!channel.isOpen() || cleanup != null || !target.equals(pid.resolveSibling("primary").toAbsolutePath().normalize()))
+            throw new IOException("运行目录已释放、已发布或与持有的锁不一致");
+        if (!RuntimeInstallation.writeReadyMarker(target, runtimeHash)) return;
+        try {
+            cleanup = CompletableFuture.runAsync(() -> {
+                long start = System.nanoTime();
+                try {
+                    WorkerInstallationFiles.reclaim(target, null);
+                    LOGGER.info("[P2P-DIAG] event=worker_cache_reclaimed elapsed_ms={}",
+                            (System.nanoTime() - start) / 1_000_000);
+                } catch (IOException | RuntimeException error) {
+                    LOGGER.warn("旧计算目录尚未清理完，下次启动重试", error);
+                }
+            }, executor);
+        } catch (RejectedExecutionException rejected) {
+            cleanup = CompletableFuture.completedFuture(null);
+            LOGGER.warn("计算目录清理任务未能派发，下次启动重试", rejected);
+        }
+    }
+
+    @Override public synchronized void close() throws IOException {
+        // 不能让迟到的第二次关闭删掉下一代 PID。旧进程和旧目录清理都结束后才能复用目录。
+        if (!channel.isOpen()) return;
+        try {
+            if (cleanup != null) cleanup.join();
+            Files.deleteIfExists(pid);
+        } finally {
+            channel.close();
+        }
     }
 }

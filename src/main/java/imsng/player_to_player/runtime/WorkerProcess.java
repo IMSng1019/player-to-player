@@ -401,8 +401,10 @@ public final class WorkerProcess {
             MetadataSnapshot metadata = MetadataClient.requestSnapshot(remote, identity).get(20, TimeUnit.SECONDS);
             session.worldId = metadata.worldId();
             session.lineage = metadata.lineage();
+            startup.mark("snapshot_received");
             MetadataFiles.prepareSave(environment.resolve(worldPath), session.saveDirectory, metadata,
                     System.currentTimeMillis(), prepared);
+            startup.mark("save_metadata_prepared");
             // 正式登录或接管传入的世界代次已复核。此时持有跨进程目录锁，且预热子服尚未
             // 打开世界，才能把此次中心发布的模组数据更新到真实存档，避免副端准备时抢写。
             imsng.player_to_player.env.WorkerData refreshed = null;
@@ -505,8 +507,12 @@ public final class WorkerProcess {
             // READY仅证明服务端已启动；还需通过运行时RPC补齐启动期间的变化并取得中心ACK。
             synchronizeMetadata().get(30, TimeUnit.SECONDS);
             synchronized (session) { requireStarting(session); session.gamePort = port; }
-            try { RuntimeInstallation.markReady(working, runtimeHash); }
-            catch (IOException cacheFailure) {
+            startup.mark("metadata_acknowledged");
+            // 回收上一代文件不参与上线屏障。使用独立线程，防止关停时 IO 线程池在等待其队尾任务。
+            try {
+                session.lease.markReady(working, runtimeHash,
+                        task -> ThreadPools.startBlocking("worker-cache-reclaim", task));
+            } catch (IOException cacheFailure) {
                 // 缓存只用于下次加速；标记失败按冷启动回退，不能拒绝已安全就绪的世界。
                 LOGGER.warn("本机 Loader 缓存未获复用标记，下次启动将重新生成", cacheFailure);
             }

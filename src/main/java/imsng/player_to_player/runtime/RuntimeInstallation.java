@@ -176,12 +176,18 @@ public final class RuntimeInstallation {
      * 安装目录刚写完不代表 Loader 完成，进程崩溃/取消留下的半成品下次必须冷重建。
      */
     public static void markReady(Path runtime, String runtimeHash) throws IOException {
-        if (runtimeHash == null || runtimeHash.isBlank()) return;
+        if (writeReadyMarker(runtime, runtimeHash))
+            WorkerInstallationFiles.reclaim(runtime.toAbsolutePath().normalize(), null);
+    }
+
+    /** 先落下本代已验证的缓存标记。旧代清理可以在仍受目录锁保护时独立进行。 */
+    static boolean writeReadyMarker(Path runtime, String runtimeHash) throws IOException {
+        if (runtimeHash == null || runtimeHash.isBlank()) return false;
         Path marker = runtime.toAbsolutePath().normalize().resolve(CACHE_IDENTITY);
         requireNoLinks(marker);
         Files.createDirectories(marker.getParent());
         Files.writeString(marker, cacheIdentity(runtimeHash));
-        WorkerInstallationFiles.reclaim(runtime.toAbsolutePath().normalize(), null);
+        return true;
     }
 
     private static String cacheIdentity(String runtimeHash) {
