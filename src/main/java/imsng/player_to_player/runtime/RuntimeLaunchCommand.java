@@ -63,7 +63,7 @@ public final class RuntimeLaunchCommand {
      * 不执行 start.sh/bat，也不递归进入 .fabric/server：其中可能同时保留多个旧 Loader。
      * Main-Class 用于识别启动方式，文件真实性仍由上游环境清单和安装校验负责。
      */
-    private static Path findServerLauncher(Path runtime) throws IOException {
+    public static Path findServerLauncher(Path runtime) throws IOException {
         List<Path> candidates = new ArrayList<>();
         try (var files = Files.list(runtime.toAbsolutePath().normalize())) {
             for (Path file : files.sorted().toList()) {

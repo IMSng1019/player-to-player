@@ -51,7 +51,7 @@ public final class EnvironmentSnapshotStore {
     private static final int COPY_BUFFER_BYTES = 128 * 1024;
     private static final int MAX_STABLE_COPY_ATTEMPTS = 3;
     /** 旧清单无法证明文件来源是否经过链接。升级后按现行规则从源树重新发布，合法 Blob 仍可复用。 */
-    private static final int SCAN_VERSION = 2;
+    private static final int SCAN_VERSION = 3;
 
     private final Path sourceRoot;
     private final Path repositoryRoot;
@@ -60,6 +60,7 @@ public final class EnvironmentSnapshotStore {
     private final Path stagingDir;
     private final EnvironmentPathPolicy pathPolicy;
     private final SourceReader sourceReader;
+    private final EnvironmentPublisher publisher;
     /** 未取到稳定字节的文件，下次增量构建无条件重新读取，不依赖时间戳变化。 */
     private Set<String> deferred = Set.of();
 
@@ -84,6 +85,17 @@ public final class EnvironmentSnapshotStore {
     }
 
     EnvironmentSnapshotStore(Path sourceRoot, Path repositoryRoot, List<String> extraExclusions, SourceReader reader) {
+        this(sourceRoot, repositoryRoot, extraExclusions, reader, null);
+    }
+
+    EnvironmentSnapshotStore(Path sourceRoot, Path repositoryRoot, List<String> extraExclusions,
+                             EnvironmentPublisher publisher) {
+        this(sourceRoot, repositoryRoot, extraExclusions, path -> Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), publisher);
+    }
+
+    private EnvironmentSnapshotStore(Path sourceRoot, Path repositoryRoot, List<String> extraExclusions,
+                                     SourceReader reader, EnvironmentPublisher publisher) {
+        this.publisher = publisher;
         this.sourceReader = reader;
         this.sourceRoot = sourceRoot.toAbsolutePath().normalize();
         this.repositoryRoot = repositoryRoot.toAbsolutePath().normalize();
@@ -119,7 +131,11 @@ public final class EnvironmentSnapshotStore {
         int copiedFiles = 0;
         long copiedBytes = 0;
         int reusedFiles = 0;
+        var plan = publisher == null ? null : publisher.prepare(sourceRoot, pathPolicy, verifyAll, changedPaths);
         var inventory = listIncludedFiles();
+        // 在写入内容寻址缓存之前过滤。中心或中转独享的 JAR、配置和空目录均不会被物化。
+        EnvironmentRouting routing = plan == null ? null
+                : EnvironmentRouting.project(plan, inventory.files.keySet(), inventory.emptyDirectories);
         Set<String> retry = new HashSet<>();
         Set<String> verified = new HashSet<>();
         Set<String> changed = new HashSet<>();
@@ -157,9 +173,18 @@ public final class EnvironmentSnapshotStore {
             nextCache.put(relative, next);
             entries.put(relative, next.entry());
         }
-        EnvironmentSnapshot snapshot = new EnvironmentSnapshot(
-                new EnvironmentManifest(entries, inventory.emptyDirectories), System.currentTimeMillis());
+        if (plan != null) {
+            EnvironmentPublisher.verify(plan, entries);
+            entries.put(EnvironmentRouting.INDEX, generated(routing.encode(), verified, buffer));
+            var locks = EnvironmentModLocks.encode(plan);
+            if (locks != null) entries.put(EnvironmentRouting.LOCKS, generated(locks, verified, buffer));
+        }
+        var manifest = new EnvironmentManifest(entries, inventory.emptyDirectories);
+        if (routing == null) routing = readRouting(manifest);
+        long created = System.currentTimeMillis();
+        EnvironmentSnapshot snapshot = new EnvironmentSnapshot(manifest.globalHash(), manifest, created, created, routing, plan);
         if (lastBuilt != null && lastBuilt.snapshotId().equals(snapshot.snapshotId())
+                && (publisher == null || publisher.fingerprint().equals(lastPolicy))
                 && Files.isRegularFile(manifestsDir.resolve(snapshot.snapshotId() + ".json"))) {
             snapshot = lastBuilt;
             snapshot.touch();
@@ -169,6 +194,7 @@ public final class EnvironmentSnapshotStore {
         deferred = Set.copyOf(retry);
         sourceCache = nextCache;
         lastBuilt = snapshot;
+        if (publisher != null) lastPolicy = publisher.fingerprint();
         lastBuildStats = new BuildStats(copiedFiles, copiedBytes, reusedFiles);
         return snapshot;
     }
@@ -419,9 +445,35 @@ public final class EnvironmentSnapshotStore {
         }
     }
 
+    private String lastPolicy;
+
+    private EnvironmentManifest.Entry generated(byte[] data, Set<String> verified, byte[] buffer) throws IOException {
+        var entry = new EnvironmentManifest.Entry(Sha256.hex(data), data.length);
+        if (!validBlob(entry, true, verified, buffer)) {
+            Path staged = Files.createTempFile(stagingDir, "roles-", ".blob.tmp");
+            try {
+                Files.write(staged, data);
+                publishBlob(staged, blobPath(entry.sha256()));
+                verified.add(entry.sha256());
+            } finally {
+                Files.deleteIfExists(staged);
+            }
+        }
+        return entry;
+    }
+
+    private EnvironmentRouting readRouting(EnvironmentManifest manifest) throws IOException {
+        var entry = manifest.files().get(EnvironmentRouting.INDEX);
+        if (entry == null) return null;
+        Path blob = blobPath(entry.sha256());
+        ManagedPath.check(blob);
+        return EnvironmentRouting.read(blob, manifest);
+    }
+
     private void persistSnapshot(EnvironmentSnapshot snapshot) throws IOException {
         JsonObject root = new JsonObject();
         root.addProperty("scanVersion", SCAN_VERSION);
+        if (publisher != null) root.addProperty("publicationPolicy", publisher.fingerprint());
         root.addProperty("snapshotId", snapshot.snapshotId());
         root.addProperty("createdAtMillis", snapshot.createdAtMillis());
         root.addProperty("lastAccessMillis", snapshot.lastAccessMillis());
@@ -443,7 +495,12 @@ public final class EnvironmentSnapshotStore {
         }
         EnvironmentManifest manifest = EnvironmentManifest.fromJson(
                 manifestElement.getAsJsonObject());
-        return new EnvironmentSnapshot(snapshotId, manifest, createdAt, lastAccess);
+        var routing = readRouting(manifest);
+        var plan = publisher == null ? null : publisher.prepare(sourceRoot, pathPolicy, false, Set.of());
+        if (publisher != null && (routing == null ||
+                !publisher.fingerprint().equals(JsonUtil.getString(root, "publicationPolicy", ""))))
+            throw new IOException("旧快照的角色分配规则已失效");
+        return new EnvironmentSnapshot(snapshotId, manifest, createdAt, lastAccess, routing, plan);
     }
 
     private void validateSnapshotBlobs(EnvironmentSnapshot snapshot, Set<String> verified, byte[] buffer) throws IOException {

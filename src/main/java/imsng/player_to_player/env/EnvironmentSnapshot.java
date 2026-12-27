@@ -12,6 +12,8 @@ public final class EnvironmentSnapshot {
 
     private final String snapshotId;
     private final EnvironmentManifest manifest;
+    private final EnvironmentRouting routing;
+    private final imsng.player_to_player.env.pack.PackPlan plan;
     private final long createdAtMillis;
     private final AtomicLong lastAccessMillis;
 
@@ -21,6 +23,11 @@ public final class EnvironmentSnapshot {
 
     public EnvironmentSnapshot(String snapshotId, EnvironmentManifest manifest,
                                long createdAtMillis, long lastAccessMillis) {
+        this(snapshotId, manifest, createdAtMillis, lastAccessMillis, null, null);
+    }
+
+    EnvironmentSnapshot(String snapshotId, EnvironmentManifest manifest, long createdAtMillis, long lastAccessMillis,
+                        EnvironmentRouting routing, imsng.player_to_player.env.pack.PackPlan plan) {
         if (snapshotId == null || snapshotId.isBlank()) {
             throw new IllegalArgumentException("snapshotId 不能为空");
         }
@@ -29,6 +36,8 @@ public final class EnvironmentSnapshot {
         }
         this.snapshotId = snapshotId;
         this.manifest = manifest;
+        this.routing = routing;
+        this.plan = plan;
         this.createdAtMillis = createdAtMillis;
         this.lastAccessMillis = new AtomicLong(Math.max(createdAtMillis, lastAccessMillis));
     }
@@ -39,6 +48,21 @@ public final class EnvironmentSnapshot {
 
     public EnvironmentManifest manifest() {
         return manifest;
+    }
+
+    /** 外部只能看到可供玩家使用的清单。私有文件在构建快照时已经剔除。 */
+    public EnvironmentManifest view(ModPrefixResolver.Target target) {
+        return EnvironmentRouting.view(manifest, routing, target);
+    }
+
+    boolean publicPath(String path) {
+        return manifest.files().containsKey(path) && (routing != null || EnvironmentRouting.ordinary(path, null));
+    }
+
+    boolean allowsUpload(String path) {
+        return !EnvironmentRouting.reserved(path) && (plan == null
+                ? EnvironmentRouting.ordinary(path, ModPrefixResolver.Target.PRIMARY_CLIENT)
+                : plan.roles(path).contains(ModPrefixResolver.Target.PRIMARY_CLIENT));
     }
 
     public long createdAtMillis() {

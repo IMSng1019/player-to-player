@@ -34,7 +34,10 @@ import java.util.UUID;
  * 目录隔离，其他进程仍必须经过同步屏障才能使用这两份可替换的下载缓存。
  */
 final class EnvironmentDirectoryTransaction implements AutoCloseable {
-    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env");
+    // 独立环境工具只在发生清理异常时需要日志，正常检查不初始化游戏日志系统。
+    private static final class Log {
+        private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env");
+    }
     private static final Object COMMIT_LOCK = new Object();
 
     private static final class Directory {
@@ -202,7 +205,7 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
             }
             // 发布成功后清理失败不反转结果；COMMITTED 日志会让下次同步继续清理。
             try { recover(targets); }
-            catch (IOException cleanupFailure) { LOGGER.warn("环境已发布，待下次清理事务记录: {}", journalFile, cleanupFailure); }
+            catch (IOException cleanupFailure) { Log.LOGGER.warn("环境已发布，待下次清理事务记录: {}", journalFile, cleanupFailure); }
         }
     }
 
@@ -356,7 +359,7 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
 
     private static void cleanup(Path path) {
         try { deleteTree(path); }
-        catch (IOException error) { LOGGER.warn("清理环境事务目录失败: {}", path, error); }
+        catch (IOException error) { Log.LOGGER.warn("清理环境事务目录失败: {}", path, error); }
     }
 
     @Override public void close() {

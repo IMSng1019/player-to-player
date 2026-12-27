@@ -60,7 +60,10 @@ public final class ClientRuntimeStartup implements PreLaunchEntrypoint {
 
     @Override public void onPreLaunch() {
         FabricLoader loader = FabricLoader.getInstance();
-        if (loader.getEnvironmentType() != EnvType.CLIENT) return;
+        if (loader.getEnvironmentType() != EnvType.CLIENT) {
+            HostEnvironment.verifyStartup(loader);
+            return;
+        }
         Path gameDir = loader.getGameDir().toAbsolutePath().normalize();
         if (gameDir.getParent() == null) return;
         Path record = gameDir.getParent().resolve(MANIFEST_FILE);

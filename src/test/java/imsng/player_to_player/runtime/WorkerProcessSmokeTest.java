@@ -423,7 +423,7 @@ class WorkerProcessSmokeTest {
      * 根目录的诊断工具、启动脚本、账号和配置均不复制；模组始终使用本次构建产物。
      * 临时副本后续仍经过 RuntimeInstallation、环境证明与真实 WorkerProcess 启动链。
      */
-    private static void prepareProductionEnvironment(Path environment) throws Exception {
+    static void prepareProductionEnvironment(Path environment) throws Exception {
         String sourceProperty = System.getProperty("p2p.worker.productionEnvironment", "");
         if (sourceProperty.isBlank()) return;
         assertTrue(System.getProperty("p2p.worker.developmentSpec", "").isBlank(),
@@ -451,7 +451,8 @@ class WorkerProcessSmokeTest {
         try (var mods = Files.list(source.resolve("mods"))) {
             for (Path mod : mods.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                     && path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")).toList()) {
-                if (!imsng.player_to_player.env.ClientEnvironmentCompatibility.metadata(mod).id().equals("fabric-api")) continue;
+                var meta = imsng.player_to_player.env.ClientEnvironmentCompatibility.metadataIfPresent(mod);
+                if (meta == null || !meta.id().equals("fabric-api")) continue;
                 Files.copy(mod, environment.resolve("mods/fabric-api.jar"));
                 copiedApi = true;
             }

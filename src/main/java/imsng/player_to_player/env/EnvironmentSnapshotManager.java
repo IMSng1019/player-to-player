@@ -103,6 +103,24 @@ public final class EnvironmentSnapshotManager {
                 Duration.ofMinutes(Math.max(10, retentionMinutes)));
     }
 
+    /** 仅中心服使用，分发规则不会在客户端或中转端按当地管理员配置重新解释。 */
+    public EnvironmentSnapshotManager(Path sourceRoot, Path repositoryRoot, List<String> extraExclusions,
+                                      int retentionMinutes, EnvironmentPublisher publisher) {
+        this(sourceRoot, new EnvironmentSnapshotStore(sourceRoot, repositoryRoot, extraExclusions, publisher),
+                extraExclusions, Duration.ofSeconds(1), Duration.ofSeconds(60),
+                Duration.ofMinutes(Math.max(10, retentionMinutes)));
+    }
+
+    /** 按实际发布的规则再次验证。拒绝渲染端专用和仅本机可读的文件，包括尝试新建的路径。 */
+    public boolean allowsUpload(String path) {
+        EnvironmentSnapshot active = current;
+        if (active == null || !active.allowsUpload(path)) return false;
+        synchronized (stateLock) {
+            EnvironmentSnapshot pinned = admissionSnapshotId == null ? null : snapshots.get(admissionSnapshotId);
+            return pinned == null || pinned == active || pinned.allowsUpload(path);
+        }
+    }
+
     /** 包内构造允许测试缩短时间，不向生产调用方暴露易误配的毫秒级参数。 */
     EnvironmentSnapshotManager(Path sourceRoot, Path repositoryRoot,
                                List<String> extraExclusions,

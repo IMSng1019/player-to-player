@@ -1,0 +1,92 @@
+package imsng.player_to_player.env;
+
+import imsng.player_to_player.config.P2PPaths;
+import imsng.player_to_player.env.pack.PackPlanTest;
+import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.Sha256;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import static imsng.player_to_player.env.ModPrefixResolver.Target.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class HostEnvironmentTest {
+    @TempDir Path root;
+    private P2PPaths paths;
+
+    @BeforeEach void pack() throws Exception {
+        paths = new P2PPaths(root);
+        Files.createDirectories(paths.root());
+        PackPlanTest.mod(root,"server-panel","panel","server","");
+        PackPlanTest.mod(root,"proxy_server-gate","gate","server","");
+        PackPlanTest.mod(root,"server_client-sim","sim","server","");
+        PackPlanTest.mod(root,"client-extra","extra","*","");
+        PackPlanTest.mod(root,"base","base","*","");
+    }
+
+    @Test void separateImmutableDirectoriesArePreparedWithoutTouchingSource() throws Exception {
+        var env = HostEnvironment.inspect(root, "0.19.3", true);
+        assertEquals(SERVER,env.role());
+        var expected = Map.of(SERVER, "server-panel.jar", PROXY_SERVER, "proxy_server-gate.jar",
+                PRIMARY_CLIENT, "server_client-sim.jar", SECONDARY_CLIENT, "client-extra.jar");
+        for (var pair : expected.entrySet()) {
+            Path dir = env.install(pair.getKey());
+            assertTrue(dir.startsWith(paths.root()));
+            try (var files = Files.list(dir)) {
+                assertEquals(Set.of("base.jar",pair.getValue()),new HashSet<>(
+                        files.map(p -> p.getFileName().toString()).toList()));
+            }
+            assertEquals(dir, env.install(pair.getKey()));
+        }
+        Path former = env.install(SERVER);
+        var local = Files.writeString(former.resolve("unexpected.txt"),"private edit");
+        assertThrows(IOException.class, () -> env.install(SERVER));
+        assertTrue(Files.exists(local));
+        assertFalse(Files.exists(paths.globalConfig()));
+        Files.writeString(paths.globalConfig(),"{\"mode\":\"proxy_server\"}");
+        assertEquals(PROXY_SERVER, HostEnvironment.inspect(root,"0.19.3",false).role());
+        try (var source = Files.list(root.resolve("mods"))) { assertEquals(5,source.count()); }
+    }
+
+    @Test void oldPlanNeverCopiesAChangedJarAndNewPlanDetectsWrongLoadedSet() throws Exception {
+        var env = HostEnvironment.inspect(root,"0.19.3",false);
+        PackPlanTest.mod(root,"base","different","*","");
+        assertThrows(IOException.class, () -> env.install(SERVER));
+        var fresh = HostEnvironment.inspect(root,"0.19.3",false);
+        var actual = new HashMap<String, ClientEnvironmentCompatibility.LoadedMod>();
+        var panel = new ClientEnvironmentCompatibility.LoadedMod("panel","1.0.0","server",
+                Sha256.hexOfFile(root.resolve("mods/server-panel.jar")));
+        actual.put("panel",panel);
+        assertThrows(IOException.class, () -> fresh.verify(actual));
+        actual.put("different",new ClientEnvironmentCompatibility.LoadedMod("different","1.0.0","*",
+                Sha256.hexOfFile(root.resolve("mods/base.jar"))));
+        fresh.verify(actual);
+        actual.put("sim",new ClientEnvironmentCompatibility.LoadedMod("sim","1.0.0","server","b".repeat(64)));
+        assertThrows(IOException.class, () -> fresh.verify(actual));
+    }
+
+    @Test void offlineReportListsMissingDependenciesBeforeAnyInstallation() throws Exception {
+        PackPlanTest.mod(root,"server_client-machine","machine","server",",\"depends\":{\"panel\":\"*\"}");
+        assertThrows(IOException.class,() -> HostEnvironment.inspect(root,"0.19.3",false));
+        String report = Files.readString(paths.environmentReport());
+        assertTrue(report.contains("machine"));
+        assertTrue(report.contains("PRIMARY_CLIENT"));
+        assertTrue(report.contains("panel"));
+        Files.writeString(paths.globalConfig(),"{\"mode\":\"client\"}");
+        assertThrows(IOException.class, () -> HostEnvironment.inspect(root,"0.19.3",false));
+        assertEquals("client", JsonUtil.parseObject(Files.readString(paths.globalConfig())).get("mode").getAsString());
+    }
+
+    @Test void launchCommandUsesAnExplicitModsDirectoryAndNoInheritedExtraJars() throws Exception {
+        var folder = root.resolve("角色 目录");
+        var cmd = EnvironmentCommand.command(Path.of("java"), Path.of("fabric-server-launch.jar"),folder,
+                List.of("-Dfabric.modsFolder=old","-Dfabric.addMods=other","-Xmx3G","-javaagent:example.jar",
+                        "-Dp2p.bindAddress=localhost","-Djava.awt.headless=true"),
+                List.of("nogui","--world","my world"));
+        assertEquals(List.of("java","-Xmx3G","-Dp2p.bindAddress=localhost","-Djava.awt.headless=true",
+                "-Dfabric.modsFolder="+folder.toAbsolutePath(),"-jar",
+                "fabric-server-launch.jar","nogui","--world","my world"),cmd);
+    }
+}

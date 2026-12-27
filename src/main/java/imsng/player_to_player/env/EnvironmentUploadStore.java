@@ -76,7 +76,7 @@ public final class EnvironmentUploadStore {
         for (String segment : path.split("/", -1))
             if (segment.isBlank() || segment.endsWith(".") || segment.endsWith(" ")
                     || segment.chars().anyMatch(Character::isISOControl)) return false;
-        if (!BUILTIN.includes(path)) return false;
+        if (EnvironmentRouting.reserved(path) || !BUILTIN.includes(path)) return false;
         String lower = path.toLowerCase(Locale.ROOT);
         int dot = lower.lastIndexOf('.');
         if (dot > lower.lastIndexOf('/') && CODE_EXTENSIONS.contains(lower.substring(dot + 1))) return false;

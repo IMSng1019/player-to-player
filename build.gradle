@@ -175,6 +175,10 @@ java {
 }
 
 jar {
+	// 额外提供离线分端工具入口。Fabric 仍从原有 fabric.mod.json 发现模组。
+	manifest {
+		attributes 'Main-Class': 'imsng.player_to_player.env.EnvironmentTool'
+	}
 	def projectName = project.name
 	inputs.property "projectName", projectName
 

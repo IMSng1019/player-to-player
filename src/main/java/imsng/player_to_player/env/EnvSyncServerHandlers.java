@@ -15,7 +15,6 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * 环境同步 —— 服务端侧消息处理器（Phase 1 仅挂接在服务端；规范允许中转服务端也
@@ -92,6 +91,10 @@ public final class EnvSyncServerHandlers {
         }
         String targetName = JsonUtil.getString(msg.json(), "target", "");
         ModPrefixResolver.Target target = parseTarget(targetName);
+        if (!publicTarget(msg, target)) {
+            conn.send(error(msg, "invalid_target", "不支持该环境角色"));
+            return;
+        }
         // 过滤要重建 TreeMap 并重算全局哈希，大清单下非零成本，转 io() 池执行
         ThreadPools.io().execute(() -> {
             try {
@@ -108,30 +111,10 @@ public final class EnvSyncServerHandlers {
         });
     }
 
-    /**
-     * 生成按目标端过滤后的清单视图：mods/ 下前缀不适用于 target 的条目剔除，
-     * 其余（配置、数据包等非 mod 文件）原样保留。target 缺失/未知时不过滤
-     * （入站数据不可信 —— 容忍未知枚举，宁可多发不可漏发）。
-     */
-    static EnvironmentManifest filterForTarget(EnvironmentManifest full,
-                                                       ModPrefixResolver.Target target) {
-        if (target == null) {
-            return full;
-        }
-        Map<String, EnvironmentManifest.Entry> kept = new TreeMap<>();
-        for (Map.Entry<String, EnvironmentManifest.Entry> e : full.files().entrySet()) {
-            String path = e.getKey();
-            if (path.startsWith(MODS_PREFIX)) {
-                // 前缀只解析纯文件名（mods/ 下可能还有子目录，取最后一段）
-                String fileName = path.substring(path.lastIndexOf('/') + 1);
-                if (!ModPrefixResolver.appliesTo(fileName, target)) {
-                    continue;
-                }
-            }
-            kept.put(path, e.getValue());
-        }
-        if (kept.size() == full.files().size()) return full;
-        return new EnvironmentManifest(kept, full.emptyDirectories());
+    /** 未指定目标供中转同步公开并集。缺失与格式错误严格区分，宿主角色只允许离线生成。 */
+    private static boolean publicTarget(ControlMessage msg, ModPrefixResolver.Target target) {
+        return !msg.json().has("target") || target == ModPrefixResolver.Target.PRIMARY_CLIENT
+                || target == ModPrefixResolver.Target.SECONDARY_CLIENT;
     }
 
     // ------------------------------------------------------------ ENV_FILE
@@ -162,6 +145,7 @@ public final class EnvSyncServerHandlers {
         }
         EnvironmentManifest.Entry entry;
         try {
+            if (!snapshot.publicPath(path)) throw new IOException("路径未公开");
             entry = snapshots.entry(snapshot, path);
         } catch (IOException e) {
             conn.send(error(msg, "not_in_manifest", "路径不在环境清单中: " + path));
@@ -201,7 +185,7 @@ public final class EnvSyncServerHandlers {
      * （json: mods:[{file,sha256,size,targets:[..]}]）。
      * <p>
      * 列出清单中 mods/ 目录下适用于 target 的全部 mod 文件及其前缀解析结果；
-     * target 缺失/未知时列出全部（与清单过滤同样的容忍策略）。
+     * 仅报告公开的实际角色，不返回宿主权限表或按文件名重复推断。
      */
     private static void handleModListRequest(ControlConnection conn, ControlMessage msg,
                                              EnvironmentSnapshotManager snapshots) {
@@ -210,12 +194,18 @@ public final class EnvSyncServerHandlers {
             conn.send(error(msg, "env_not_ready", "环境清单尚未就绪（扫描中或扫描失败）"));
             return;
         }
-        EnvironmentManifest current = snapshot.manifest();
         String targetName = JsonUtil.getString(msg.json(), "target", "");
         ModPrefixResolver.Target target = parseTarget(targetName);
+        if (!publicTarget(msg, target)) {
+            conn.send(error(msg, "invalid_target", "不支持该环境角色"));
+            return;
+        }
         ThreadPools.io().execute(() -> {
             try {
                 JsonArray mods = new JsonArray();
+                var primary = snapshot.view(ModPrefixResolver.Target.PRIMARY_CLIENT).files();
+                var render = snapshot.view(ModPrefixResolver.Target.SECONDARY_CLIENT).files();
+                var current = snapshot.view(target);
                 for (Map.Entry<String, EnvironmentManifest.Entry> e
                         : current.files().entrySet()) {
                     String path = e.getKey();
@@ -223,17 +213,13 @@ public final class EnvSyncServerHandlers {
                         continue;
                     }
                     String fileName = path.substring(path.lastIndexOf('/') + 1);
-                    if (target != null && !ModPrefixResolver.appliesTo(fileName, target)) {
-                        continue;
-                    }
                     JsonObject mod = new JsonObject();
                     mod.addProperty("file", fileName);
                     mod.addProperty("sha256", e.getValue().sha256());
                     mod.addProperty("size", e.getValue().size());
                     JsonArray targets = new JsonArray();
-                    for (ModPrefixResolver.Target t : ModPrefixResolver.targetsOf(fileName)) {
-                        targets.add(t.name());
-                    }
+                    if (primary.containsKey(path)) targets.add(ModPrefixResolver.Target.PRIMARY_CLIENT.name());
+                    if (render.containsKey(path)) targets.add(ModPrefixResolver.Target.SECONDARY_CLIENT.name());
                     mod.add("targets", targets);
                     mods.add(mod);
                 }
@@ -257,7 +243,6 @@ public final class EnvSyncServerHandlers {
         try {
             return ModPrefixResolver.Target.valueOf(name.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
-            LOGGER.debug("未知目标端枚举，按不过滤处理: {}", name);
             return null;
         }
     }

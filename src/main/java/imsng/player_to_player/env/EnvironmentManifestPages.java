@@ -36,7 +36,7 @@ final class EnvironmentManifestPages {
             var key = new Key(snapshot.snapshotId(), target);
             var cached = views.get(key);
             if (cached == null) {
-                cached = new EnvironmentManifestPages(EnvSyncServerHandlers.filterForTarget(snapshot.manifest(), target));
+                cached = new EnvironmentManifestPages(snapshot.view(target));
                 // 常用的准入版/在线预取版各含主、副、中转三种视图。旧索引可随时重新生成。
                 if (views.size() >= 6) views.remove(views.keySet().iterator().next());
                 views.put(key, cached);

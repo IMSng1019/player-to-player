@@ -61,6 +61,20 @@ public final class ModPrefixResolver {
      */
     public static Set<Target> targetsOf(String fileName) {
         EnumSet<Target> targets = EnumSet.noneOf(Target.class);
+        strip(fileName, targets);
+        return targets.isEmpty() ? EnumSet.allOf(Target.class) : targets;
+    }
+
+    /** 需要区分无前缀和显式指定全部端，两种情况的物理端冲突诊断不同。 */
+    public static boolean hasPrefix(String fileName) {
+        return !unprefixed(fileName).equals(fileName == null ? "" : fileName);
+    }
+
+    public static String unprefixed(String fileName) {
+        return strip(fileName, EnumSet.noneOf(Target.class));
+    }
+
+    private static String strip(String fileName, EnumSet<Target> targets) {
         String rest = fileName != null ? fileName : "";
         boolean stripped = true;
         while (stripped) {
@@ -74,11 +88,7 @@ public final class ModPrefixResolver {
                 }
             }
         }
-        if (targets.isEmpty()) {
-            // 无前缀 = 所有端（规范："如果没有前缀则默认所有端都需要装"）
-            return EnumSet.allOf(Target.class);
-        }
-        return targets;
+        return rest;
     }
 
     /** 便捷判断：该文件是否需要分发给指定目标端。 */

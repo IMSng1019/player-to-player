@@ -39,6 +39,44 @@ class EnvSyncSnapshotProtocolTest {
     @TempDir
     Path tempDir;
 
+    @Test void networkViewsNeverOfferHostRolesOrReadHostOnlyModBytes() throws Exception {
+        Path source = Files.createDirectory(tempDir.resolve("server"));
+        Files.createDirectories(source.resolve("mods"));
+        Files.writeString(source.resolve("mods/server-panel.jar"), "private");
+        Files.writeString(source.resolve("mods/proxy_server-gate.jar"), "relay");
+        Files.writeString(source.resolve("mods/client-render.jar"), "render");
+        EnvironmentSnapshotManager manager = new EnvironmentSnapshotManager(source,
+                tempDir.resolve("repo"), List.of(), 10);
+        try {
+            manager.start();
+            var snapshot = manager.publishedAfterUpdates().get(10, TimeUnit.SECONDS);
+            var routes = new FakeRegistry();
+            EnvSyncServerHandlers.register(routes, manager, new GlobalConfig());
+            var connection = new FakeConnection();
+            for (var target : List.of("SERVER", "PROXY_SERVER", "typo")) {
+                var body = new JsonObject();
+                body.addProperty("target", target);
+                for (MessageType type : List.of(MessageType.ENV_MANIFEST_REQUEST, MessageType.MOD_LIST_REQUEST)) {
+                    routes.handle(type, ControlMessage.of(type, body), connection);
+                    assertEquals(MessageType.ERROR, connection.take().type(), target);
+                }
+            }
+            for (String name : List.of("server-panel.jar", "proxy_server-gate.jar")) {
+                var body = new JsonObject();
+                body.addProperty("snapshotId", snapshot.snapshotId());
+                body.addProperty("path", "mods/" + name);
+                body.addProperty("offset", 0);
+                routes.handle(MessageType.ENV_FILE_REQUEST, ControlMessage.of(MessageType.ENV_FILE_REQUEST, body), connection);
+                assertEquals(MessageType.ERROR, connection.take().type(), name);
+            }
+            routes.handle(MessageType.ENV_MANIFEST_REQUEST, ControlMessage.of(MessageType.ENV_MANIFEST_REQUEST), connection);
+            var publicFiles = connection.take().json().getAsJsonObject("manifest").getAsJsonObject("files");
+            assertEquals(java.util.Set.of("mods/client-render.jar"), publicFiles.keySet());
+        } finally {
+            manager.stop();
+        }
+    }
+
     @Test
     void manifestAndFileResponseUseTheSameSnapshotId() throws Exception {
         Path sourceRoot = tempDir.resolve("source");

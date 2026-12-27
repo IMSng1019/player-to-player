@@ -96,6 +96,7 @@ public final class EnvironmentUpdateServer implements AutoCloseable {
                                     String path = file.path();
                                     String status;
                                     if (!policy.includes(path) || !EnvironmentUploadStore.allowed(path, paths)
+                                            || !snapshots.allowsUpload(path)
                                             || !(EnvironmentRuntimeIdentity.isRuntimePath(path, worldPath)
                                             || WorldSavedData.isManaged(path, worldPath))) {
                                         status = "forbidden";

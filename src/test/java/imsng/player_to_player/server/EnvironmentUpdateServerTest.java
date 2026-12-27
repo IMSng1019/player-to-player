@@ -69,6 +69,23 @@ class EnvironmentUpdateServerTest implements ControlConnection {
         assertEquals("applied", upload("config/locality/test.json", "", "3", null));
     }
 
+    @Test void rootConfigUploadGrantDoesNotExtendToOtherRolesOrPrivateFiles() throws Exception {
+        updates.close();
+        snapshots.stop();
+        var rules = imsng.player_to_player.env.pack.PackRules.parse("""
+                {"pathRoles":{"config/operator":["server"],"config/ui":["client"],"config/worldlogic":["server_client"]}}
+                """);
+        snapshots = new EnvironmentSnapshotManager(root, root.resolve("player-to-player/repo"),
+                config.nonEnvironmentPaths, 10,
+                new imsng.player_to_player.env.EnvironmentPublisher(rules, Set.of(), "0.19.3", null));
+        snapshots.start();
+        snapshots.publishedAfterUpdates().get(10, TimeUnit.SECONDS);
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        assertEquals("forbidden", upload("config/operator/private.json", "", "x", null));
+        assertEquals("forbidden", upload("config/ui/new.json", "", "x", null));
+        assertEquals("applied", upload("config/worldlogic/value.json", "", "ok", null));
+    }
+
     @Test void onlyTheRetiringConnectionCanFinishAnActualHandoffOnce() throws Exception {
         UUID target = UUID.randomUUID(), merge = UUID.randomUUID();
         groups.createGroup(target);

@@ -57,6 +57,9 @@ public final class ClientEnvironmentCompatibility {
         if (!targetEnvironment.equals("server") && !targetEnvironment.equals("client"))
             throw new IllegalArgumentException("未知 Fabric 运行端");
         List<String> problems = new ArrayList<>();
+        var locks = manifest.files().get(EnvironmentRouting.LOCKS);
+        if (locks != null) problems.addAll(EnvironmentModLocks.check(
+                environmentRoot.resolve(EnvironmentRouting.LOCKS), locks, targetEnvironment, loaded));
         Set<String> required = new HashSet<>();
         for (var file : manifest.files().entrySet()) {
             if (!candidate(file.getKey())) continue;
@@ -102,13 +105,24 @@ public final class ClientEnvironmentCompatibility {
                 JsonObject json = JsonParser.parseReader(reader).getAsJsonObject();
                 String id = JsonUtil.getString(json, "id", "");
                 if (id.isBlank()) throw new IOException("模组缺少 ID: " + jar.getFileName());
-                String side = JsonUtil.getString(json, "environment", "*");
-                if (!Set.of("*", "client", "server").contains(side))
-                    throw new IOException("Fabric 模组运行端无效: " + jar.getFileName());
+                String side = environment(json);
                 return new Metadata(id, JsonUtil.getString(json, "version", ""), side);
             } catch (RuntimeException invalid) {
                 throw new IOException("模组描述无效: " + jar.getFileName(), invalid);
             }
         }
+    }
+
+    /** 老模组的 v0 使用 side。运行校验和离线规划共用物理端判定。 */
+    public static String environment(JsonObject json) throws IOException {
+        var element = json.get("environment");
+        if (element == null && JsonUtil.getInt(json, "schemaVersion", 0) == 0) element = json.get("side");
+        if (element == null) return "*";
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) throw new IOException("物理端格式错误");
+        return switch (element.getAsString()) {
+            case "client", "server", "*" -> element.getAsString();
+            case "universal" -> "*";
+            default -> throw new IOException("无效的物理端 " + element.getAsString());
+        };
     }
 }

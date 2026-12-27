@@ -136,16 +136,22 @@ public final class P2PServerService {
             scanExclusions.addAll(config.nonEnvironmentPaths); // GSON 反序列化可能为 null，防御
         }
         scanExclusions.addAll(worldDataExclusions(serverRoot, worldRoot));
-        EnvironmentSnapshotManager snapshots = new EnvironmentSnapshotManager(
-                serverRoot, paths.environmentSnapshotsDir(), scanExclusions,
-                config.envSnapshotRetentionMinutes);
-        snapshots.start();
-        // 仅在启动时读一次候选 JAR，避免每次配置发布都扫描整个整合包。
         var enabledPacks = new java.util.HashSet<String>();
         for (var pack : recovered.snapshot().data().getCompound("DataPacks").getList("Enabled", 8))
             enabledPacks.add(pack.getAsString());
-        imsng.player_to_player.util.ThreadPools.startBlocking("environment-pack-audit", () ->
-                imsng.player_to_player.env.EnvironmentPackAudit.check(serverRoot, enabledPacks, snapshots.pathPolicy()));
+        // 对每一份新发行环境执行统一的依赖、数据包与分发检查。损坏的服主策略禁止退回无规则模式。
+        imsng.player_to_player.env.pack.PackRules rules;
+        try {
+            rules = imsng.player_to_player.env.pack.PackRules.load(paths.environmentRules());
+        } catch (java.io.IOException invalid) {
+            throw new IllegalStateException("环境分发配置读取失败", invalid);
+        }
+        String loaderVersion = FabricLoader.getInstance().getModContainer("fabricloader").orElseThrow()
+                .getMetadata().getVersion().getFriendlyString();
+        EnvironmentSnapshotManager snapshots = new EnvironmentSnapshotManager(
+                serverRoot, paths.environmentSnapshotsDir(), scanExclusions, config.envSnapshotRetentionMinutes,
+                new imsng.player_to_player.env.EnvironmentPublisher(rules, enabledPacks, loaderVersion, paths.environmentReport()));
+        snapshots.start();
 
         // c. 运行期区块 WAL 先恢复，再创建注册表。WAL 是 MCA 的领先视图，服务端
         // 重启后即使后台物化尚未完成，新的 claim 也必须走服务端数据读取路径。
