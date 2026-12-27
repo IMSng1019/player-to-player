@@ -8,15 +8,15 @@ import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * 计算实例的一次原子提交。每帧列出当前完整区块的全部键，遗漏的键从影子活动集合删除，
@@ -107,7 +107,7 @@ public final class TickFrame {
                 throw new IOException("时间增量引用了没有两个时钟的区块");
             tag.putLong("LastUpdate", updated);
             tag.putLong("InhabitedTime", inhabited);
-            return compressed(tag);
+            return CheckpointNbt.compress(tag);
         }
     }
 
@@ -118,12 +118,6 @@ public final class TickFrame {
                 || !List.of("minecraft:full", "full").contains(tag.getString("Status")))
             throw new IllegalArgumentException("时间帧区块不是已确认的完整列或坐标不一致");
         ChunkState.validate(new net.minecraft.world.level.ChunkPos(key.x(), key.z()), tag);
-    }
-
-    private static byte[] compressed(CompoundTag tag) throws IOException {
-        var out = new ByteArrayOutputStream(4096);
-        NbtIo.writeCompressed(CheckpointNbt.ordered(tag), out);
-        return out.toByteArray();
     }
 
     /** 模拟连续性只在中心回执后推进。失败不消耗序号，网络结果不明时原封重发 Prepared。 */
@@ -138,20 +132,36 @@ public final class TickFrame {
 
         public Prepared prepare(long tick, Map<UUID, byte[]> players, Map<ChunkKey, CompoundTag> active,
                                 boolean full) throws IOException {
+            return prepareColumns(tick, players, active, full, CheckpointNbt.Measured::new);
+        }
+
+        Prepared prepareMeasured(long tick, Map<UUID, byte[]> players, Map<ChunkKey, CheckpointNbt.Measured> active,
+                                 boolean full) throws IOException {
+            return prepareColumns(tick, players, active, full, Function.identity());
+        }
+
+        private <T> Prepared prepareColumns(long tick, Map<UUID, byte[]> players, Map<ChunkKey, T> active,
+                                            boolean full, Function<T, CheckpointNbt.Measured> measure) throws IOException {
             if (active.size() > MAX_COLUMNS) throw new IOException("时间帧的完整区块超过数量上限");
             var next = new HashMap<ChunkKey, String>();
             var changes = new ArrayList<Column>();
             boolean baseline = full || sequence == 0;
             long bytes = 0;
-            for (var key : active.keySet().stream().sorted(Comparator.comparing(ChunkKey::asString)).toList()) {
-                CompoundTag tag = active.get(key);
+            // 保持线上按完整键字符串排列的顺序，每列只生成一次排序键。
+            var sorted = new TreeMap<String, ChunkKey>();
+            for (var key : active.keySet()) {
+                if (sorted.put(key.asString(), key) != null) throw new IOException("时间帧区块的序列化坐标重复");
+            }
+            for (var key : sorted.values()) {
+                var snapshot = measure.apply(active.get(key));
+                CompoundTag tag = snapshot.tag();
                 requireColumn(key, tag);
-                String value = CheckpointNbt.replicaBase(key, tag);
+                String value = snapshot.base(key);
                 if (value != null) next.put(key, value);
                 if (!baseline && value != null && value.equals(bases.get(key))) {
                     changes.add(new Column(key, null, tag.getLong("LastUpdate"), tag.getLong("InhabitedTime")));
                 } else {
-                    byte[] gzip = compressed(tag);
+                    byte[] gzip = CheckpointNbt.compress(tag);
                     bytes += gzip.length;
                     if (bytes > MAX_WIRE) throw new IOException("完整时间帧超过大小上限");
                     changes.add(new Column(key, gzip, 0, 0));

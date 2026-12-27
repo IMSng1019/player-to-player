@@ -46,7 +46,8 @@ public final class DurableTicks {
         encoder = new TickFrame.Encoder(owner);
     }
 
-    private record Snapshot(long tick, Map<UUID, CompoundTag> players, Map<ChunkKey, CompoundTag> columns) { }
+    private record Snapshot(long tick, Map<UUID, CompoundTag> players,
+                            Map<ChunkKey, CheckpointNbt.Measured> columns) { }
 
     private boolean current() {
         return active == this && GroupRuntime.server() == server && GroupRuntime.conn() == connection
@@ -185,7 +186,7 @@ public final class DurableTicks {
         if (!players.containsKey(owner)) return null;
         var dimensions = new HashMap<String, ServerLevel>();
         for (var level : server.getAllLevels()) dimensions.put(level.dimension().location().toString(), level);
-        var columns = new HashMap<ChunkKey, CompoundTag>();
+        var columns = new HashMap<ChunkKey, CheckpointNbt.Measured>();
         var releasing = GroupRuntime.preUnloads();
         long footprint = 0;
         for (var key : claims.claimedSnapshot()) {
@@ -193,11 +194,12 @@ public final class DurableTicks {
             if (level == null || releasing != null && releasing.isReleasing(key)) continue;
             var chunk = level.getChunkSource().getChunkNow(key.x(), key.z());
             if (chunk == null) continue; // 不因存档而生成地形或提升外圈 holder。
-            CompoundTag tag = ChunkState.snapshot(level, chunk);
-            footprint += tag.sizeInBytes();
+            // 同一份独立 NBT 只遍历一次大小。保留原有单列差量预算和整帧上限。
+            var captured = new CheckpointNbt.Measured(ChunkState.snapshot(level, chunk));
+            footprint += captured.bytes();
             if (footprint > (192L << 20) || columns.size() >= TickFrame.MAX_COLUMNS)
                 throw new IOException("完整时间帧超过 192 MiB 或 4096 列，请降低视距或调整模式");
-            columns.put(key, tag);
+            columns.put(key, captured);
         }
         for (var row : players.entrySet()) {
             var required = PlayerStateNbt.requiredAnchor(row.getValue(), row.getKey());
@@ -214,7 +216,7 @@ public final class DurableTicks {
                 Map<UUID, byte[]> members = new HashMap<>();
                 for (var member : state.players.entrySet())
                     members.put(member.getKey(), PlayerStateNbt.encode(member.getValue()));
-                return encoder.prepare(state.tick, members, state.columns, baseline);
+                return encoder.prepareMeasured(state.tick, members, state.columns, baseline);
             } catch (IOException ex) { throw new CompletionException(ex); }
         }, ThreadPools.compute()).thenCompose(pending -> transmit(pending, 0).thenAccept(receipt -> {
             if (!current()) throw new IllegalStateException("确认到达前计算实例已失效");

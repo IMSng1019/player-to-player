@@ -34,6 +34,41 @@ class TickFrameTest {
         return tag;
     }
 
+    @Test void measuredColumnsRetainLimitsAndNeverWalkTheSameSnapshotAgain() throws Exception {
+        class Counted extends CompoundTag {
+            int reads;
+            @Override public int sizeInBytes() {
+                reads++;
+                return super.sizeInBytes();
+            }
+        }
+        var tag = new Counted();
+        tag.merge(column(5, 27));
+        var measured = new CheckpointNbt.Measured(tag);
+        assertEquals(1, tag.reads);
+        var initial = encoder.prepareMeasured(1, players, Map.of(k, measured), false);
+        assertEquals(1, tag.reads);
+        encoder.confirm(initial, initial.digest());
+        var current = new Counted();
+        current.merge(column(6, 27));
+        var nextColumn = new CheckpointNbt.Measured(current);
+        var next = encoder.prepareMeasured(2, players, Map.of(k, nextColumn), false);
+        assertTrue(next.frame().columns().get(0).clockOnly());
+        var forced = encoder.prepareMeasured(2, players, Map.of(k, nextColumn), true);
+        assertTrue(forced.frame().baseline());
+        assertEquals(1, current.reads, "同一脱离世界的快照在重建完整基线时也不重复计算大小");
+        assertArrayEquals(encoder.prepare(2, players, Map.of(k, current.copy()), true).frame().columns().get(0).full(),
+                forced.frame().columns().get(0).full());
+        var large = column(7, 27);
+        large.putByteArray("large", new byte[(int) CheckpointNbt.REPLICA_NBT_LIMIT]);
+        var oversized = new CheckpointNbt.Measured(large);
+        assertTrue(oversized.bytes() > CheckpointNbt.REPLICA_NBT_LIMIT);
+        assertNull(oversized.base(k));
+        assertNull(CheckpointNbt.replicaBase(k, large));
+        assertTrue(encoder.prepareMeasured(3, players, Map.of(k, oversized), false)
+                .frame().columns().get(0).full().length > 0);
+    }
+
     @Test void sequencedDeltasRestoreClockChangesDropsAndCompletePlayers() throws Exception {
         var mirror = new TickFrame.Mirror(1 << 20);
         var first = encoder.prepare(10, players, Map.of(k, column(10, 3), remote, column(10, 5)), false);
