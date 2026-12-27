@@ -141,8 +141,11 @@ public final class P2PServerService {
             enabledPacks.add(pack.getAsString());
         // 对每一份新发行环境执行统一的依赖、数据包与分发检查。损坏的服主策略禁止退回无规则模式。
         imsng.player_to_player.env.pack.PackRules rules;
+        imsng.player_to_player.env.EnvironmentIdentity publisher;
         try {
             rules = imsng.player_to_player.env.pack.PackRules.load(paths.environmentRules());
+            publisher = imsng.player_to_player.env.EnvironmentIdentity.open(paths.publisherIdentity());
+            LOGGER.info("环境发布者公钥 SHA-256 {}", publisher.fingerprint());
         } catch (java.io.IOException invalid) {
             throw new IllegalStateException("环境分发配置读取失败", invalid);
         }
@@ -196,7 +199,7 @@ public final class P2PServerService {
         permissions.start();
         control.on(MessageType.HELLO,
                 new HelloHandler(config, computes, snapshots, worldName, players, permissions, server.usesAuthentication()));
-        EnvSyncServerHandlers.register(control, snapshots, config);
+        EnvSyncServerHandlers.register(control, snapshots, config, id -> true, publisher);
         // 使用实际磁盘存档路径；显示名可能与 level-name 完全不同。
         String worldRelativePath = serverRoot.toAbsolutePath().normalize()
                 .relativize(worldRoot.toAbsolutePath().normalize()).toString().replace('\\', '/');

@@ -72,6 +72,13 @@ public final class P2PPaths {
         return root.resolve("environment-report.json");
     }
 
+    /** 只在中心的受保护管理目录保存签名身份，客户端以连接地址摘要区分发布者。 */
+    public Path publisherIdentity() { return root.resolve("environment-identity.key"); }
+
+    public Path publisherBinding(String address) {
+        return root.resolve("trusted-publishers").resolve(imsng.player_to_player.util.Sha256.hex(address) + ".txt");
+    }
+
     /** 发行启动时的 Loader 搜索目录，以角色和内容摘要隔离，不覆盖服主的源 mods。 */
     public Path roleMods(imsng.player_to_player.env.ModPrefixResolver.Target target, String digest) {
         if (!digest.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("角色清单摘要无效");

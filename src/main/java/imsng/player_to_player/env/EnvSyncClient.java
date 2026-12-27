@@ -73,6 +73,7 @@ public final class EnvSyncClient {
     private final ControlConnection conn;
     private final EnvironmentPathPolicy pathPolicy;
     private final ServiceAddress environmentRelay;
+    private final EnvironmentTrust trust;
 
     public EnvSyncClient(ControlConnection conn, GlobalConfig config) {
         this(conn, config, "world");
@@ -88,7 +89,18 @@ public final class EnvSyncClient {
     }
 
     private EnvSyncClient(ControlConnection conn, String worldPath, ServiceAddress environmentRelay) {
+        this(conn, worldPath, environmentRelay, null);
+    }
+
+    public static EnvSyncClient forLogin(ControlConnection center, GlobalConfig config, EnvironmentPreflightInfo info,
+                                         imsng.player_to_player.config.P2PPaths paths, String address) {
+        return new EnvSyncClient(center, info.worldPath(), config.envSyncViaRelay ? info.environmentRelay() : null,
+                EnvironmentTrust.forLogin(paths, address, config));
+    }
+
+    private EnvSyncClient(ControlConnection conn, String worldPath, ServiceAddress environmentRelay, EnvironmentTrust trust) {
         this.conn = conn;
+        this.trust = trust;
         this.environmentRelay = environmentRelay;
         this.pathPolicy = EnvironmentPathPolicy.create(EnvironmentPathPolicy.worldMetadataExclusions(worldPath));
     }
@@ -167,6 +179,9 @@ public final class EnvSyncClient {
                         first.manifest(), second.manifest());
                 cache.update(stillCurrent, () -> {
                     if (!stillCurrent.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                    if (!first.issuer().equals(second.issuer())) throw new IOException("主副清单的签名身份不一致");
+                    if (!pending && trust != null) trust.accept(folder, first.issuer());
+                    else EnvironmentTrust.verifyActive(folder, first.issuer());
                     validateDestination(cache.primary, first.manifest());
                     validateDestination(cache.secondary, second.manifest());
                     var secondary = ClientEnvironmentView.secondaryFiles(result);
@@ -176,6 +191,7 @@ public final class EnvSyncClient {
                                 WorldEnvironmentCache.changes(cache.secondary, secondary), null, stillCurrent);
                     } else {
                         publishPair(cache.primary, cache.secondary, result, first.manifest(), secondary, cache, stillCurrent);
+                        if (trust != null) EnvironmentTrust.recordChanges(folder, result, first.issuer());
                         cache.discardPending();
                     }
                 });
@@ -376,7 +392,10 @@ public final class EnvSyncClient {
     }
 
     /** 清单与其版本号绑定，不能在文件下载过程中改用其他清单的 snapshotId。 */
-    private record ManifestSnapshot(String snapshotId, String filteredHash, EnvironmentManifest manifest) {
+    private record ManifestSnapshot(String snapshotId, String filteredHash, EnvironmentManifest manifest, String issuer) {
+        ManifestSnapshot(String snapshotId, String filteredHash, EnvironmentManifest manifest) {
+            this(snapshotId, filteredHash, manifest, "");
+        }
     }
 
     /**
@@ -399,6 +418,10 @@ public final class EnvSyncClient {
         if (!info.ready() || !info.worldPath().equals(EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath)))
             throw new IOException("中心返回的动态存档快照未就绪或世界路径已变化");
         ManifestSnapshot snapshot = requestManifest(ModPrefixResolver.Target.PRIMARY_CLIENT, info.snapshotId(), current);
+        if (environment.endsWith(Path.of("primary","environment"))) {
+            Path folder = environment.toAbsolutePath().normalize().getParent().getParent();
+            EnvironmentTrust.verifyActive(folder, snapshot.issuer());
+        }
         WorldSavedData.Download download = (staging, changed) -> {
             EnvironmentContentReuse reuse = new EnvironmentContentReuse();
             validateDestination(environment, changed);
@@ -441,6 +464,7 @@ public final class EnvSyncClient {
         if (expectedSnapshotId != null && expectedSnapshotId.isBlank())
             throw new IOException("指定的 snapshotId 不能为空");
         var reader = new EnvironmentManifestPages.Reader(pathPolicy, expectedSnapshotId);
+        String issuer = "";
         while (true) {
             EnvironmentDirectoryTransaction.requireCurrent(current);
             JsonObject req = new JsonObject();
@@ -449,10 +473,11 @@ public final class EnvSyncClient {
             req.addProperty("offset", reader.offset());
             ControlMessage reply = await(conn.request(ControlMessage.of(MessageType.ENV_MANIFEST_REQUEST, req)), current);
             requireType(reply, MessageType.ENV_MANIFEST);
+            if (reader.offset() == 0) issuer = EnvironmentIdentity.verify(reply.json(), target);
             if (reader.accept(reply.json())) break;
         }
         var manifest = reader.finish();
-        return new ManifestSnapshot(reader.snapshotId(), manifest.globalHash(), manifest);
+        return new ManifestSnapshot(reader.snapshotId(), manifest.globalHash(), manifest, issuer);
     }
 
 

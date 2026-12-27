@@ -62,9 +62,14 @@ public final class EnvSyncServerHandlers {
     /** 中转只转发当前上游明确确认的版本。即使文件仍在保留期内，缓存存在本身也不构成授权。 */
     public static void register(HandlerRegistry reg, EnvironmentSnapshotManager snapshots,
                                 GlobalConfig config, Predicate<String> approved) {
+        register(reg, snapshots, config, approved, null);
+    }
+
+    public static void register(HandlerRegistry reg, EnvironmentSnapshotManager snapshots, GlobalConfig config,
+                                Predicate<String> approved, EnvironmentIdentity issuer) {
         var cache = new EnvironmentManifestPages.Cache();
         reg.on(MessageType.ENV_MANIFEST_REQUEST, (conn, msg) ->
-                handleManifestRequest(conn, msg, snapshots, cache, approved));
+                handleManifestRequest(conn, msg, snapshots, cache, approved, issuer));
         reg.on(MessageType.ENV_FILE_REQUEST, (conn, msg) ->
                 handleFileRequest(conn, msg, snapshots, config, approved));
         reg.on(MessageType.MOD_LIST_REQUEST, (conn, msg) ->
@@ -88,7 +93,7 @@ public final class EnvSyncServerHandlers {
      */
     private static void handleManifestRequest(ControlConnection conn, ControlMessage msg,
                                               EnvironmentSnapshotManager snapshots, EnvironmentManifestPages.Cache cache,
-                                              Predicate<String> approved) {
+                                              Predicate<String> approved, EnvironmentIdentity issuer) {
         // 双角色以及预检后的正式同步必须能读取同一旧版本；不能无视请求 ID 回最新版。
         String requestedId = JsonUtil.getString(msg.json(), "snapshotId", "");
         EnvironmentSnapshot snapshot = requestedId.isBlank() ? snapshots.currentForDownload()
@@ -112,6 +117,8 @@ public final class EnvSyncServerHandlers {
                 if (offset < 0 || (offset > 0 && requestedId.isBlank()))
                     throw new IOException("后续页必须指定原快照与有效偏移");
                 JsonObject out = cache.get(snapshot, target).page(snapshot.snapshotId(), offset);
+                // 首页面签名覆盖全量清单摘要。后续页必须通过同一 Reader 的版本、总数和摘要复验。
+                if (offset == 0 && issuer != null) issuer.sign(out, target);
                 conn.send(msg.reply(MessageType.ENV_MANIFEST, out, null));
             } catch (Exception e) {
                 LOGGER.warn("处理 ENV_MANIFEST_REQUEST 失败", e);

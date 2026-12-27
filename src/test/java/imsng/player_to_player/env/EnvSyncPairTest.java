@@ -31,6 +31,42 @@ class EnvSyncPairTest {
     @TempDir
     Path tempDir;
 
+    @Test void pinAppliesBeforeFirstDownloadAndToPendingAndTakeoverSessions() throws Exception {
+        var trusted = EnvironmentIdentity.open(tempDir.resolve("host-a.key"));
+        var other = EnvironmentIdentity.open(tempDir.resolve("host-b.key"));
+        var connection = new PairConnection(Map.of("config/flag", "good", "world/data/mod.dat", "first"), Map.of());
+        connection.savedData = true;
+        connection.issuer = trusted;
+        connection.renderIssuer = other;
+        var cfg = new GlobalConfig();
+        var paths = new imsng.player_to_player.config.P2PPaths(tempDir.resolve("original"));
+        var info = new EnvironmentPreflightInfo(1,0,"test","world","a".repeat(64),"b".repeat(64),Map.of());
+        var world = tempDir.resolve("worldFolder");
+        var sync = EnvSyncClient.forLogin(connection,cfg,info,paths,"test-address");
+        assertThrows(java.util.concurrent.ExecutionException.class,() ->
+                sync.syncWorld(world,info.snapshotId(),false,()->true).get(5,TimeUnit.SECONDS));
+        assertTrue(connection.fileRequests.isEmpty());
+        assertFalse(Files.exists(paths.publisherBinding("test-address")));
+        connection.renderIssuer = trusted;
+        sync.syncWorld(world,info.snapshotId(),false,()->true).get(5,TimeUnit.SECONDS);
+        assertEquals(trusted.fingerprint(),Files.readString(paths.publisherBinding("test-address")));
+        connection.fileRequests.clear();
+        var cache = world.resolve("primary/environment");
+        Files.writeString(cache.resolve("config/flag"), "local-copy");
+        connection.issuer = connection.renderIssuer = other;
+        for (boolean pending : List.of(true,false)) {
+            assertThrows(java.util.concurrent.ExecutionException.class,() ->
+                    sync.syncWorld(world,info.snapshotId(),pending,()->true).get(5,TimeUnit.SECONDS));
+        }
+        var save = Files.createDirectory(tempDir.resolve("save"));
+        assertThrows(java.io.IOException.class, () -> sync.syncSavedData(cache,save,"world",()->true));
+        connection.issuer = connection.renderIssuer = null;
+        assertThrows(java.util.concurrent.ExecutionException.class,() ->
+                sync.syncWorld(world,info.snapshotId(),false,()->true).get(5,TimeUnit.SECONDS));
+        assertEquals("local-copy", Files.readString(cache.resolve("config/flag")));
+        assertTrue(connection.fileRequests.isEmpty());
+    }
+
     @Test void workerRefreshesCustomRootDataWithASeparateVerifiedSource() throws Exception {
         Path cache = tempDir.resolve("primary/environment"), save = Files.createDirectories(tempDir.resolve("save"));
         String progress = "ExampleMod/子目录/进度.json";
@@ -391,6 +427,8 @@ class EnvSyncPairTest {
 
     private static final class PairConnection implements ControlConnection {
         boolean dynamic;
+        private EnvironmentIdentity issuer;
+        private EnvironmentIdentity renderIssuer;
         private final Map<ModPrefixResolver.Target, Map<String, String>> contents = new HashMap<>();
         private final Map<ModPrefixResolver.Target, EnvironmentManifest> manifests = new HashMap<>();
         private final List<ModPrefixResolver.Target> manifestRequests = new ArrayList<>();
@@ -438,6 +476,8 @@ class EnvSyncPairTest {
                     json.addProperty("snapshotId", savedData ? "a".repeat(64) : secondaryExpired ? "v2" : "v1");
                     json.addProperty("filteredHash", manifest.globalHash());
                     json.add("manifest", manifest.toJson());
+                    EnvironmentIdentity signingKey = target == PRIMARY_CLIENT ? issuer : renderIssuer;
+                    if (signingKey != null) signingKey.sign(json, target);
                     return CompletableFuture.completedFuture(ControlMessage.of(MessageType.ENV_MANIFEST, json));
                 }
                 assertEquals(MessageType.ENV_FILE_REQUEST, message.type());

@@ -170,6 +170,12 @@ public final class GlobalConfig {
      */
     public boolean envSyncViaRelay = false;
 
+    /** 兼容旧的未签名服务器。已记录身份的地址即使关闭本开关也不能退回未签名清单。 */
+    public boolean requireSignedEnvironments = false;
+
+    /** 客户端可预置发布者公钥的 SHA-256。键使用规范的主机名和游戏端口，支持显式换钥。 */
+    public java.util.Map<String, String> environmentPublisherPins = new java.util.TreeMap<>();
+
     /**
      * 中转服务端从上级服务端重新校验环境清单的间隔（分钟，Phase 2）。
      * 中转端启动时全量同步一次，此后按该间隔比对上级全局哈希，

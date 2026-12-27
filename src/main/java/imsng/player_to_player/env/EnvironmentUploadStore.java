@@ -77,9 +77,7 @@ public final class EnvironmentUploadStore {
             if (segment.isBlank() || segment.endsWith(".") || segment.endsWith(" ")
                     || segment.chars().anyMatch(Character::isISOControl)) return false;
         if (EnvironmentRouting.reserved(path) || !BUILTIN.includes(path)) return false;
-        String lower = path.toLowerCase(Locale.ROOT);
-        int dot = lower.lastIndexOf('.');
-        if (dot > lower.lastIndexOf('/') && CODE_EXTENSIONS.contains(lower.substring(dot + 1))) return false;
+        if (isCode(path)) return false;
         if (allowedPaths == null) return false;
         for (String allowed : allowedPaths) {
             if (allowed == null || allowed.isBlank()) continue;
@@ -88,5 +86,11 @@ public final class EnvironmentUploadStore {
             if (path.equals(prefix) || path.startsWith(prefix + "/")) return true;
         }
         return false;
+    }
+
+    static boolean isCode(String path) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        return dot > lower.lastIndexOf('/') && CODE_EXTENSIONS.contains(lower.substring(dot + 1));
     }
 }

@@ -24,13 +24,12 @@ import static org.junit.jupiter.api.Assertions.*;
  * 正式 JAR 启动两个独立专用服，完整经过环境工具、Loader、控制预检、中转回源及双目录安装。
  * 只使用已有隔离测试服的启动器、公开依赖、API 与已有许可状态；不复制用户配置或存档。
  */
-@EnabledIfSystemProperty(named = "p2p.worker.productionEnvironment", matches = ".+")
+@EnabledIfSystemProperty(named = "p2p.host.productionEnvironment", matches = ".+")
 class EnvironmentProcessSmokeTest {
     @TempDir Path root;
     private static final String HOST = InetAddress.getLoopbackAddress().getHostAddress();
 
     @Test void realHostsUseDistinctModSetsAndPublishOnlyTheApprovedPlayerUnion() throws Exception {
-        assertTrue(System.getProperty("p2p.worker.fixture", "").isBlank(), "分端联测不能混用额外的现场模组");
         int groups = Math.max(1, SyntheticModPack.requested().count() / 8);
         try (Host center = launch(false, 0, groups)) {
             int port = center.waitForPort("controlPort=(\\d+)");
@@ -56,9 +55,24 @@ class EnvironmentProcessSmokeTest {
                     var local = root.resolve("player");
                     var config = new GlobalConfig();
                     config.envSyncViaRelay = true;
-                    var sync = EnvSyncClient.forWorld(link, config, info.withEnvironmentRelay(HOST,relayPort));
+                    config.requireSignedEnvironments = true;
+                    var pins = new P2PPaths(root.resolve("launcher"));
+                    String address = "isolated-test-host";
+                    var key = EnvironmentIdentity.open(new P2PPaths(center.game).publisherIdentity()).fingerprint();
+                    config.environmentPublisherPins.put(address, key);
+                    var sync = EnvSyncClient.forLogin(link, config, info.withEnvironmentRelay(HOST,relayPort),pins,address);
                     var pair = sync.syncWorld(local,info.snapshotId(),false,()->true).get(120,TimeUnit.SECONDS);
                     assertEquals(info.snapshotId(),pair.snapshotId());
+                    assertEquals(key,Files.readString(pins.publisherBinding(address)));
+                    assertEquals(key,JsonUtil.parseObject(Files.readString(local.resolve("environment-review.json")))
+                            .get("publisher").getAsString());
+                    assertFalse(Files.exists(cache.resolve("player-to-player/environment-identity.key")));
+                    assertEquals(5L*groups,pair.primaryManifest().files().keySet().stream()
+                            .filter(name->name.startsWith("mods/") && !name.endsWith("fabric-api.jar")
+                                    && !name.endsWith("player_to_player.jar")).count());
+                    assertEquals(4L*groups,pair.secondaryManifest().files().keySet().stream()
+                            .filter(name->name.startsWith("mods/") && !name.endsWith("fabric-api.jar")
+                                    && !name.endsWith("player_to_player.jar")).count());
                     assertTrue(pair.primaryManifest().files().containsKey("config/simulation.json"));
                     assertFalse(pair.secondaryManifest().files().containsKey("config/simulation.json"));
                     assertTrue(pair.secondaryManifest().files().containsKey("config/render.json"));
@@ -90,8 +104,9 @@ class EnvironmentProcessSmokeTest {
     private Host launch(boolean proxy, int upstream, int groups) throws Exception {
         var game = Files.createDirectory(root.resolve(proxy ? "relay" : "center"));
         Files.createDirectories(game.resolve("mods"));
-        WorkerProcessSmokeTest.prepareProductionEnvironment(game);
-        var consent = Path.of(System.getProperty("p2p.worker.productionEnvironment"),"eula.txt");
+        var source = Path.of(System.getProperty("p2p.host.productionEnvironment"));
+        WorkerProcessSmokeTest.copyProductionRuntime(game,source,Path.of(System.getProperty("p2p.host.productionMod")));
+        var consent = source.resolve("eula.txt");
         assertTrue(Files.readAllLines(consent).stream().anyMatch(s->s.trim().equalsIgnoreCase("eula=true")),
                 "正式测试环境需要已有的 EULA 同意状态");
         Files.copy(consent,game.resolve("eula.txt"));

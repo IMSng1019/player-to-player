@@ -423,12 +423,17 @@ class WorkerProcessSmokeTest {
      * 根目录的诊断工具、启动脚本、账号和配置均不复制；模组始终使用本次构建产物。
      * 临时副本后续仍经过 RuntimeInstallation、环境证明与真实 WorkerProcess 启动链。
      */
-    static void prepareProductionEnvironment(Path environment) throws Exception {
+    private static void prepareProductionEnvironment(Path environment) throws Exception {
         String sourceProperty = System.getProperty("p2p.worker.productionEnvironment", "");
         if (sourceProperty.isBlank()) return;
         assertTrue(System.getProperty("p2p.worker.developmentSpec", "").isBlank(),
                 "正式冒烟不能借助 Loom 开发入口绕过发行启动器");
         Path source = Path.of(sourceProperty).toAbsolutePath().normalize();
+        copyProductionRuntime(environment, source, Path.of(System.getProperty("p2p.worker.productionMod")));
+        copyProductionFixture(environment, source);
+    }
+
+    static void copyProductionRuntime(Path environment, Path source, Path builtMod) throws Exception {
         assertTrue(Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS), "正式环境源必须是本机普通目录");
         // 直接调用生产选择逻辑；保留现场原始文件名，使版本化/重命名入口得到真实验证。
         List<String> command = RuntimeLaunchCommand.build(Path.of("java"), source,
@@ -458,9 +463,11 @@ class WorkerProcessSmokeTest {
             }
         }
         assertTrue(copiedApi, "正式环境源需要已安装 Fabric API");
-        Path builtMod = Path.of(System.getProperty("p2p.worker.productionMod"));
         assertTrue(Files.isRegularFile(builtMod), "正式冒烟需要本次 remap JAR");
         Files.copy(builtMod, environment.resolve("mods/player_to_player.jar"));
+    }
+
+    private static void copyProductionFixture(Path environment, Path source) throws Exception {
         // 仅接受单独指定的测试样本，不能把原服务器直接当成可执行样本。保留真实模组文件名。
         String extras = System.getProperty("p2p.worker.fixture", "");
         if (!extras.isBlank()) {
