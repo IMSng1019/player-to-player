@@ -48,7 +48,8 @@ public final class ClientRuntimeProfile {
     /** 只统计顶层 Fabric 容器；内嵌模块受其顶层 JAR 哈希覆盖，避免把 API 子模块当额外模组。 */
     public static Loaded captureLoadedMods() throws IOException {
         var captured = imsng.player_to_player.env.FabricRuntimeMods.capture();
-        return new Loaded(captured.mods(), captured.clientOnlyJars());
+        return new Loaded(captured.mods(), ClientRuntimeCache.portableJars(
+                FabricLoader.getInstance().getGameDir(), captured.clientOnlyJars()));
     }
 
     public static boolean belongsToWorld(Path worldFolder) throws IOException {
@@ -67,7 +68,7 @@ public final class ClientRuntimeProfile {
         });
     }
 
-    record RenderFiles(EnvironmentManifest manifest, Map<String, Path> sources) { }
+    record RenderFiles(EnvironmentManifest manifest, Map<String, Path> sources, java.util.Set<String> localMods) { }
 
     /** 预检和安装必须使用同一份清单，特别是玩家自己保留的纯客户端模组。 */
     static RenderFiles renderFiles(ClientEnvironmentView environment, EnvironmentPreflightInfo info,
@@ -85,15 +86,19 @@ public final class ClientRuntimeProfile {
                 throw new IOException("环境安装路径无效: " + relative);
             sources.put(relative, source);
             installedFiles.put(relative, entry.getValue());
-            if (relative.startsWith("mods/") && relative.endsWith(".jar"))
-                serverModIds.add(ClientEnvironmentCompatibility.metadata(source).id());
+            if (ClientEnvironmentCompatibility.candidate(relative)) {
+                var meta = ClientEnvironmentCompatibility.metadataIfPresent(source);
+                if (meta != null) serverModIds.add(meta.id());
+            }
         }
         // 保留明确声明 environment=client 的渲染辅助模组；通用模组不随意混进服务器环境。
+        var localMods = new java.util.TreeSet<String>();
         for (var local : loaded.clientOnlyJars().entrySet()) {
             if (serverModIds.contains(local.getKey())) continue;
             String name = "mods/client-local-" + local.getKey() + ".jar";
             if (sources.putIfAbsent(name, local.getValue()) != null)
                 throw new IOException("本机模组与环境文件同名: " + name);
+            localMods.add(local.getKey());
             installedFiles.put(name, new EnvironmentManifest.Entry(
                     Sha256.hexOfFile(local.getValue()), Files.size(local.getValue())));
         }
@@ -104,7 +109,8 @@ public final class ClientRuntimeProfile {
                     && EnvironmentRuntimeIdentity.isRuntimePath(name + "/", info.worldPath()))
                 directories.add(name);
         }
-        return new RenderFiles(new EnvironmentManifest(installedFiles, directories), Map.copyOf(sources));
+        return new RenderFiles(new EnvironmentManifest(installedFiles, directories), Map.copyOf(sources),
+                java.util.Set.copyOf(localMods));
     }
 
     static Installation install(Path worldFolder, RenderFiles files,
@@ -114,7 +120,7 @@ public final class ClientRuntimeProfile {
                 ? "当前启动方式无法安全自动重启。请在启动器中复制当前 Fabric 1.20.4 配置，将游戏目录设为下方已安装目录，然后启动并连接原服务器。"
                 : "客户端将自动正常退出，再用此环境启动并连接原服务器；失败后可在游戏中手动重试。";
         Path directory = ClientRuntimeCache.install(worldFolder, FabricLoader.getInstance().getGameDir(),
-                info.runtimeHash(), canLaunch, files.manifest(), files.sources(),
+                info.runtimeHash(), canLaunch, files.manifest(), files.sources(), files.localMods(),
                 game -> "此目录已安装服务器要求的客户端模组和配置。\n游戏目录：" + game
                         + "\n服务器：" + serverAddress + "\n" + limitation
                         + "\n如在启动器手动启动，请添加 JVM 参数：\n-D" + DATA_ROOT_PROPERTY + "="

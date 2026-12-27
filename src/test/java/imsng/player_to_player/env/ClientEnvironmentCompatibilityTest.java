@@ -15,6 +15,27 @@ import static org.junit.jupiter.api.Assertions.*;
 class ClientEnvironmentCompatibilityTest {
     @TempDir Path root;
 
+    @Test void physicalDiscoveryDoesNotPromoteHiddenJarsAuxiliaryFoldersOrPlainLibraries() throws Exception {
+        Path hidden = mod(".old.jar", "retired", "*", "1");
+        Path nested = mod("libs/bridge.jar", "external", "*", "1");
+        Path library = Files.copy(nested, root.resolve("mods/libs/test.jar"));
+        try (var zip = new ZipOutputStream(Files.newOutputStream(library))) {
+            zip.putNextEntry(new ZipEntry("auxiliary.txt"));
+            zip.closeEntry();
+        }
+        var files = new java.util.TreeMap<String, EnvironmentManifest.Entry>();
+        for (Path jar : List.of(hidden, nested, library, Files.copy(library, root.resolve("mods/helper.jar")))) {
+            files.put(root.relativize(jar).toString().replace('\\', '/'),
+                    new EnvironmentManifest.Entry(Sha256.hexOfFile(jar), Files.size(jar)));
+        }
+        for (String side : List.of("client", "server")) {
+            assertEquals(List.of(), ClientEnvironmentCompatibility.check(root, new EnvironmentManifest(files), Map.of(), side));
+        }
+        Files.writeString(root.resolve("mods/helper.jar"), "broken");
+        assertThrows(java.io.IOException.class, () -> ClientEnvironmentCompatibility.check(
+                root, new EnvironmentManifest(files), Map.of()));
+    }
+
     @Test void addingOrRemovingUniversalModsRequiresANewClientProcess() throws Exception {
         Path oldJar = mod("old.jar", "oldmod", "*", "1");
         Path addedJar = mod("added.jar", "addedmod", "*", "1");

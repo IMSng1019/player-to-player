@@ -59,8 +59,9 @@ public final class ClientEnvironmentCompatibility {
         List<String> problems = new ArrayList<>();
         Set<String> required = new HashSet<>();
         for (var file : manifest.files().entrySet()) {
-            if (!file.getKey().startsWith("mods/") || !file.getKey().endsWith(".jar")) continue;
-            Metadata metadata = metadata(environmentRoot.resolve(file.getKey()));
+            if (!candidate(file.getKey())) continue;
+            Metadata metadata = metadataIfPresent(environmentRoot.resolve(file.getKey()));
+            if (metadata == null) continue;
             // 物理服务端专用模组由独立 worker 加载；Fabric 客户端本来也会过滤它们。
             if (!metadata.environment().equals("*") && !metadata.environment().equals(targetEnvironment)) continue;
             if (!required.add(metadata.id())) throw new IOException("环境存在重复模组 ID: " + metadata.id());
@@ -78,15 +79,33 @@ public final class ClientEnvironmentCompatibility {
         return List.copyOf(problems);
     }
 
+    /** Loader 只在 mods 目录的第一层发现小写 .jar。磁盘子目录中的普通库不是 JAR 内嵌模组。 */
+    public static boolean candidate(String key) {
+        return key.startsWith("mods/") && key.lastIndexOf('/') == 4
+                && key.endsWith(".jar") && !key.startsWith("mods/.");
+    }
+
     public static Metadata metadata(Path jar) throws IOException {
+        Metadata result = metadataIfPresent(jar);
+        if (result == null) throw new IOException("不是有效 Fabric 模组: " + jar.getFileName());
+        return result;
+    }
+
+    /** 与 Loader 对普通依赖的处理一致。损坏的 ZIP、无效描述或缺失 ID 仍报错，不能误判成普通库。 */
+    public static Metadata metadataIfPresent(Path jar) throws IOException {
         try (ZipFile zip = new ZipFile(jar.toFile())) {
             var entry = zip.getEntry("fabric.mod.json");
-            if (entry == null || entry.getSize() > 1024 * 1024) throw new IOException("不是有效 Fabric 模组: " + jar.getFileName());
+            if (entry == null) return null;
+            if (entry.getSize() < 0 || entry.getSize() > 1024 * 1024)
+                throw new IOException("Fabric 模组描述大小无效: " + jar.getFileName());
             try (var reader = new InputStreamReader(zip.getInputStream(entry), StandardCharsets.UTF_8)) {
                 JsonObject json = JsonParser.parseReader(reader).getAsJsonObject();
                 String id = JsonUtil.getString(json, "id", "");
                 if (id.isBlank()) throw new IOException("模组缺少 ID: " + jar.getFileName());
-                return new Metadata(id, JsonUtil.getString(json, "version", ""), JsonUtil.getString(json, "environment", "*"));
+                String side = JsonUtil.getString(json, "environment", "*");
+                if (!Set.of("*", "client", "server").contains(side))
+                    throw new IOException("Fabric 模组运行端无效: " + jar.getFileName());
+                return new Metadata(id, JsonUtil.getString(json, "version", ""), side);
             } catch (RuntimeException invalid) {
                 throw new IOException("模组描述无效: " + jar.getFileName(), invalid);
             }

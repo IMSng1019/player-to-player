@@ -36,16 +36,18 @@ public final class EnvironmentPackAudit {
             for (Path jar : files) {
                 if (!Files.isRegularFile(jar, LinkOption.NOFOLLOW_LINKS)) continue;
                 String name = jar.getFileName().toString();
-                String id;
+                ClientEnvironmentCompatibility.Metadata meta;
                 try {
-                    id = ClientEnvironmentCompatibility.metadata(jar).id();
+                    meta = ClientEnvironmentCompatibility.metadata(jar);
                 } catch (IOException unknown) {
                     // 无描述的库没有可比对的模组 ID，也不应阻断其他候选。
                     continue;
                 }
+                String id = meta.id();
                 if (!enabled.contains(id)) continue;
                 found.add(id);
-                if (policy.includes("mods/" + name)
+                if (ClientEnvironmentCompatibility.candidate("mods/" + name)
+                        && !meta.environment().equals("client") && !Files.isHidden(jar) && policy.includes("mods/" + name)
                         && ModPrefixResolver.appliesTo(name, ModPrefixResolver.Target.PRIMARY_CLIENT)) available.add(id);
             }
         }

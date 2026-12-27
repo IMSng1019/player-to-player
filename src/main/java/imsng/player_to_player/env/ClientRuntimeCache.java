@@ -36,9 +36,51 @@ public final class ClientRuntimeCache {
 
     private ClientRuntimeCache() { }
 
+    /**
+     * 普通启动器提供的纯客户端模组视为玩家选择。托管目录只能继承上一轮安装记录中
+     * 由本机明确加入、且当前路径和字节仍吻合的条目。旧版无来源记录时宁可不继承，
+     * 不能让上一个服的渲染模组跟进新服。文件名本身不能证明来源。
+     */
+    public static Map<String, Path> portableJars(Path game, Map<String, Path> loaded) throws IOException {
+        Path root = game.toAbsolutePath().normalize();
+        if (!ClientLocalSettings.isRuntimeLayout(root)) return Map.copyOf(loaded);
+        EnvironmentDirectoryTransaction.validateRoot(root);
+        Path record = root.getParent().resolve(ClientRuntimeStartup.MANIFEST_FILE);
+        if (!Files.isRegularFile(record, NOFOLLOW_LINKS) || Files.size(record) > 32L * 1024 * 1024) return Map.of();
+        try {
+            var json = JsonUtil.parseObject(Files.readString(record));
+            if (!json.has("localClientMods") || !root.getParent().getFileName().toString()
+                    .equals(json.get("instance").getAsString()))
+                return Map.of();
+            EnvironmentManifest manifest = EnvironmentManifest.fromJson(json.getAsJsonObject("manifest"));
+            if (!manifest.globalHash().equals(json.get("manifestHash").getAsString())) return Map.of();
+            var local = new java.util.HashMap<String, Path>();
+            for (var value : json.getAsJsonArray("localClientMods")) {
+                String id = value.getAsString();
+                Path source = loaded.get(id);
+                String name = "mods/client-local-" + id + ".jar";
+                var entry = manifest.files().get(name);
+                if (source == null || entry == null || !id.matches("[a-z][a-z0-9_-]{1,63}")
+                        || !root.resolve(name).equals(source.toAbsolutePath().normalize())) continue;
+                EnvironmentDirectoryTransaction.validateManifestPath(root, name);
+                if (matches(source, entry)) local.put(id, source);
+            }
+            return Map.copyOf(local);
+        } catch (RuntimeException invalid) {
+            LOGGER.warn("启动记录损坏，本次不继承该实例的客户端模组");
+            return Map.of();
+        }
+    }
+
     public static synchronized Path install(Path worldFolder, Path currentGame, String hash, boolean automatic,
                                            EnvironmentManifest manifest, Map<String, Path> sources,
                                            Function<Path, String> guide) throws IOException {
+        return install(worldFolder, currentGame, hash, automatic, manifest, sources, Set.of(), guide);
+    }
+
+    public static synchronized Path install(Path worldFolder, Path currentGame, String hash, boolean automatic,
+                                           EnvironmentManifest manifest, Map<String, Path> sources,
+                                           Set<String> localMods, Function<Path, String> guide) throws IOException {
         Path world = worldFolder.toAbsolutePath().normalize();
         Path root = world.resolve("client-runtime");
         if (!hash.matches("[0-9a-f]{64}")) throw new IOException("渲染环境版本无效");
@@ -47,7 +89,7 @@ public final class ClientRuntimeCache {
         try (var channel = openLock(root); var held = channel.lock()) {
             if (automatic) {
                 try {
-                    Path reused = reuse(world, currentGame.toAbsolutePath().normalize(), hash, manifest);
+                    Path reused = reuse(world, currentGame.toAbsolutePath().normalize(), hash, manifest, localMods);
                     if (reused != null) return reused;
                 } catch (IOException | RuntimeException failure) {
                     LOGGER.warn("客户端实例无法安全复用，将独立安装", failure);
@@ -61,7 +103,7 @@ public final class ClientRuntimeCache {
                 // 先落盘清单，再写大文件。意外退出留下的半套目录可依据清单回收，
                 // 只有最后原子改名才对启动校验和复用逻辑可见。
                 Path pending = instance.resolve(INSTALLING);
-                reserve(pending, hash, manifest);
+                reserve(pending, hash, manifest, localMods);
                 for (String name : manifest.emptyDirectories()) {
                     EnvironmentDirectoryTransaction.validateManifestPath(game, name);
                     Files.createDirectories(game.resolve(name));
@@ -98,13 +140,14 @@ public final class ClientRuntimeCache {
     }
 
     /** 原子发布启动清单，并将当前进程登记为本次启动的安装方。 */
-    private static void reserve(Path file, String hash, EnvironmentManifest manifest) throws IOException {
+    private static void reserve(Path file, String hash, EnvironmentManifest manifest, Set<String> localMods) throws IOException {
         Path instance = file.getParent();
         JsonObject record = new JsonObject();
         record.addProperty("runtimeHash", hash);
         record.addProperty("instance", instance.getFileName().toString());
         record.addProperty("manifestHash", manifest.globalHash());
         record.add("manifest", manifest.toJson());
+        record.add("localClientMods", JsonUtil.PRETTY.toJsonTree(new java.util.TreeSet<>(localMods)));
         ProcessIdentity self = ProcessIdentity.of(ProcessHandle.current());
         record.addProperty("installerPid", self.pid());
         record.addProperty("installerStartedAt", self.startedAt());
@@ -117,7 +160,8 @@ public final class ClientRuntimeCache {
         } finally { Files.deleteIfExists(temp); }
     }
 
-    private static Path reuse(Path world, Path current, String hash, EnvironmentManifest wanted) throws IOException {
+    private static Path reuse(Path world, Path current, String hash, EnvironmentManifest wanted,
+                              Set<String> localMods) throws IOException {
         Set<Path> reserved = new RestartTaskStore(world.getParent()).protectedDirectories();
         try (var paths = Files.newDirectoryStream(world.resolve("client-runtime"), hash.substring(0, 16) + "-*")) {
             for (Path instance : paths) {
@@ -126,7 +170,7 @@ public final class ClientRuntimeCache {
                 EnvironmentManifest installed = available(record, current, reserved, hash);
                 if (installed == null || !installed.globalHash().equals(wanted.globalHash())) continue;
                 if (!reusable(game, wanted, world)) continue;
-                reserve(record, hash, wanted);
+                reserve(record, hash, wanted, localMods);
                 ClientLocalSettings.prepare(world, current, game);
                 LOGGER.info("复用已校验的独立客户端实例");
                 return game;

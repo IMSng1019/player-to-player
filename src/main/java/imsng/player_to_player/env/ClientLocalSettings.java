@@ -106,7 +106,7 @@ public final class ClientLocalSettings {
         return regularFile(record) ? game.getParent().getParent().getParent() : null;
     }
 
-    private static boolean isRuntimeLayout(Path game) {
+    static boolean isRuntimeLayout(Path game) {
         Path instance = game.getParent();
         Path runtimes = instance == null ? null : instance.getParent();
         return game.getFileName() != null && game.getFileName().toString().equals("game")

@@ -18,6 +18,34 @@ class ClientRuntimeCacheTest {
     @TempDir Path root;
     private static final String HASH = "a".repeat(64);
 
+    @Test void onlyRecordedLauncherJarsCanFollowThePlayerAcrossServers() throws Exception {
+        Path local = Files.writeString(root.resolve("helper.jar"), "personal");
+        Path remote = Files.writeString(root.resolve("server.jar"), "not-local");
+        String localKey = "mods/client-local-helper.jar";
+        // 即便服务器刻意采用保留项同款文件名，也不能靠名字取得跨服继承资格。
+        String remoteKey = "mods/client-local-former.jar";
+        var installed = new EnvironmentManifest(Map.of(
+                localKey, new EnvironmentManifest.Entry(Sha256.hexOfFile(local), Files.size(local)),
+                remoteKey, new EnvironmentManifest.Entry(Sha256.hexOfFile(remote), Files.size(remote))));
+        var sources = Map.of(localKey, local, remoteKey, remote);
+        assertEquals(Map.of("helper", local), ClientRuntimeCache.portableJars(root, Map.of("helper", local)));
+        var game = ClientRuntimeCache.install(root.resolve("world"), root, HASH, true, installed, sources,
+                java.util.Set.of("helper"), other -> "test");
+        Map<String, Path> loaded = Map.of("helper", game.resolve(localKey), "former", game.resolve(remoteKey));
+        assertEquals(Map.of("helper", game.resolve(localKey)), ClientRuntimeCache.portableJars(game, loaded));
+        expire(game);
+        assertEquals(game, ClientRuntimeCache.install(root.resolve("world"), root, HASH, true, installed,
+                sources, other -> "test"));
+        assertTrue(ClientRuntimeCache.portableJars(game, loaded).isEmpty());
+        expire(game);
+        assertEquals(game, ClientRuntimeCache.install(root.resolve("world"), root, HASH, true, installed,
+                sources, java.util.Set.of("helper"), other -> "test"));
+        Files.writeString(game.resolve(localKey), "tampered");
+        assertTrue(ClientRuntimeCache.portableJars(game, loaded).isEmpty());
+        Files.delete(game.getParent().resolve(ClientRuntimeStartup.MANIFEST_FILE));
+        assertTrue(ClientRuntimeCache.portableJars(game, loaded).isEmpty());
+    }
+
     private Path install() throws IOException {
         Path source = Files.writeString(root.resolve("input"), "abc");
         var item = new EnvironmentManifest.Entry(Sha256.hexOfFile(source), 3);

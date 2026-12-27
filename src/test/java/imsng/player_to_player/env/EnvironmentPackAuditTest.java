@@ -10,6 +10,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class EnvironmentPackAuditTest {
     @TempDir Path root;
 
+    @Test void incompatiblePhysicalSideAndHiddenModCannotProvideServerDataPacks() throws Exception {
+        Files.createDirectories(root.resolve("mods"));
+        mod(".old.jar", "hidden");
+        try (var jar = new JarOutputStream(Files.newOutputStream(root.resolve("mods/server_client-ui.jar")))) {
+            jar.putNextEntry(new JarEntry("fabric.mod.json"));
+            jar.write("{\"id\":\"ui\",\"environment\":\"client\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jar.closeEntry();
+        }
+        assertEquals(Set.of("hidden", "ui"), EnvironmentPackAudit.missing(root, Set.of("hidden", "ui"),
+                EnvironmentPathPolicy.create(List.of())));
+    }
+
     @Test void warnsForEnabledPacksWithoutOverridingRoleOrDirectoryPolicy() throws Exception {
         Files.createDirectories(root.resolve("mods"));
         mod("server-a.jar", "example");
