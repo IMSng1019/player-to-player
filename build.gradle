@@ -183,6 +183,28 @@ jar {
 	}
 }
 
+// 可选的本地联测包。只使用本次 remapJar 的确切输出，避免从 build/libs 误取旧版本或源码包。
+// 打包程序位于测试源集，运行时无需 Gradle、JUnit 或其他测试工具。
+def trialArchive = tasks.named('remapJar').flatMap { it.archiveFile }
+def trialNotes = layout.projectDirectory.file("docs/RELEASE-${project.version}.md")
+def trialLicense = layout.projectDirectory.file("LICENSE")
+def trialOutput = layout.buildDirectory.file("distributions/player_to_player-${project.version}-test-kit.zip")
+tasks.register('testKit', JavaExec) {
+	group = 'distribution'
+	description = '打包金织模组、联测说明、相关验证记录和文件校验值'
+	dependsOn tasks.named('testClasses'), tasks.named('remapJar')
+	mustRunAfter tasks.named('check')
+	classpath = files(sourceSets.test.output, sourceSets.main.output)
+	mainClass = 'imsng.player_to_player.tools.TrialKit'
+	inputs.file(trialArchive)
+	inputs.file(trialNotes)
+	inputs.file(trialLicense)
+	inputs.files(fileTree('docs') { include '**/*.md', '**/*.png' })
+	outputs.file(trialOutput)
+	args trialArchive.get().asFile.absolutePath, trialNotes.asFile.absolutePath,
+			trialLicense.asFile.absolutePath, trialOutput.get().asFile.absolutePath
+}
+
 // configure the maven publication
 publishing {
 	publications {
