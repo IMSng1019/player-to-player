@@ -2,6 +2,20 @@
 
 此方案供已获授权的独立测试节点使用。本阶段[已有结果](verification/2026-12-26-v15-local.md)来自单机隔离环境。真实公网、运营商 NAT 和目标整合包的数据需要分开记录。
 
+## 取得联测包
+
+在项目根目录使用 `.\gradlew.bat build testKit`。压缩包位于 `build/distributions/player_to_player-1.2.0-beta.2-test-kit.zip`。在独立目录解压，先阅读 `README.txt` 和 [本版说明](RELEASE-1.2.0-beta.2.md)。将实际 JAR 的 SHA-256 与组织者提供的值核对，在每个参与节点重复此步骤。可用 PowerShell 检查解压后所有文件是否与包内清单一致。
+
+```powershell
+Get-Content -LiteralPath .\SHA256SUMS.txt -Encoding UTF8 | ForEach-Object {
+    $hash, $file = $_ -split '  ', 2
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file -ErrorAction Stop).Hash
+    if ($actual -ne $hash) { throw "校验失败 $file" }
+}
+```
+
+包内校验清单用于发现损坏或混包。请从可信渠道单独核对组织者给出的摘要。自建版本与发行记录不同会在包内注明，仍需按本页重新收集验证数据。
+
 ## 准备
 
 1. 将中心、可选的独立中转、至少两台不同网络的客户端都升级到同一份 v15 JAR。记下 Java、Fabric Loader、Fabric API、模组版本、JAR SHA-256、游戏视距与模拟距离。给每台机器取一个代号。

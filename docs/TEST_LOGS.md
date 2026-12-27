@@ -43,6 +43,8 @@ Select-String -LiteralPath .\logs\latest.log -Pattern 'WARN|ERROR|Exception|time
 - v15 可以直接用发行 JAR 生成[只含汇总数字的联测报告](FIELD_TEST.md#本机生成可分享的指标)。在计算服查看 `worker_init` 里的 `processors` 和 `max_heap_mib`。不要用启动器或渲染端的参数推算实际计算服资源。
 - 严格模式查看 `tick_confirmed` 和 `tick_mode_end`。出现 `tick_commit_failed` 时先核对中心的写入、磁盘与 `tick_rejected`，不能强制解除冻结。副端看 `standby_tick` 和 `shadow_applied`，接管时核对 `shadow_activated`、`shadow_restore` 及最终的 `phase=playable`。不同主端任期的帧序号不能直接相减。
 - 预热是否命中看 `worker_prewarm_hit`。搜索 `event=standby_reuse`，按相同的 `runtime` 查找 `phase=closed` 查看最终累计量。`clock_hits` 包含在 `hits` 内，`payload_bytes` 只统计中心省下的压缩载荷。详情见[备用副本验证](verification/2026-12-26-primary-recovery.md)。
+- 计算端恢复慢时，按同一实例的 `workflow=worker_start` 看 `phase_ms`。到 `snapshot_received` 为取得中心元数据，到 `save_metadata_prepared` 为准备存档元数据，到 `worker_install_begin` 为等候并校验动态文件。`worker_server_ready` 之后还需要重放权限和补齐元数据版本，`metadata_acknowledged` 及 `worker_ready` 才表示这些步骤完成。`worker_cache_reclaimed` 在另一个线程记录清理耗时，不能把它再加到启动时间上。
+- 冻结超时时，在同一计算进程里配对 `freeze_stage` 的 `authority_retired`、`players_saved`、`vanilla_drained`、`vanilla_saved` 和最后的 `freeze.total_ms`。按相邻标记相减，可判断瓶颈是否在交权之后。`retired_pack phase=unload` 的 `columns` 为最后卸载时实际调用地形写入器的次数。参见[分项含义](FIELD_TEST.md#本机生成可分享的指标)及[实测对照](verification/2026-12-27-v15-view6.md)。
 - 合并时用 `checkpoint_reuse` 查看实际复用的预存列。计算服日志里的冻结窗口到尾部确认截止，`freeze.total_ms` 包含旧世界停服。渲染端同一笔 `workflow=merge` 的 `phase=playable` 还包括重新登录。三个时间段互相重叠，不能相加。
 - 封段时查 `wal_compacted` 和整个区块日志目录的大小。发现目录或帧校验失败，先停服并保留整个目录，按[恢复说明](CHUNK_JOURNAL.md)核对备份。
 

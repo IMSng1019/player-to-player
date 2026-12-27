@@ -66,3 +66,11 @@ static CompletableFuture<GlobalData.BatchResult> finish(
 丢失回执时原样重发整批，操作号不能只配上原批次的一部分。重复请求会收到当时的整批回执，后续已提交的修改继续有效。地图键顺序不影响重放。
 
 批量接口保证一起写入，校验器仍按单个文档执行。若某项约束必须同时检查两个数值，例如余额之和，应将它们放在同一份受校验文档中。原版物品发放、外部数据库和文件操作均不在本次事务内。仅能向其他组公开的数据方可写入这些通道。
+
+## 跨进程复测
+
+```powershell
+.\gradlew.bat test --offline -Pp2pSmokeJavaVersion=17 -Pp2pMetadataSmoke --tests "*MetadataProcessSmokeTest.centerAndTwoComputeGroupsConvergeRecoverGapsAndFreezeOnDisconnect"
+```
+
+本机使用独立中心和两个计算服 JVM，先让两组各以修订号 0 提交不同金额。结果是一组 `COMMITTED`、另一组 `CONFLICT`。再由其中一组对余额与发放记录同时提交，各组最终都读到余额 61 和已发放 39。重放同一批次得到 `REPLAYED`，用旧修订号提交另一组值得到 `CONFLICT`。两组的最终值均未被旧写入覆盖。以上保证只覆盖已注册文档。
