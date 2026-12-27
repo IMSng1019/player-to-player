@@ -147,15 +147,9 @@ byte[...]        # 可选二进制附件（文件块、区块数据等），长�
 - 服务端启动时扫描生成 `EnvironmentManifest`（相对路径 → SHA-256 + 大小），
   清单规范化序列后再取 SHA-256 作为**全局环境哈希**。
 - 客户端加入世界时先比对全局哈希，不同则拉取清单做逐文件 diff，只下载差异文件（分块传输）。
-- 环境分发由服务端承担；**中转端环境分发（Phase 2，`ProxyEnvService`）**：中转端按
-  `parentServerAddress` 从上级服务端以**全量视图**（ENV_MANIFEST_REQUEST 不带 target）
-  同步到 `player-to-player/proxy-environment/`，再把 `EnvSyncServerHandlers` 挂到中转
-  控制端口（`RelayCore.setExtraHandlers`）向客户端分发；客户端先 RELAY_REGISTER 过
-  鉴权门再发 ENV_* 请求（`GlobalConfig.envSyncViaRelay` 开启且存在独立中转时优先走
-  中转，失败自动回退直连）。每 `proxyEnvResyncMinutes` 分钟重同步跟进上游更新。
-- **mod 前缀分发**（ModPrefixResolver）：`server-` / `proxy_server-` / `server_client-` / `client-`
-  前缀可叠加、无序；无前缀 = 所有端。主副客户端可随时切换，因此客户端**同时下载**
-  `server_client-` 与 `client-` 两类 mod。
+- 中心在写入快照前按分端计划剔除宿主独享文件，公开并集和角色索引共同决定快照 ID。运行版本按两份清单的启动文件及游戏设置计算。中心在清单首页签署版本、角色和整份清单摘要，客户端验证后才允许下载安装。
+- 中转的 `ProxyEnvService` 从上游获取公开并集，缓存于 `player-to-player/proxy-environment/`。只为上游本轮认可的准入版与候选版提供下载。玩家通过独立 `ENV_PREFLIGHT` 连接请求指定版本的分块，失败时回源。预检不登记游戏身份。
+- `PackPlan` 根据显式规则、文件名前缀和物理端元数据判断适用角色，再核对依赖和文件归属。中心与中转启动工具在 Loader 发现前生成独立模组目录，玩家同时准备计算端和渲染端两份清单。细节见[分端部署指南](ENVIRONMENT_ROLES.md)。
 
 ## 5. 区块注册表（registry 包，服务端）
 

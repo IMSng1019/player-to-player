@@ -47,8 +47,8 @@
 
 1. 使用 Java 17 安装 Fabric 1.20.4 服务端。
 2. 将本模组 JAR 和 Fabric API 放入服务端 `mods/`。
-3. 启动一次服务端，让模组生成 `player-to-player/config.json`。
-4. 确认总配置的 `mode` 为 `server`，检查控制端口和可选中转配置。
+3. 在已安装 Fabric 依赖的服务端根目录执行 `java -jar mods/player_to_player-1.2.0-beta.2.jar check`，核对模组报告和文件预览。命令使用本次带分端工具的发行包，文件改名时相应调整路径。
+4. 混合模组目录使用 `java -jar mods/player_to_player-1.2.0-beta.2.jar launch nogui` 启动。首次在专用服生成的总配置默认使用 `server`。检查控制端口和可选中转配置。已有自定义启动脚本时参照[分端部署指南](docs/ENVIRONMENT_ROLES.md)使用 `prepare`。
 5. 开放 Minecraft 原版端口，以及独立的 P2P 控制端口（默认 TCP `25580`）。如果服务端兼任中转，还需要开放默认 TCP `25581`。
 
 服务端不再承担被接管世界的主要 tick 运算，但仍负责玩家控制面、区块注册表、环境同步、区块写回和跨组消息路由。
@@ -180,6 +180,8 @@
 - `chunkJournalSegmentMiB` 为中心服活动区块日志的封段门槛，默认 64 MiB。设为 0 停止封段。**首次封段后旧版本无法直接打开存档**，升级前请阅读[区块日志分段与恢复](docs/CHUNK_JOURNAL.md)并备份。
 - `nonEnvironmentPaths` 同时限制下发和回传，路径相对于服务端根目录。
 - `environmentDynamicPaths` 指定接管前需获取最新版的自建数据目录。`environmentUploadPaths` 默认仅允许主端回传 `config`，显式授权的自建数据目录也会在接管前刷新。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
+- `environmentSingleWriterPaths` 可限制已授权的进度子树由首个成功写入的组独占至该组主任期结束。默认空列表。
+- 客户端的 `requireSignedEnvironments` 可拒绝首次连接未签名的旧服务器。`environmentPublisherPins` 可预置服主公钥指纹，具体见[发布者身份与换钥](docs/ENVIRONMENT_ROLES.md#发布者身份与换钥)。
 - `envSyncViaRelay` 默认关闭。客户端开启后，登录和在线预取优先从独立中转下载文件，中心提供清单并负责回源。
 - `suspendWorldTick` 控制物理服的世界挂起策略。全局元数据服务启用时仍会阻止与组端重复演算，无人独占接管期间允许原版区块模拟。
 - `disableSpawnChunks`：是否禁用出生点常加载区块，默认开启。
@@ -194,7 +196,7 @@
 - `server.properties`、`ops.json`、`whitelist.json`、封禁列表、`usercache.json`、`eula.txt` 等敏感或仅属于物理服务端的文件；
 - `nonEnvironmentPaths` 中额外指定的路径。
 
-客户端加入世界时先比较清单哈希，再按文件差异和分块传输同步，不会把上述服务端凭据发给客户端。
+中心在复制前剔除宿主独享文件，只向中转同步两份玩家清单的公开并集。客户端先验证中心清单，再按文件差异分块同步。服主仍应主动排除私有配置、备份和外部服务数据，普通文件名和内容规则不能识别所有敏感信息。
 
 ## 数据目录
 
@@ -203,6 +205,11 @@
 ```text
 player-to-player/
   config.json
+  environment-rules.json    # 可选，服主维护的角色和归属规则
+  environment-report.json   # 模组、角色、错误与提醒
+  environment-files.json    # check 生成的路径预览
+  environment-identity.key  # 中心发布密钥，单独安全备份，禁止分享
+  role-mods/                # 启动前生成的角色模组副本
   registry/                 # 各维度区块注册表（默认 JSON）
   chunk-journal/            # 区块权威日志及不可变数据段，必须成套备份
   logs/                     # <玩家名>-latest.log
@@ -236,7 +243,7 @@ player-to-player/
 
 ## Mod 前缀分发
 
-文件名前缀决定 `mods/` 下的文件进入哪份下载清单。前缀区分大小写，可叠加，顺序任意。每位玩家都准备计算和渲染两份清单，成为主端后仍使用同一个渲染客户端。
+文件名前缀区分大小写，可叠加，顺序任意。下表假设 JAR 允许在两个物理端运行，且没有管理员覆盖或排除规则。每位玩家都准备计算和渲染两份清单，成为主端后仍使用同一个渲染客户端。
 
 | 文件名前缀 | 预期用途 | 进入玩家的计算服清单 | 进入玩家的渲染清单 |
 | --- | --- | --- | --- |
@@ -248,7 +255,7 @@ player-to-player/
 
 例如 `server-server_client-client-areas-hint-4.4.5.jar` 会进入两份玩家清单。实际加载还要满足 Fabric 的物理端声明和依赖。计算服依赖的库也必须出现在计算服能使用的环境中。
 
-**前缀不限制中心服和中转服的本地 Fabric 加载，也不提供保密隔离。** 独立中转的上游快照缓存与其运行目录分开。`server-` 不会自动排除配套的 `config/` 文件。上线前请用 `nonEnvironmentPaths` 排除私有文件，按需缩小 `environmentUploadPaths`，并核对[混合模组实测与部署检查表](docs/verification/2026-12-27-environment-roles.md)。
+**将混合目录交给金织启动工具分端。** 直接启动 Fabric 时，Loader 已经选择了模组，金织只能在 `preLaunch` 核对并阻止错误的集合继续打开世界。中心和中转各自维护本地运行目录。角色规划会匹配物理端、强依赖、版本、别名、内嵌库、已识别的数据包与配置归属。未知配置默认保持共享，私有内容请用 `nonEnvironmentPaths` 排除。详见[角色规则和部署步骤](docs/ENVIRONMENT_ROLES.md)。
 
 ## 网络与安全
 

@@ -1,5 +1,7 @@
 # 金织 1.2.0-beta.2 联测说明
 
+> 此版本号下还有后续环境系统开发构建。若使用带 `check` 和 `launch` 的 JAR，请参考[分端部署指南](ENVIRONMENT_ROLES.md)以及[对应构建的摘要与实测](verification/2026-12-27-environment-upgrade.md)。本页原有发行摘要和历史数据保留供旧包核对。
+
 适用于 Minecraft Java 1.20.4、Java 17 和 Fabric。本次联测使用 Fabric Loader 0.19.3 与 Fabric API 0.97.3+1.20.4。控制协议为 **v15**，中心服、中转服和所有玩家端都要换成同一份 JAR。
 
 联测包 `player_to_player-1.2.0-beta.2-test-kit.zip` 包含单个重映射模组、许可证、联测说明、关联文档、截图及 `SHA256SUMS.txt`。请用[包内校验步骤](FIELD_TEST.md#取得联测包)核对解压内容。
