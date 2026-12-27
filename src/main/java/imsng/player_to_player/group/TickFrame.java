@@ -16,6 +16,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Function;
 
 /**
@@ -132,31 +136,76 @@ public final class TickFrame {
 
         public Prepared prepare(long tick, Map<UUID, byte[]> players, Map<ChunkKey, CompoundTag> active,
                                 boolean full) throws IOException {
-            return prepareColumns(tick, players, active, full, CheckpointNbt.Measured::new);
+            return assemble(tick, players, ordered(active, CheckpointNbt.Measured::new), full, null);
         }
 
         Prepared prepareMeasured(long tick, Map<UUID, byte[]> players, Map<ChunkKey, CheckpointNbt.Measured> active,
                                  boolean full) throws IOException {
-            return prepareColumns(tick, players, active, full, Function.identity());
+            return assemble(tick, players, ordered(active, Function.identity()), full, null);
         }
 
-        private <T> Prepared prepareColumns(long tick, Map<UUID, byte[]> players, Map<ChunkKey, T> active,
-                                            boolean full, Function<T, CheckpointNbt.Measured> measure) throws IOException {
+        private record Capture(ChunkKey key, CheckpointNbt.Measured snapshot) {
+            String digest() { return snapshot.base(key); }
+        }
+
+        private static <T> List<Capture> ordered(Map<ChunkKey, T> active,
+                                                  Function<T, CheckpointNbt.Measured> measure) throws IOException {
             if (active.size() > MAX_COLUMNS) throw new IOException("时间帧的完整区块超过数量上限");
+            // 保持线上按完整键字符串排列的顺序，每列只生成一次排序键。校验不交给并行任务。
+            var sorted = new TreeMap<String, Capture>();
+            for (var entry : active.entrySet()) {
+                ChunkKey key = entry.getKey();
+                var tag = measure.apply(entry.getValue());
+                requireColumn(key, tag.tag());
+                if (sorted.put(key.asString(), new Capture(key, tag)) != null)
+                    throw new IOException("时间帧区块的序列化坐标重复");
+            }
+            return new ArrayList<>(sorted.values());
+        }
+
+        /**
+         * 从计算池发起。只分摊已脱离世界的 NBT 比对，每份标签由一个任务只读处理。
+         * 至少 80 列才分配一份工作，每帧最多四份。单核、双核和小帧在当前编码线程完成。
+         * 没有池内同步等待。即使任务派发被拒绝，也先收拢已经派发的部分，再报告整帧失败。
+         */
+        CompletableFuture<Prepared> prepareConcurrent(long tick, Map<UUID, byte[]> players,
+                Map<ChunkKey, CheckpointNbt.Measured> active, boolean full, Executor executor, int processors)
+                throws IOException {
+            int lanes = Math.min(4, Math.min(processors - 1, active.size() / 80));
+            if (lanes < 2) return CompletableFuture.completedFuture(prepareMeasured(tick, players, active, full));
+            var columns = ordered(active, Function.identity());
+            String[] digests = new String[columns.size()];
+            var tasks = new ArrayList<CompletableFuture<Void>>(lanes);
+            for (int lane = 0; lane < lanes; lane++) {
+                int first = lane;
+                try {
+                    tasks.add(CompletableFuture.runAsync(() -> {
+                        // 交错分派，避免生成密集区和大量空列分别集中到两个任务。
+                        for (int i = first; i < columns.size(); i += lanes) digests[i] = columns.get(i).digest();
+                    }, executor));
+                } catch (RejectedExecutionException rejected) {
+                    tasks.add(CompletableFuture.failedFuture(rejected));
+                    break;
+                }
+            }
+            return CompletableFuture.allOf(tasks.toArray(CompletableFuture<?>[]::new)).thenApply(ignored -> {
+                try { return assemble(tick, players, columns, full, digests); }
+                catch (IOException ex) { throw new CompletionException(ex); }
+            });
+        }
+
+        /** 不论后台任务的完成顺序如何，比较上一帧、全量压缩、检查字节上限及组帧只有一条路径。 */
+        private Prepared assemble(long tick, Map<UUID, byte[]> players, List<Capture> columns,
+                                  boolean full, String[] digests) throws IOException {
             var next = new HashMap<ChunkKey, String>();
-            var changes = new ArrayList<Column>();
+            var changes = new ArrayList<Column>(columns.size());
             boolean baseline = full || sequence == 0;
             long bytes = 0;
-            // 保持线上按完整键字符串排列的顺序，每列只生成一次排序键。
-            var sorted = new TreeMap<String, ChunkKey>();
-            for (var key : active.keySet()) {
-                if (sorted.put(key.asString(), key) != null) throw new IOException("时间帧区块的序列化坐标重复");
-            }
-            for (var key : sorted.values()) {
-                var snapshot = measure.apply(active.get(key));
-                CompoundTag tag = snapshot.tag();
-                requireColumn(key, tag);
-                String value = snapshot.base(key);
+            for (int i = 0; i < columns.size(); i++) {
+                var column = columns.get(i);
+                ChunkKey key = column.key();
+                CompoundTag tag = column.snapshot().tag();
+                String value = digests == null ? column.digest() : digests[i];
                 if (value != null) next.put(key, value);
                 if (!baseline && value != null && value.equals(bases.get(key))) {
                     changes.add(new Column(key, null, tag.getLong("LastUpdate"), tag.getLong("InhabitedTime")));

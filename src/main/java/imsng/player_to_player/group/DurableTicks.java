@@ -216,20 +216,25 @@ public final class DurableTicks {
                 Map<UUID, byte[]> members = new HashMap<>();
                 for (var member : state.players.entrySet())
                     members.put(member.getKey(), PlayerStateNbt.encode(member.getValue()));
-                return encoder.prepareMeasured(state.tick, members, state.columns, baseline);
+                return encoder.prepareConcurrent(state.tick, members, state.columns, baseline,
+                        ThreadPools.compute(), Runtime.getRuntime().availableProcessors());
             } catch (IOException ex) { throw new CompletionException(ex); }
-        }, ThreadPools.compute()).thenCompose(pending -> transmit(pending, 0).thenAccept(receipt -> {
-            if (!current()) throw new IllegalStateException("确认到达前计算实例已失效");
-            encoder.confirm(pending, receipt.digest());
-            var claims = GroupRuntime.claims();
-            if (claims != null) state.columns.keySet().forEach(claims::markServerDataKnown);
-            forceBaseline = receipt.forceBaseline();
-            if (pending.frame().baseline() || encoder.sequence() % 100 == 0) {
-                LOGGER.info("[P2P-DIAG] event=tick_confirmed group={} sequence={} epoch={} players={} chunks={} baseline={} bytes={} elapsed_ms={}",
-                        owner, encoder.sequence(), receipt.epoch(), state.players.size(), state.columns.size(),
-                        pending.frame().baseline(), pending.byteCount(), (System.nanoTime() - start) / 1_000_000);
-            }
-        })).exceptionallyCompose(error -> {
+        }, ThreadPools.compute()).thenCompose(work -> work).thenCompose(pending -> {
+            // 摘要计算期间可能已经退出。发送前重查本代连接，不能让迟到的工作跨代发布。
+            if (!current()) return CompletableFuture.failedFuture(new IOException("计算实例已失效"));
+            return transmit(pending, 0).thenAccept(receipt -> {
+                if (!current()) throw new IllegalStateException("确认到达前计算实例已失效");
+                encoder.confirm(pending, receipt.digest());
+                var claims = GroupRuntime.claims();
+                if (claims != null) state.columns.keySet().forEach(claims::markServerDataKnown);
+                forceBaseline = receipt.forceBaseline();
+                if (pending.frame().baseline() || encoder.sequence() % 100 == 0) {
+                    LOGGER.info("[P2P-DIAG] event=tick_confirmed group={} sequence={} epoch={} players={} chunks={} baseline={} bytes={} elapsed_ms={}",
+                            owner, encoder.sequence(), receipt.epoch(), state.players.size(), state.columns.size(),
+                            pending.frame().baseline(), pending.byteCount(), (System.nanoTime() - start) / 1_000_000);
+                }
+            });
+        }).exceptionallyCompose(error -> {
             Throwable cause = root(error);
             if (!baseline && cause instanceof TickTransport.Rebase && current()) return send(state, true);
             return CompletableFuture.failedFuture(cause);

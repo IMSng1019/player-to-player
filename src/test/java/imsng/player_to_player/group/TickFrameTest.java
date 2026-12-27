@@ -34,6 +34,70 @@ class TickFrameTest {
         return tag;
     }
 
+    private Map<ChunkKey, CheckpointNbt.Measured> manyColumns(long stamp, int changed) {
+        var active = new java.util.LinkedHashMap<ChunkKey, CheckpointNbt.Measured>();
+        for (int x = 319; x >= 0; x--) {
+            var key = new ChunkKey((x & 1) == 0 ? k.dimension() : remote.dimension(), x, k.z());
+            var tag = column(stamp, x == changed ? 37 : 7);
+            tag.putInt("xPos", x);
+            active.put(key, new CheckpointNbt.Measured(tag));
+        }
+        return active;
+    }
+
+    @Test void concurrentDigestsKeepWireOrderingAndOnlyUseTheLastConfirmedBase() throws Exception {
+        var active = manyColumns(20, -1);
+        var expected = encoder.prepareMeasured(1, players, active, true);
+        var pending = new java.util.ArrayDeque<Runnable>();
+        var work = encoder.prepareConcurrent(1, players, active, false, pending::add, 32);
+        assertEquals(4, pending.size(), "大型帧不能按列创建数百个任务");
+        while (!pending.isEmpty()) {
+            assertFalse(work.isDone());
+            pending.removeLast().run();
+        }
+        var frame = work.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(0, encoder.sequence());
+        for (int i = 0; i < 320; i++) {
+            var right = frame.frame().columns().get(i);
+            var left = expected.frame().columns().get(i);
+            assertEquals(left.key(), right.key());
+            assertArrayEquals(left.full(), right.full());
+        }
+        encoder.confirm(frame, frame.digest());
+        var next = manyColumns(21, 23);
+        var delta = encoder.prepareConcurrent(2, players, next, false, pending::add, 3);
+        assertEquals(2, pending.size(), "给游戏主线程保留一个逻辑处理器");
+        while (!pending.isEmpty()) pending.removeFirst().run();
+        var result = delta.get().frame();
+        assertEquals(frame.digest(), result.previous());
+        assertEquals(319, result.columns().stream().filter(TickFrame.Column::clockOnly).count());
+        assertEquals(23, result.columns().stream().filter(c -> !c.clockOnly()).findFirst().orElseThrow().key().x());
+        assertEquals(1, encoder.sequence());
+        var fallback = encoder.prepareConcurrent(2, players, next, true, pending::add, 1).get();
+        assertTrue(pending.isEmpty());
+        assertTrue(fallback.frame().baseline());
+        assertTrue(fallback.frame().columns().stream().noneMatch(TickFrame.Column::clockOnly));
+    }
+
+    @Test void rejectedWorkDrainsSubmittedSlicesAndCannotPublishAPartialFrame() throws Exception {
+        var pending = new java.util.ArrayDeque<Runnable>();
+        var active = manyColumns(5, -1);
+        var frame = encoder.prepareConcurrent(1, players, active, false, task -> {
+            if (pending.size() >= 2) throw new java.util.concurrent.RejectedExecutionException("计算池已关闭");
+            pending.add(task);
+        }, 8);
+        assertFalse(frame.isDone());
+        assertEquals(2, pending.size());
+        while (!pending.isEmpty()) pending.removeFirst().run();
+        var failure = assertThrows(java.util.concurrent.ExecutionException.class, frame::get);
+        assertInstanceOf(java.util.concurrent.RejectedExecutionException.class, failure.getCause());
+        assertEquals(0, encoder.sequence());
+        var tiny = encoder.prepareConcurrent(1, players, Map.of(k, new CheckpointNbt.Measured(column(5, 7))),
+                false, pending::add, 8).get();
+        assertTrue(pending.isEmpty());
+        assertTrue(tiny.frame().baseline());
+    }
+
     @Test void measuredColumnsRetainLimitsAndNeverWalkTheSameSnapshotAgain() throws Exception {
         class Counted extends CompoundTag {
             int reads;
