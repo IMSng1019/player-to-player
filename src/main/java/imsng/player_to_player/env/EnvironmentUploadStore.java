@@ -27,6 +27,39 @@ public final class EnvironmentUploadStore {
             "mcfunction", "zip", "vbs", "wsf", "lnk");
     private EnvironmentUploadStore() { }
 
+    /**
+     * 原版保存是直接写 gzip 到目标。即使两次扫描都读到相同的断尾内容，也不能把它当成稳定版本。
+     * 对自定义非 gzip 文件保留原有处理；完整性验证流式读到 CRC，解压上限独立于协议帧大小。
+     */
+    public static boolean completeCompressed(String path, byte[] data) {
+        if (data == null || !path.toLowerCase(Locale.ROOT).endsWith(".dat")
+                || data.length < 2 || data[0] != 0x1f || data[1] != (byte) 0x8b) return true;
+        try (var gzip = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(data))) {
+            byte[] buffer = new byte[16384];
+            long total = 0;
+            int read;
+            while ((read = gzip.read(buffer)) != -1) {
+                total += read;
+                if (total > 128L << 20) return false;
+            }
+            return true;
+        } catch (IOException incomplete) {
+            return false;
+        }
+    }
+
+    /** 已经应用的权威副本可能由非写入组再次保存。只检查现有字节，不调用任何写入操作。 */
+    public static boolean sameContent(Path root, String path, byte[] bytes) {
+        try {
+            Path target = EnvironmentContentReuse.resolveDestination(root, path);
+            if (bytes == null) return Files.notExists(target, LinkOption.NOFOLLOW_LINKS);
+            return Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.size(target) == bytes.length
+                    && Sha256.hexOfFile(target).equals(Sha256.hex(bytes));
+        } catch (IOException | RuntimeException invalid) {
+            return false;
+        }
+    }
+
     public static synchronized String apply(Path root, List<String> allowedPaths, String path,
                                              String baseSha256, byte[] replacement) throws IOException {
         if (!allowed(path, allowedPaths) || EnvironmentSecrets.rejected(path, replacement) || baseSha256 == null

@@ -8,9 +8,23 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EnvironmentPathPolicyTest {
+    @Test void dimensionSavedDataIsVisibleWithoutPublishingTheRestOfTheDimension() throws Exception {
+        var excluded = new java.util.ArrayList<>(EnvironmentPathPolicy.worldMetadataExclusions("saves/abc"));
+        excluded.add("saves/abc/DIM-1/data/private.dat");
+        var policy = EnvironmentPathPolicy.create(excluded);
+        for (var key : java.util.List.of("DIM-1/data/mod.dat", "DIM1/data/quests.dat",
+                "dimensions/test/moon/orbit/data/mod.dat")) {
+            assertTrue(policy.includes("saves/abc/" + key), key);
+        }
+        for (var key : java.util.List.of("DIM-1/data/private.dat", "DIM-1/region/r.0.0.mca", "DIM1/level.dat",
+                "DIM1/data/chunks.dat", "dimensions/test/moon/entities/e.mca", "dimensions/test/moon/secret",
+                "dimensions/test/moon/region/data/extra.dat", "dimensions/test/moon/data/backup.sqlite"))
+            assertFalse(policy.includes("saves/abc/" + key), key);
+    }
     @Test void customUniverseRegionAndDeploymentArtifactsNeverBecomeOrdinaryEnvironmentFiles() {
         var policy = EnvironmentPathPolicy.create(EnvironmentPathPolicy.worldMetadataExclusions("maps/alternate"));
-        for (String key : java.util.List.of("maps/alternate/region/file.mca", "maps/alternate/DIM1/data/data.dat",
+        assertTrue(policy.includes("maps/alternate/DIM1/data/data.dat"));
+        for (String key : java.util.List.of("maps/alternate/region/file.mca", "maps/alternate/DIM1/data/raids_end.dat",
                 "maps/alternate/poi/poi.mca", "start.bat", "launch.ps1", "server.sh", "user_jvm_args.txt",
                 "backup-2026.zip","world-backup.7z")) assertFalse(policy.includes(key), key);
         assertTrue(policy.includes("scripts/file.sh"));

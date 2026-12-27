@@ -36,6 +36,135 @@ class EnvironmentUpdateServerTest implements ControlConnection {
     private boolean omitExclusions;
     private boolean simulateBusyFile;
 
+    @Test void largeExplicitWorldDataUsesBoundedFramesAndSurvivesARepeatedFragment() throws Exception {
+        updates.close();
+        String path = "world/data/big.dat";
+        config.environmentUploadPaths = List.of(path, "config");
+        config.environmentUploadMaxBytes = 12 * 1024 * 1024;
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        var runtime = Files.createDirectories(root.resolve("player-to-player/big-worker"));
+        var save = Files.createDirectories(root.resolve("player-to-player/big-save"));
+        Path local = Files.createDirectories(save.resolve("data")).resolve("big.dat");
+        byte[] data = new byte[EnvironmentUploadBatch.MAX_BYTES + 8193];
+        new Random(4729).nextBytes(data);
+        Files.write(local, data);
+        var warnings = new ArrayList<String>();
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", warnings::add);
+        dropFirstAck = true;
+        UUID worker = UUID.randomUUID();
+        uploads.flushDocuments(this, worker, runtime, save, () -> true, () -> true);
+        assertEquals(List.of(), warnings);
+        assertArrayEquals(data, Files.readAllBytes(root.resolve(path)));
+        assertTrue(sent.size() >= 3, "超出一帧，应至少发送两帧并重放丢失回执的片段");
+        sent.clear();
+        uploads.flushDocuments(this, worker, runtime, save, () -> true, () -> true);
+        assertTrue(sent.isEmpty(), "收到完整确认后不能回传第二遍");
+        Files.writeString(root.resolve(path), "operator-version");
+        data[0]++;
+        Files.write(local, data);
+        assertThrows(java.io.IOException.class,
+                () -> uploads.flushDocuments(this, worker, runtime, save, () -> true, () -> true));
+        assertEquals("operator-version", Files.readString(root.resolve(path)));
+        assertArrayEquals(data, Files.readAllBytes(runtime.resolveSibling("environment-conflicts/files/" + path)));
+    }
+
+    @Test void fileFragmentsAreScopedToOneWriterTermAndVerifiedBeforePublish() throws Exception {
+        updates.close();
+        String path = "world/data/progress.dat";
+        config.environmentUploadPaths = List.of(path, "config");
+        config.environmentUploadMaxBytes = 12 << 20;
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        String digest = Sha256.hex("not-the-full-payload");
+        assertEquals("forbidden", part("config/unrelated.json", 0, digest));
+        assertEquals("partial", part(path, 0, digest));
+        assertFalse(Files.exists(root.resolve(path)));
+        groups.removeClient(id);
+        groups.createGroup(id);
+        assertEquals("failed", part(path, 1, digest));
+        for (int i = 0; i < 8; i++) assertEquals("partial", part(path, i, digest));
+        assertEquals("forbidden", part(path, 8, digest));
+        assertFalse(Files.exists(root.resolve(path)), "截断、换代和错误摘要均不可见");
+    }
+
+    private String part(String path, int index, String digest) throws Exception {
+        var json = new JsonObject();
+        json.addProperty("action", "document_part");
+        json.addProperty("path", path);
+        json.addProperty("baseSha256", "");
+        json.addProperty("documentHash", digest);
+        json.addProperty("offset", index * EnvironmentUploadBatch.PART_BYTES);
+        json.addProperty("totalLength", EnvironmentUploadBatch.MAX_BYTES + 1);
+        var bytes = new byte[index == 8 ? 1 : EnvironmentUploadBatch.PART_BYTES];
+        return request(ControlMessage.of(MessageType.ENV_UPLOAD, json, bytes)).get()
+                .json().get("status").getAsString();
+    }
+
+    @Test void transferRefusesOversizeOrUnconfirmedDataAndDoesNotModifyConfig() throws Exception {
+        updates.close();
+        config.environmentUploadPaths = List.of("world/data", "config");
+        config.environmentUploadMaxBytes = 4;
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        var game = Files.createDirectories(root.resolve("player-to-player/check-worker"));
+        var save = Files.createDirectories(root.resolve("player-to-player/check-save"));
+        Files.writeString(Files.createDirectories(game.resolve("config")).resolve("local.txt"), "cfg");
+        var local = Files.writeString(Files.createDirectories(save.resolve("data")).resolve("tiny.dat"), "larger");
+        var warnings = new ArrayList<String>();
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", warnings::add);
+        UUID worker = UUID.randomUUID();
+        assertThrows(java.io.IOException.class,
+                () -> uploads.flushDocuments(this, worker, game, save, () -> true, () -> true));
+        assertFalse(Files.exists(root.resolve("world/data/tiny.dat")));
+        assertFalse(Files.exists(root.resolve("config/local.txt")));
+        Files.writeString(local, "good");
+        uploads.flushDocuments(this, worker, game, save, () -> true, () -> true);
+        assertEquals("good", Files.readString(root.resolve("world/data/tiny.dat")));
+        assertFalse(Files.exists(root.resolve("config/local.txt")));
+    }
+
+    @Test void originalServerDoesNotAcceptUnnegotiatedDocumentMessages() throws Exception {
+        assertFalse(new GlobalConfig().sharedWorldDocuments);
+        var header = new JsonObject();
+        header.addProperty("action", "shared_documents");
+        header.addProperty("path", "config/example.json");
+        header.addProperty("baseSha256", "");
+        var response = request(ControlMessage.of(MessageType.ENV_UPLOAD, header, new byte[]{1})).get();
+        assertEquals("forbidden", response.json().get("status").getAsString());
+        assertFalse(Files.exists(root.resolve("config/example.json")));
+    }
+
+    @Test void continuouslyChangingCompletedSavedDataMakesProgressButPartialWritesDoNot() throws Exception {
+        updates.close();
+        String path = "world/data/machine.dat";
+        config.environmentUploadPaths.add(path);
+        updates = EnvironmentUpdateServer.register(routes::put, snapshots, root, groups, config, "world");
+        var runtime = Files.createDirectories(root.resolve("player-to-player/worker"));
+        var save = Files.createDirectories(root.resolve("player-to-player/save"));
+        var file = Files.createDirectories(save.resolve("data")).resolve("machine.dat");
+        var uploads = new EnvironmentUploads(new EnvironmentManifest(Map.of()), "world", Assertions::fail);
+        var generation = UUID.randomUUID();
+        for (int i = 1; i <= 8; i++) {
+            var tag = new net.minecraft.nbt.CompoundTag();
+            tag.putInt("v", i);
+            net.minecraft.nbt.NbtIo.writeCompressed(tag, file);
+            uploads.poll(this, generation, runtime, save, () -> true, () -> true);
+        }
+        assertTrue(Files.exists(root.resolve(path)));
+        var before = Files.readAllBytes(root.resolve(path));
+        assertTrue(net.minecraft.nbt.NbtIo.readCompressed(root.resolve(path),
+                net.minecraft.nbt.NbtAccounter.create(1024)).getInt("v") >= 6);
+        for (int i = 1; i <= 8; i++) {
+            Files.write(file, Arrays.copyOf(before, before.length - i));
+            uploads.poll(this, generation, runtime, save, () -> true, () -> true);
+        }
+        // 文件系统上的半份 gzip 如果长期不再变化，两次相同轮询也不能覆盖此前的有效文档。
+        uploads.poll(this, generation, runtime, save, () -> true, () -> true);
+        uploads.poll(this, generation, runtime, save, () -> true, () -> true);
+        assertArrayEquals(before, Files.readAllBytes(root.resolve(path)));
+        assertThrows(java.io.IOException.class,
+                () -> uploads.flushDocuments(this, generation, runtime, save, () -> true, () -> true));
+        assertArrayEquals(before, Files.readAllBytes(root.resolve(path)));
+    }
+
     @BeforeEach void connect() throws Exception {
         config.nonEnvironmentPaths.add("./config/local/");
         Files.createDirectories(root.resolve("config/local"));

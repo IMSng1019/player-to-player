@@ -163,10 +163,65 @@ class MetadataProcessSmokeTest {
     }
 
     private void runTwoGroups(boolean testBoundary) throws Exception {
+        runTwoGroups(testBoundary, false);
+    }
+
+    /** 使用真实世界、原版保存器和独立的 Fabric 附件，不在测试进程里伪造缓存。 */
+    @Test void authorizedSavedDataSurvivesConcurrentGroupsCenterSaveAndColdTakeover() throws Exception {
+        runTwoGroups(false, true);
+    }
+
+    /** 单独开启实时共享以核对地图号段、计分板和命令存储，同时保留默认关闭的兼容性用例。 */
+    private boolean sharedDocuments;
+    @Test void sharedSavedDataSurvivesConcurrentGroupsCenterSaveAndColdTakeover() throws Exception {
+        sharedDocuments = true;
+        runTwoGroups(false, true);
+        verifyDocumentsAfterRestart();
+    }
+
+    @Test void sharedDocumentsAlsoAllowFrozenBoundaryHandoff() throws Exception {
+        sharedDocuments = true;
+        runTwoGroups(true, false);
+    }
+
+    private void verifyDocumentsAfterRestart() throws Exception {
+        Path center = root.resolve("center");
+        Path world = center.resolve("world");
+        int reserved = saved(world, "data/idcounts.dat").getInt("map");
+        assertEquals(21, saved(world, "data/data.dat").getInt("progress"));
+        assertEquals(77, saved(world, "data/last_minute.dat").getInt("progress"));
+        Files.move(center.resolve("metadata-smoke-status.json"), root.resolve("before-restart.json"));
+        Files.move(center.resolve("console.log"), root.resolve("before-restart.log"));
+        Process restarted = launchCenter(center);
+        try {
+            waitUntil("中心重启后再次接管原存档", Duration.ofSeconds(120), () -> {
+                if (!restarted.isAlive()) throw new IllegalStateException("中心重启失败");
+                return observed(center, "controlPort") > 0;
+            });
+            int port = boundControlPort(center);
+            try (var node = new WorkerNode("restored", port, preflight(port), root.resolve("metadata-observer.jar"))) {
+                node.start(true);
+                waitUntil("重启后重建原版命名空间和计分项", Duration.ofSeconds(10),
+                        () -> observed(node.working, "score") == 77 && observed(node.working, "storage") == 31
+                                && observed(node.working, "data") == 21 && observed(node.working, "side") == 1);
+                assertEquals(2688, queryMap(node.working, 0));
+                perform(node.working, 1042);
+                assertTrue(observed(node.working, "mapId") > reserved, "不能重新分配停服前已经下发的号段");
+            }
+        } finally {
+            try {
+                restarted.getOutputStream().write("stop\n".getBytes(StandardCharsets.UTF_8));
+                restarted.getOutputStream().flush();
+            } catch (IOException ignored) { }
+            stopProcess(restarted);
+        }
+    }
+
+    private void runTwoGroups(boolean testBoundary, boolean documents) throws Exception {
         Files.createDirectories(root);
         development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
                 RuntimeLaunchCommand.DevelopmentSpec.class);
-        Path fixture = createObserverFixture();
+        Path fixture = createObserverFixture(documents);
         Path centerRoot = root.resolve("center");
         Files.createDirectories(centerRoot.resolve("mods"));
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
@@ -182,6 +237,22 @@ class MetadataProcessSmokeTest {
         config.nonEnvironmentPaths.add("metadata-smoke-status.tmp");
         config.nonEnvironmentPaths.add("console.log");
         config.nonEnvironmentPaths.add("metadata-split-probe");
+        config.sharedWorldDocuments = sharedDocuments;
+        if (documents) {
+            config.nonEnvironmentPaths.add("audit.request");
+            config.environmentUploadPaths = List.of("world/data/data.dat", "world/data/fabric_attachments.dat",
+                    "world/data/last_minute.dat", "world/data/remote_counter.dat",
+                    "world/DIM-1/data", "world/data/map_widgets.dat");
+            config.environmentSingleWriterPaths = List.of("world/data", "world/DIM-1/data");
+            // 只由计算服安装的模组，中心世界上只有落盘内容，没有任何对应的 Java 对象。
+            var file = new CompoundTag();
+            file.putInt("DataVersion", 3700);
+            var original = new CompoundTag();
+            original.putInt("progress", 10);
+            original.putInt("side", 0);
+            file.put("data", original);
+            NbtIo.writeCompressed(file, Files.createDirectories(centerRoot.resolve("world/data")).resolve("remote_counter.dat"));
+        }
         config.save(centerRoot.resolve("player-to-player/config.json"));
 
         Process center = launchCenter(centerRoot);
@@ -203,11 +274,15 @@ class MetadataProcessSmokeTest {
             location.putUUID("UUID", second.id);
             var playerFiles = Files.createDirectories(centerRoot.resolve("world/playerdata"));
             net.minecraft.nbt.NbtIo.writeCompressed(location, playerFiles.resolve(second.id + ".dat"));
-            first.start();
-            second.start();
+            first.start(documents || sharedDocuments);
+            second.start(documents || sharedDocuments);
             WorkerNode a = first, b = second;
             assertNotEquals(a.id, b.id);
             a.sync(); b.sync();
+            if (documents) {
+                verifySharedDocuments(a, b, centerRoot, controlPort, fixture, playerFiles);
+                return;
+            }
             if (testBoundary) {
                 verifyBoundaryTransfer(a, b);
                 return;
@@ -380,7 +455,7 @@ class MetadataProcessSmokeTest {
         } catch (Throwable failure) {
             report.addProperty("result", "failed"); report.addProperty("failure", failure.toString());
             Files.writeString(root.resolve("result.json"), report.toString(), StandardCharsets.UTF_8);
-            throw new AssertionError("三进程元数据冒烟失败，日志目录: " + root + "\n中心尾日志:\n"
+            throw new AssertionError("多进程元数据冒烟失败，日志目录: " + root + "\n中心尾日志:\n"
                     + tail(centerRoot.resolve("console.log")), failure);
         } finally {
             if (first != null) first.close();
@@ -392,7 +467,136 @@ class MetadataProcessSmokeTest {
         verifyRecoveryAfterStop(centerRoot);
     }
 
-    /** 从真实停服产生的档案验证离线修改，并复现同实例旧备份配上新日志的冲突。 */
+    /** 观测文件由各进程主线程原子替换。读取失败时等待下一次采样，不能把缺席当成真实的零。 */
+    private static int observed(Path directory, String name) {
+        try {
+            var status = JsonUtil.readFile(directory.resolve("metadata-smoke-status.json"), JsonObject.class);
+            return JsonUtil.getInt(status, name, -999);
+        } catch (Exception transientWrite) {
+            return -999;
+        }
+    }
+
+    private static void perform(Path directory, int action) throws Exception {
+        int sequence = observed(directory, "seq");
+        assertTrue(sequence >= 0);
+        Files.move(Files.writeString(directory.resolve("audit.tmp"), Integer.toString(action)),
+                directory.resolve("audit.request"), StandardCopyOption.ATOMIC_MOVE);
+        waitUntil("等待服务端主线程完成测试操作 " + action, Duration.ofSeconds(20),
+                () -> observed(directory, "seq") > sequence);
+    }
+
+    private static CompoundTag saved(Path world, String path) throws IOException {
+        return NbtIo.readCompressed(world.resolve(path), net.minecraft.nbt.NbtAccounter.create(1 << 20))
+                .getCompound("data");
+    }
+
+    private void verifySharedDocuments(WorkerNode a, WorkerNode b, Path center, int port,
+                                       Path fixture, Path players) throws Exception {
+        Path world = center.resolve("world");
+        waitUntil("两组主世界和下界均已读取初始值", Duration.ofSeconds(15),
+                () -> observed(a.working, "data") == 10 && observed(b.working, "nether") == 110);
+        perform(a.working, 21);
+        Path save = a.folder.resolve("data/world");
+        var warnings = new ArrayList<String>();
+        var uploads = new imsng.player_to_player.env.EnvironmentUploads(
+                EnvironmentScanner.scan(a.env, List.of()), "world", warnings::add);
+        UUID instance = UUID.randomUUID();
+        for (int i = 0; i < 2; i++) uploads.poll(a.remote, instance, a.working, save, () -> true, () -> true);
+        assertEquals(List.of(), warnings);
+        assertEquals(21, saved(world, "data/data.dat").getInt("progress"));
+        assertEquals(121, saved(world, "DIM-1/data/data.dat").getInt("progress"));
+        assertEquals(21, saved(world, "data/remote_counter.dat").getInt("progress"));
+        perform(center, 0);
+        assertEquals(21, saved(world, "data/fabric_attachments.dat")
+                .getCompound("fabric:attachments").getInt("audit:value"), "中心全量保存覆盖了已确认的持久附件");
+        perform(center, -1);
+        assertEquals(21, saved(world, "data/data.dat").getInt("progress"), "中心旧对象覆盖了已提交的进度");
+        assertEquals(1, saved(world, "data/data.dat").getInt("side"));
+        assertEquals(21, observed(center, "data"));
+        assertEquals(21, observed(center, "fabric"));
+        if (sharedDocuments) {
+            waitUntil("运行中的另一组已应用文档、计分板和命令存储", Duration.ofSeconds(20),
+                    () -> observed(b.working, "data") == 21 && observed(b.working, "nether") == 121
+                            && observed(a.working, "side") == 1 && observed(b.working, "side") == 1
+                            && observed(b.working, "remoteCounter") == 21
+                            && observed(b.working, "fabric") == 21 && observed(b.working, "score") == 21
+                            && observed(b.working, "storage") == 21);
+            // 同一份已确认的持久附件会被原版再次保存。镜像跟随者的相同字节不应抢写或报冲突。
+            perform(b.working, 0);
+            var followerNotices = new ArrayList<String>();
+            var follower = new imsng.player_to_player.env.EnvironmentUploads(
+                    EnvironmentScanner.scan(b.env, List.of()), "world", followerNotices::add);
+            follower.flush(b.remote, UUID.randomUUID(), b.working, b.folder.resolve("data/world"), null, () -> true);
+            assertEquals(List.of(), followerNotices, "跟随者原样保存的权威副本不能制造冲突");
+            int firstMap = observed(a.working, "mapId");
+            perform(b.working, 1031);
+            int secondMap = observed(b.working, "mapId");
+            assertTrue(firstMap >= 0 && secondMap >= 0);
+            assertNotEquals(firstMap, secondMap, "两个组不能分到同一个地图编号");
+            waitUntil("跨组地图写回、相同计分项和命令存储顺序更新", Duration.ofSeconds(20),
+                    () -> Files.isRegularFile(world.resolve("data/map_" + firstMap + ".dat"))
+                            && Files.isRegularFile(world.resolve("data/map_" + secondMap + ".dat"))
+                            && observed(a.working, "score") == 31 && observed(a.working, "storage") == 31);
+            assertEquals(2688, saved(world, "data/map_" + firstMap + ".dat").getInt("xCenter"));
+            assertEquals(3968, saved(world, "data/map_" + secondMap + ".dat").getInt("xCenter"));
+            assertTrue(saved(world, "data/idcounts.dat").getInt("map") >= secondMap);
+            // 两端读取对侧创作的地图，同号检测不足以证明图像已经可用。
+            assertEquals(2688, queryMap(b.working, firstMap));
+            assertEquals(3968, queryMap(a.working, secondMap));
+        } else {
+            // 第二个计算组用同一初始值做不同修改。旧基线只允许产生冲突副本，不能抹掉中心结果。
+            perform(b.working, 31);
+            var otherWarnings = new ArrayList<String>();
+            var otherUploads = new imsng.player_to_player.env.EnvironmentUploads(
+                    EnvironmentScanner.scan(b.env, List.of()), "world", otherWarnings::add);
+            var otherInstance = UUID.randomUUID();
+            otherUploads.flush(b.remote, otherInstance, b.working, b.folder.resolve("data/world"), null, () -> true);
+            assertFalse(otherWarnings.isEmpty(), "不同组写同一文档必须得到冲突通知");
+            assertEquals(31, saved(b.working.resolveSibling("environment-conflicts/files/world"),
+                    "data/data.dat").getInt("progress"));
+            assertEquals(21, saved(world, "data/data.dat").getInt("progress"));
+        }
+        try (var c = new WorkerNode("cold", port, preflight(port), fixture)) {
+            var pos = net.minecraft.nbt.TagParser.parseTag(
+                    "{Dimension:\"minecraft:overworld\",Pos:[-8192.5d,74.0d,-8192.5d]}");
+            pos.putUUID("UUID", c.id);
+            NbtIo.writeCompressed(pos, players.resolve(c.id + ".dat"));
+            c.start(true);
+            waitUntil("冷启动组读取中心最终进度", Duration.ofSeconds(15),
+                    () -> observed(c.working, "data") == 21 && observed(c.working, "side") == 1
+                            && observed(c.working, "nether") == 121 && observed(c.working, "fabric") == 21
+                            && observed(c.working, "netherFabric") == 121 && observed(c.working, "map_widgets") == 21
+                            && observed(c.working, "remoteCounter") == 21
+                            && (!sharedDocuments || (observed(c.working, "storage") == 31 && observed(c.working, "score") == 31)));
+            if (sharedDocuments) {
+                // 禁止下一次定时上报，先在内存新增一个只标脏、未保存的扩展文档及计分项。
+                // 退出应等两类文档都取得中心回执，不能依靠 10 秒文件轮询碰巧赶上。
+                a.sync();
+                var freeze = new JsonObject();
+                freeze.addProperty("frozen", true);
+                a.rpc.request("freeze", freeze).get(10, TimeUnit.SECONDS);
+                perform(a.working, -2);
+                assertFalse(Files.exists(world.resolve("data/last_minute.dat")));
+                a.rpc.request("stop", null).get(40, TimeUnit.SECONDS);
+                assertEquals(77, saved(world, "data/last_minute.dat").getInt("progress"));
+                waitUntil("另一组看到冻结后的最后计分", Duration.ofSeconds(12),
+                        () -> observed(c.working, "score") == 77);
+                // 故意等同步完成才首次打开这个存档键，不能要求所有模组在启动时预加载。
+                perform(c.working, -3);
+                assertEquals(77, observed(c.working, "lateRead"), "首次查询应使用收到的最新文档");
+            }
+        }
+    }
+
+    private static int queryMap(Path directory, int id) throws Exception {
+        Files.move(Files.writeString(directory.resolve("map.tmp"), Integer.toString(id)),
+                directory.resolve("map.request"), StandardCopyOption.ATOMIC_MOVE);
+        waitUntil("读取对端持久地图 " + id, Duration.ofSeconds(10),
+                () -> observed(directory, "mapQuery") == id && observed(directory, "mapCenter") > 0);
+        return observed(directory, "mapCenter");
+    }
+
     private static String globalOperation(WorkerNode node, UUID operation, long revision, int balance) throws Exception {
         var body = new JsonObject();
         String id = UUID.randomUUID().toString();
@@ -418,6 +622,7 @@ class MetadataProcessSmokeTest {
         } catch (java.io.IOException pending) { return -1; }
     }
 
+    /** 从真实停服产生的档案验证离线修改，并复现同实例旧备份配上新日志的冲突。 */
     private void verifyRecoveryAfterStop(Path center) throws Exception {
         Path level = center.resolve("world/level.dat");
         byte[] backup = Files.readAllBytes(level);
@@ -710,6 +915,17 @@ class MetadataProcessSmokeTest {
                         return WorkerRpc.ok();
                     } catch (IOException error) { throw new UncheckedIOException(error); }
                 });
+                if (op.equals("flush_world_documents")) {
+                    return CompletableFuture.supplyAsync(() -> {
+                        try {
+                            var queue = new imsng.player_to_player.env.EnvironmentUploads(
+                                    EnvironmentScanner.scan(env, List.of()), "world", messageText -> { });
+                            queue.flushDocuments(remote, id, working, folder.resolve("data/world"),
+                                    process::isAlive, remote::isOpen);
+                            return WorkerRpc.ok();
+                        } catch (Exception error) { throw new CompletionException(error); }
+                    });
+                }
                 if (op.equals("remote_request")) {
                     ControlMessage request = WorkerEnvelope.unwrap(message);
                     observeSpawnSample(request);
@@ -766,9 +982,12 @@ class MetadataProcessSmokeTest {
             assertEquals("primary", role.json().get("role").getAsString());
         }
 
-        void start() throws Exception {
+        void start(boolean documents) throws Exception {
             reconnect();
             MetadataSnapshot snapshot = snapshot();
+            var sync = new imsng.player_to_player.env.EnvSyncClient(remote, new GlobalConfig());
+            if (documents) sync.syncTo(env, imsng.player_to_player.env.ModPrefixResolver.Target.PRIMARY_CLIENT)
+                    .get(30, TimeUnit.SECONDS);
             EnvironmentManifest manifest = EnvironmentScanner.scan(env, List.of());
             // 此探针只用控制连接和 IPC，不需要预知 MC 游戏端口。让操作系统在实际
             // bind 时选择临时端口，避免先探测再释放，子进程启动期间被其他实例抢占。
@@ -776,6 +995,18 @@ class MetadataProcessSmokeTest {
                     Map.of("eula", "true", "p2p.local-port", "0", "view-distance", "2", "simulation-distance", "2"));
             Path saves = folder.resolve("data");
             MetadataFiles.prepareSave(env.resolve("world"), saves.resolve("world"), snapshot, System.currentTimeMillis());
+            Path staleMap = saves.resolve("world/data/map_2034000000.dat");
+            if (sharedDocuments && name.equals("cold")) {
+                Files.createDirectories(staleMap.getParent());
+                Files.copy(saves.resolve("world/data/data.dat"), staleMap);
+            }
+            var dynamic = documents ? sync.syncWorkerData(env, saves.resolve("world"), "world", manifest,
+                    folder.resolve("dynamic-data"), () -> true) : null;
+            if (documents) assertEquals(sharedDocuments, dynamic.documentSession() != null);
+            if (sharedDocuments && name.equals("cold")) {
+                assertFalse(Files.exists(staleMap), "旧计算组残留的独立地图不得复活");
+                assertTrue(Files.isDirectory(saves.resolve("world/.p2p-saved-data-conflicts")));
+            }
             String token = UUID.randomUUID().toString();
             UUID runtimeId = UUID.randomUUID();
             rpc.register(ipc);
@@ -793,6 +1024,8 @@ class MetadataProcessSmokeTest {
             spec.addProperty("playerName", name); spec.addProperty("groupId", id.toString());
             spec.addProperty("worldIdentity", snapshot.worldId()); spec.addProperty("claimRetrySeconds", 2);
             spec.addProperty("runtimeHash", environment.runtimeHash()); spec.addProperty("manifestHash", manifest.globalHash());
+            if (dynamic != null && dynamic.documentSession() != null)
+                spec.addProperty("worldDocuments", dynamic.documentSession().toString());
             spec.add("primaryManifest", manifest.toJson());
             spec.addProperty("metadataSnapshot", Base64.getEncoder().encodeToString(MetadataWire.encode(MetadataWire.snapshotToTag(snapshot))));
             Path session = folder.resolve("session.json"); JsonUtil.writeFileAtomic(session, spec);
@@ -892,10 +1125,12 @@ class MetadataProcessSmokeTest {
         } finally { probe.close(); }
     }
 
-    private Path createObserverFixture() throws Exception {
+    private Path createObserverFixture() throws Exception { return createObserverFixture(false); }
+
+    private Path createObserverFixture(boolean documents) throws Exception {
         Path source = root.resolve("fixture-source/MetadataObserver.java");
         Files.createDirectories(source.getParent());
-        Files.writeString(source, """
+        Files.writeString(source, documents ? SavedDataProbe.SOURCE : """
                 package metadatafixture;
                 public final class MetadataObserver implements net.fabricmc.api.ModInitializer {
                     private long samples;

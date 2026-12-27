@@ -15,6 +15,40 @@ import static org.junit.jupiter.api.Assertions.*;
 public class PackPlanTest {
     @TempDir Path root;
 
+    @Test void worldDataUsesItsOwnNamespaceAndUnclaimedPlayerFilesArePrivate() throws Exception {
+        mod(root, "server-panel", "panel", "server", "");
+        mod(root, "server_client-factory", "factory", "server", "");
+        var plan = plan("{}");
+        String player = "world/player-mod-data/" + UUID.randomUUID() + "/vanish.json";
+        assertFalse(plan.roles(player).contains(PRIMARY_CLIENT));
+        assertFalse(plan.roles(player).contains(SECONDARY_CLIENT));
+        String custom = "world/other-addon/profiles/" + UUID.randomUUID() + "/state.nbt";
+        assertFalse(plan.roles(custom).contains(PRIMARY_CLIENT));
+        assertFalse(plan.roles("world/data/profiles/" + UUID.randomUUID() + ".json").contains(SECONDARY_CLIENT));
+        assertTrue(plan.roles("world/datapacks/example/data/test/" + UUID.randomUUID() + ".json")
+                .contains(PRIMARY_CLIENT), "不能对数据包资源误套玩家目录规则");
+        assertEquals(Set.of(SERVER), plan.roles("world/DIM-1/data/panel.dat"));
+        assertEquals(Set.of(PRIMARY_CLIENT), plan.roles("world/dimensions/mod/moon/data/factory.dat"));
+        assertFalse(plan("{\"shareUnknownConfigs\":false}").roles("world/data/data.dat").contains(PRIMARY_CLIENT));
+        var explicit = plan("{\"pathRoles\":{\"world/player-mod-data\":[\"server_client\"]}}");
+        assertEquals(Set.of(PRIMARY_CLIENT), explicit.roles(player));
+        var scoped = plan("{\"pathRoles\":{\"world/other-addon/profiles\":[\"server_client\"]}}");
+        assertEquals(Set.of(PRIMARY_CLIENT), scoped.roles(custom));
+    }
+
+    @Test void scheduledTickOrderInjectionDeclaresItsLithiumConflictInTheShippedDescriptor() throws Exception {
+        // 使用处理完版本替换的成品资源，确保所有物理端都能在 Mixin 应用前读取声明。
+        try (var input = getClass().getResourceAsStream("/fabric.mod.json")) {
+            assertNotNull(input);
+            var json = imsng.player_to_player.util.JsonUtil.parseObject(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            assertEquals("player_to_player", json.get("id").getAsString());
+            assertTrue(json.has("custom"));
+            var disabled = json.getAsJsonObject("custom").getAsJsonObject("lithium:options");
+            assertEquals(Set.of("mixin.world.tick_scheduler"), disabled.keySet());
+            assertFalse(disabled.get("mixin.world.tick_scheduler").getAsBoolean());
+        }
+    }
+
     public static byte[] jar(String id, String version, String side, String extra, byte[] nested) throws IOException {
         var data = new ByteArrayOutputStream();
         try (var out = new JarOutputStream(data)) {

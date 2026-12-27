@@ -658,7 +658,7 @@ public final class EnvironmentSnapshotManager {
                     String relative = pathPolicy.normalize(
                             sourceRoot.relativize(changed).toString());
                     if (event.kind() == StandardWatchEventKinds.ENTRY_CREATE
-                            && Files.isDirectory(changed, java.nio.file.LinkOption.NOFOLLOW_LINKS) && pathPolicy.includes(relative)) {
+                            && Files.isDirectory(changed, java.nio.file.LinkOption.NOFOLLOW_LINKS) && pathPolicy.includesDirectory(relative)) {
                         try { registerAllDirectories(changed); }
                         catch (IOException unavailable) {
                             // 子目录可能在事件出队前已被替换。始终处理本批其余事件并重置 key。
@@ -724,7 +724,7 @@ public final class EnvironmentSnapshotManager {
                 String relative = pathPolicy.normalize(
                         sourceRoot.relativize(directory).toString());
                 if (attributes.isSymbolicLink() || attributes.isOther() ||
-                        (!relative.isEmpty() && !pathPolicy.includes(relative))) {
+                        (!relative.isEmpty() && !pathPolicy.includesDirectory(relative))) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 WatchKey key = directory.register(watcher,

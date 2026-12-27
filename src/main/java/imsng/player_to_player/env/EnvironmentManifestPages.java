@@ -123,7 +123,7 @@ final class EnvironmentManifestPages {
                 }
                 for (String path : part.emptyDirectories()) {
                     EnvironmentDirectoryTransaction.validateRelativePath(path);
-                    if (!policy.includes(path) || files.containsKey(path) || !directories.add(path))
+                    if (!policy.includesDirectory(path) || files.containsKey(path) || !directories.add(path))
                         throw new IOException("清单含重复、非法或被排除的目录: " + path);
                 }
                 if (offset() != from + count) throw new IOException("清单页含损坏条目");

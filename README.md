@@ -22,6 +22,7 @@
 - **算力选主**。沿用本地单核基准与可用内存门槛，结合计算服实测 Tick 耗时、区块写入积压和到中心的控制连接延迟。并列时按 UUID 稳定决胜。
 - **注册表持久化**：默认使用 JSON；可选用服务端已有的 MySQL JDBC 驱动保存区块注册表。
 - **模组数据接口**。第三方模组可通过 [ChunkDataAdapter](docs/CHUNK_ADAPTERS.md) 保存区块状态，或通过 [GlobalData](docs/GLOBAL_DATA.md) 让多个组按版本更新共享文档。
+- **[世界存档与跨组共享](docs/WORLD_DOCUMENTS.md)**。受管文件覆盖存档根和各维度扩展数据。中心确认更新后会阻止旧缓存覆盖。服主可按需开启 `sharedWorldDocuments`，让计算组共享地图编号与内容、计分板、命令存储以及已授权的标准 SavedData。默认关闭。
 - **跨组自然生成**。中心按维度和生物类别分配额度，原版的局部密度和生成条件照常生效。见[自然生成上限](docs/GLOBAL_SPAWNING.md)。
 - **跨区块红石**。保留来自同一来源的方块和流体计划刻顺序、待处理方块事件。见[时序和实机验证](docs/REDSTONE_TRANSFERS.md)。
 
@@ -180,6 +181,7 @@
 - `chunkJournalSegmentMiB` 为中心服活动区块日志的封段门槛，默认 64 MiB。设为 0 停止封段。**首次封段后旧版本无法直接打开存档**，升级前请阅读[区块日志分段与恢复](docs/CHUNK_JOURNAL.md)并备份。
 - `nonEnvironmentPaths` 同时限制下发和回传，路径相对于服务端根目录。
 - `environmentDynamicPaths` 指定接管前需获取最新版的自建数据目录。`environmentUploadPaths` 默认仅允许主端回传 `config`，显式授权的自建数据目录也会在接管前刷新。按需授权单个模组存档前请阅读[版本切换、存档冲突与回传配置](docs/ENVIRONMENT_RUNTIME.md#在线更新与回传)。
+- `sharedWorldDocuments` 保留 v15，默认关闭。仅在中心和所有参与端已统一到修复构建、且信任各计算组时启用。第三方文件仍需单独授权。配置示例、冲突恢复和 Lithium 兼容说明见[世界文档指南](docs/WORLD_DOCUMENTS.md)。
 - `environmentSingleWriterPaths` 可限制已授权的进度子树由首个成功写入的组独占至该组主任期结束。默认空列表。
 - 客户端的 `requireSignedEnvironments` 可拒绝首次连接未签名的旧服务器。`environmentPublisherPins` 可预置服主公钥指纹，具体见[发布者身份与换钥](docs/ENVIRONMENT_ROLES.md#发布者身份与换钥)。
 - `envSyncViaRelay` 默认关闭。客户端开启后，登录和在线预取优先从独立中转下载文件，中心提供清单并负责回源。

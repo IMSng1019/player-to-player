@@ -95,6 +95,7 @@ public final class P2PBootstrap {
                 net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(
                         imsng.player_to_player.server.IdleSimulation::tick);
                 ServerLifecycleEvents.SERVER_STOPPING.register(server -> P2PServerService.stop());
+                ServerLifecycleEvents.SERVER_STOPPED.register(imsng.player_to_player.saveddata.SavedDataBarrier::stopped);
             }
             case PROXY_SERVER -> {
                 // 中转服务端同样宿主在一个 fabric 服务端实例上

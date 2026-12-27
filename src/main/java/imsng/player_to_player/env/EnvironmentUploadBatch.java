@@ -14,6 +14,9 @@ import java.util.*;
  */
 public final class EnvironmentUploadBatch {
     public static final int MAX_BYTES = 8 * 1024 * 1024;
+    /** 旧端继续只使用单帧；大文档需要服务器在策略回执中明确声明，普通配置仍为原上限。 */
+    public static final int MAX_DOCUMENT = 64 * 1024 * 1024;
+    public static final int PART_BYTES = 1024 * 1024;
     public static final int MAX_FILES = 128;
     public static final int MAX_PATH = 1024;
 
@@ -30,6 +33,17 @@ public final class EnvironmentUploadBatch {
     }
 
     private EnvironmentUploadBatch() { }
+
+    static ControlMessage part(Change file, UUID merge, String digest, int offset) {
+        var header = file.header();
+        header.addProperty("action", "document_part");
+        header.addProperty("documentHash", digest);
+        header.addProperty("totalLength", file.size());
+        header.addProperty("offset", offset);
+        if (merge != null) header.addProperty("mergeId", merge.toString());
+        return ControlMessage.of(MessageType.ENV_UPLOAD, header,
+                Arrays.copyOfRange(file.bytes(), offset, Math.min(file.size(), offset + PART_BYTES)));
+    }
 
     static ControlMessage encode(List<Change> files, UUID merge) {
         JsonObject json;

@@ -50,6 +50,8 @@ public final class WorkerProcess {
     private static volatile StandbyMirror standby;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
+    private static volatile java.util.function.Function<Path, CompletableFuture<Void>> documentFlush =
+            path -> CompletableFuture.failedFuture(new IOException("计算端尚未连接存档交接服务"));
     private static final Object MEMBER_LOCK = new Object();
     private static volatile Map<UUID, GameProfile> members = Map.of();
     private WorkerProcess() { }
@@ -237,6 +239,9 @@ public final class WorkerProcess {
         metadataRestartListener = listener;
     }
     public static void setStoppedFlush(java.util.function.Function<Path, CompletableFuture<Void>> flush) { stoppedFlush = flush; }
+    public static void setDocumentFlush(java.util.function.Function<Path, CompletableFuture<Void>> flush) {
+        documentFlush = java.util.Objects.requireNonNull(flush);
+    }
     public static Path currentDirectory() { Session session = current; return session == null ? null : session.workingDirectory; }
     public static Path currentWorldFolder() { Session session = current; return session == null ? null : session.worldFolder; }
     public static Path currentSaveDirectory() { Session session = current; return session == null ? null : session.saveDirectory; }
@@ -464,6 +469,8 @@ public final class WorkerProcess {
             spec.addProperty("prestageMergeCheckpoints", earlyCheckpointRemote == remote);
             spec.addProperty("durableTickCommits", durableTickRemote == remote);
             spec.addProperty("runtimeHash", runtimeHash);
+            if (refreshed != null && refreshed.documentSession() != null)
+                spec.addProperty("worldDocuments", refreshed.documentSession().toString());
             spec.addProperty("manifestHash", effective.globalHash());
             spec.add("primaryManifest", effective.toJson());
             spec.addProperty("metadataSnapshot", Base64.getEncoder().encodeToString(
@@ -579,6 +586,12 @@ public final class WorkerProcess {
             if (session.localExit && (op.equals("remote_request") || op.equals("remote_send") || op.equals("exit_metadata")))
                 throw new IOException("本地隔离退出期间禁止写入中心");
             switch (op) {
+                case "flush_world_documents" -> {
+                    // 父进程选取此会话自己的目录和回传器；子服不能传入任意路径或换一条控制连接。
+                    if (session.localExit || session.retired || session.workingDirectory == null || !session.remote.isOpen())
+                        throw new IOException("计算服已经失去世界文档写入权");
+                    return documentFlush.apply(session.workingDirectory).thenApply(done -> WorkerRpc.ok());
+                }
                 case "remote_request" -> {
                     ControlMessage nested = session.uploads.forCenter(message);
                     if (session.retired && (nested.type() == MessageType.PLAYER_DATA_UPLOAD

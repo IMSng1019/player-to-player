@@ -41,6 +41,8 @@
 		"MetadataDragonMixin",
 		"MetadataDragonAccess",
 		"MetadataLevelSaveMixin",
+		"DimensionDataStorageMixin",
+		"SavedDataMixin",
 		"MetadataCommandMixin",
 		"PlayerAdvancementsMixin",
 		"PlayerStatsMixin",

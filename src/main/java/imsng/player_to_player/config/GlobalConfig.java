@@ -152,6 +152,12 @@ public final class GlobalConfig {
     /** 限制同一数据子树只能由一个组写入。此项只缩小已有的回传权限，不自动开放路径。 */
     public List<String> environmentSingleWriterPaths = new ArrayList<>();
 
+    /**
+     * 同版计算组可启用原版计分板、命令存储、地图和已授权 SavedData 的实时同步。
+     * 旧部署默认关闭，以免旧端仍使用独立地图计数器。此项不改变环境回传白名单。
+     */
+    public boolean sharedWorldDocuments = false;
+
     /** 单个环境配置上传上限；大文件应由管理员发布，避免控制面被大包长期占用。 */
     public int environmentUploadMaxBytes = 8 * 1024 * 1024;
 

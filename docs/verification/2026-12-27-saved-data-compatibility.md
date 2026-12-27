@@ -1,5 +1,7 @@
 # 金织的世界存档与第三方模组兼容性调查
 
+> 本页是修复前的历史记录。代码位置对应下方调查基线。新版配置见[世界文档指南](../WORLD_DOCUMENTS.md)，修复后的覆盖范围见[复测记录](2026-12-27-world-documents.md)。
+
 2026 年 12 月 27 日，调查基线 `578bf75`，金织 `1.2.0-beta.2`，协议 v15。Windows、Java 17、Minecraft 1.20.4、Fabric Loader 0.19.3、Fabric API 0.97.3+1.20.4。发行包 SHA-256 为 `06f28d98e7883b7c3c1640fb3f3f768674de7ea5a0a98e8712252087bd51b427`。
 
 **结论**　可以按角色安装经过验证的整合包。涉及世界级进度、地图编号和多组共同修改的玩法时，当前版本有可复现的数据回退和分叉。**不建议把重要存档的整个 `world/data` 开放回传。** 仅设单组写入仍会发生回退。Lithium 0.12.1 的默认配置另有确定的启动冲突。
@@ -24,9 +26,9 @@
 
 普通存档被覆盖的条件是中心也持有旧对象并再次写盘。干净的普通对象在第一次全量保存时保住了 21。Fabric 世界附件在本例中有持久值，保存时会再次序列化，未额外调用标脏。A 的上传确认曾经有效。中心后来发布了旧值，已确认的本地副本与上次基线相同，刷新时会被视为没有本地改动。
 
-- [中心处理器](../../src/main/java/imsng/player_to_player/server/EnvironmentUpdateServer.java#L94)通过[文件存储](../../src/main/java/imsng/player_to_player/env/EnvironmentUploadStore.java#L30)比对原摘要、写临时文件并替换磁盘目标，没有对运行中的 [DimensionDataStorage 缓存](https://mappings.dev/1.20.4/net/minecraft/world/level/storage/DimensionDataStorage.html)执行模组级更新。[单写者表](../../src/main/java/imsng/player_to_player/server/EnvironmentWriters.java#L23)约束经过上传处理器的计算组，管不到中心模组自己的保存。
+- 中心处理器（`server/EnvironmentUpdateServer.java#L94`）通过文件存储（`env/EnvironmentUploadStore.java#L30`）比对原摘要、写临时文件并替换磁盘目标，没有对运行中的 [DimensionDataStorage 缓存](https://mappings.dev/1.20.4/net/minecraft/world/level/storage/DimensionDataStorage.html)执行模组级更新。单写者表（`server/EnvironmentWriters.java#L23`）约束经过上传处理器的计算组，管不到中心模组自己的保存。
 - Fabric 1.20.4 在[创建各维度世界时](https://raw.githubusercontent.com/FabricMC/fabric-api/1.20.4/fabric-data-attachment-api-v1/src/main/java/net/fabricmc/fabric/mixin/attachment/ServerWorldMixin.java)挂接 [AttachmentPersistentState](https://raw.githubusercontent.com/FabricMC/fabric/1.20.4/fabric-data-attachment-api-v1/src/main/java/net/fabricmc/fabric/impl/attachment/AttachmentPersistentState.java)。本地依赖的实际实现也已核对。多个模组可以共享同一个 `fabric_attachments.dat`，开放整份文件会同时涉及这些模组。
-- [计算实例在打开世界前刷新](../../src/main/java/imsng/player_to_player/runtime/WorkerProcess.java#L405)。已运行的计算实例不会借此重载内存对象。[合并先提交区块归属](../../src/main/java/imsng/player_to_player/server/MergeCoordinator.java#L771)，[旧主停服后再上传环境尾部](../../src/main/java/imsng/player_to_player/runtime/WorkerProcess.java#L936)。[上传异常会记录后继续退出](../../src/main/java/imsng/player_to_player/runtime/WorkerProcess.java#L1048)。因此区块和玩家交接成功不能作为这些文件已被新主应用的凭据。这一时序来自代码核对，上表没有模拟真人合并。
+- 计算实例在打开世界前刷新（`runtime/WorkerProcess.java#L405`）。已运行的计算实例不会借此重载内存对象。合并先提交区块归属（`server/MergeCoordinator.java#L771`），旧主停服后再上传环境尾部（`runtime/WorkerProcess.java#L936`）。上传异常会记录后继续退出（`runtime/WorkerProcess.java#L1048`）。因此区块和玩家交接成功不能作为这些文件已被新主应用的凭据。这一时序来自代码核对，上表没有模拟真人合并。
 
 ## 二、哪些文件实际参与交接
 
@@ -39,18 +41,18 @@
 | `data/other/quests.json`、`carpet.conf` | 可以刷新到 21。根目录只接纳规定的配置和 NBT 扩展名，子目录另有过滤 |
 | `data/map_widgets.dat`、`data/other/map_mod.dat`、`data/other/scoreboard.dat` | 初装可复制，复用时仍为 10。原版排除规则匹配任意深度的末段文件名，误伤模组同名或以 `map_` 开头的文件 |
 | `DIM-1/data/`、`DIM1/data/`、`dimensions/<命名空间>/<维度>/data/` | 环境扫描直接排除。下界实测中心值为 110，A、B、C 均没有收到。A 下界保存的 121 也未回传。此项只讨论维度独立文件，区块另有传输通路 |
-| `level.dat`、`level.dat_old` | 走[世界元数据](../WORLD_METADATA.md)。已知字段有版本与应用确认。`Data` 中的未知扩展可保留，需要运行时写入或热应用时应注册 [MetadataAdapter](../../src/main/java/imsng/player_to_player/metadata/MetadataAdapter.java) |
+| `level.dat`、`level.dat_old` | 走[世界元数据](../WORLD_METADATA.md)。已知字段有版本与应用确认。`Data` 中的未知扩展可保留，需要运行时写入或热应用时应注册 MetadataAdapter（`metadata/MetadataAdapter.java`） |
 | `playerdata/<UUID>.dat`、玩家统计与进度 | 有独立的玩家状态通路。模组另建的同 UUID 文件不会因此自动进入该通路 |
 | `data/chunks.dat` | 显式强加载有独立的票据与区块日志处理，不能仅凭文件排除断定强加载失效 |
 
-[首次骨架复制](../../src/main/java/imsng/player_to_player/metadata/MetadataFiles.java#L65)、[环境排除](../../src/main/java/imsng/player_to_player/env/EnvironmentPathPolicy.java#L24)、[受管路径判定](../../src/main/java/imsng/player_to_player/env/WorldSavedData.java#L49)和[允许回传的最终检查](../../src/main/java/imsng/player_to_player/server/EnvironmentUpdateServer.java#L102)是不同的步骤。文件名不匹配时可能没有任何冲突日志。
+首次骨架复制（`metadata/MetadataFiles.java#L65`）、环境排除（`env/EnvironmentPathPolicy.java#L24`）、受管路径判定（`env/WorldSavedData.java#L49`）和允许回传的最终检查（`server/EnvironmentUpdateServer.java#L102`）是不同的步骤。文件名不匹配时可能没有任何冲突日志。
 
 ### 时间窗口、冲突与删除
 
-- [默认回传表](../../src/main/java/imsng/player_to_player/config/GlobalConfig.java#L146)只有 `config`。文件级复测中，默认设置下主端把 10 改为 21，执行最终扫描后，中心仍是 10，同机重开仍是 21，无警告。到另一台机器上接管就可能读到不同版本。
-- [后台任务](../../src/client/java/imsng/player_to_player/client/session/EnvironmentLiveUpdates.java#L43)每 10 秒触发检查。[轮询](../../src/main/java/imsng/player_to_player/env/EnvironmentUploads.java#L114)要求连续两次读到相同变化。直接调用 30 次，每次保存不同值，中心始终为 10，本地已为 40。再读一轮未变化的 40 后中心才变为 40。改为 41 后最终扫描可一次提交。这里测的是轮询次数，没有按墙钟等待 300 秒。
+- 默认回传表（`config/GlobalConfig.java#L146`）只有 `config`。文件级复测中，默认设置下主端把 10 改为 21，执行最终扫描后，中心仍是 10，同机重开仍是 21，无警告。到另一台机器上接管就可能读到不同版本。
+- 后台任务（`client/session/EnvironmentLiveUpdates.java#L43`）每 10 秒触发检查。轮询（`env/EnvironmentUploads.java#L114`）要求连续两次读到相同变化。直接调用 30 次，每次保存不同值，中心始终为 10，本地已为 40。再读一轮未变化的 40 后中心才变为 40。改为 41 后最终扫描可一次提交。这里测的是轮询次数，没有按墙钟等待 300 秒。
 - 模组未把内存写入文件、主端突然掉线、不断改写、临时文件锁和大文件都会扩大未确认窗口。单文件及整批上限均不超过 8 MiB。用 8 MiB 加 1 字节样本测试，最终扫描正常返回，有一条警告，中心保留旧值。批内按文件确认，不保证多文件同时成功。
-- [启动刷新](../../src/main/java/imsng/player_to_player/env/WorldSavedData.java#L149)的候选来自上次基线、未完成安装记录和本次中心清单。显式设置 `environmentDynamicPaths=["world/data"]` 且不可写时，已登记的本地值 21 会被备份并恢复为 10。仅本机新建、从未登记、中心也没有的 `data/new.dat` 仍以 22 留在活动目录，未被隔离。已登记文件在本地删除后如只来得及轮询一次，重开时会从中心恢复。此行为能修复缺失缓存，也会撤销未确认删除。
+- 启动刷新（`env/WorldSavedData.java#L149`）的候选来自上次基线、未完成安装记录和本次中心清单。显式设置 `environmentDynamicPaths=["world/data"]` 且不可写时，已登记的本地值 21 会被备份并恢复为 10。仅本机新建、从未登记、中心也没有的 `data/new.dat` 仍以 22 留在活动目录，未被隔离。已登记文件在本地删除后如只来得及轮询一次，重开时会从中心恢复。此行为能修复缺失缓存，也会撤销未确认删除。
 - 启动冲突查计算存档的 `.p2p-saved-data-conflicts/`，回传冲突查运行目录同级的 `environment-conflicts/`。冲突备份没有自动合并功能。遇到回退先停写并保全中心、旧主和新主副本，再按业务记录比对。
 
 ## 三、原版共享数据对模组的影响
@@ -83,7 +85,7 @@
 ### Lithium 启动冲突和已验证的规避方法
 
 1. 将金织、Fabric API 和 Lithium 0.12.1 放在隔离的 1.20.4 测试服。默认配置可通过分端依赖检查，打开世界时 `LevelChunkTicksMixin` 加载失败，中心未进入可服务状态。发行计算服的两种启动测试在子进程日志中也出现了同一异常，父进程最后报告就绪超时。只看最外层超时或启动器退出码会漏掉根因。
-2. [金织对 unpack 的注入](../../src/main/java/imsng/player_to_player/mixin/LevelChunkTicksMixin.java#L38)用于恢复方块和流体计划刻的顺序。[Lithium 同版本的 ChunkTickSchedulerMixin](https://raw.githubusercontent.com/CaffeineMC/lithium/mc1.20.4-0.12.1/src/main/java/me/jellysquid/mods/lithium/mixin/world/tick_scheduler/ChunkTickSchedulerMixin.java)覆盖了同一方法。发行日志报 `InvalidInjectionException`，目标为 `class_6755.method_39364(J)V`。渲染端在清单检查无差异后，主动加载该类时同样失败。
+2. 金织对 unpack 的注入（`mixin/LevelChunkTicksMixin.java#L38`）用于恢复方块和流体计划刻的顺序。[Lithium 同版本的 ChunkTickSchedulerMixin](https://raw.githubusercontent.com/CaffeineMC/lithium/mc1.20.4-0.12.1/src/main/java/me/jellysquid/mods/lithium/mixin/world/tick_scheduler/ChunkTickSchedulerMixin.java)覆盖了同一方法。发行日志报 `InvalidInjectionException`，目标为 `class_6755.method_39364(J)V`。渲染端在清单检查无差异后，主动加载该类时同样失败。
 3. 如需使用这个组合，按 [Lithium 配置说明](https://raw.githubusercontent.com/CaffeineMC/lithium/mc1.20.4-0.12.1/lithium-mixin-config.md)在所有加载这两个模组的实例中核对 `config/lithium.properties`。保留其他设置，以下单项只在实验副本修改。已在 JAR 内确认默认值为 `true`。
 
 ```properties
@@ -94,19 +96,19 @@ mixin.world.tick_scheduler=false
 
 ### 两项容易误判的检查
 
-- Vanish 与两款 Xaero 最初在模拟中心的发行计算服测试中两项失败，重启原因是 `DataPacks`。[测试夹具](../../src/test/java/imsng/player_to_player/runtime/WorkerProcessSmokeTest.java#L512)通过顶层 JAR 的 `data/` 推断启用包，漏掉了内嵌 `server_translations_api`。真实中心的权威清单同时含 `melius-vanish` 和 `server_translations_api`，下发后正常启动。不能把这两次失败认定为 Vanish 或 Xaero 的普遍不兼容。
+- Vanish 与两款 Xaero 最初在模拟中心的发行计算服测试中两项失败，重启原因是 `DataPacks`。测试夹具（`runtime/WorkerProcessSmokeTest.java#L512`）通过顶层 JAR 的 `data/` 推断启用包，漏掉了内嵌 `server_translations_api`。真实中心的权威清单同时含 `melius-vanish` 和 `server_translations_api`，下发后正常启动。不能把这两次失败认定为 Vanish 或 Xaero 的普遍不兼容。
 - 真实样本中中心和计算服选择 `placeholder-api 2.3.0+1.20.3`，渲染端选择 `2.4.0-pre.1+1.20.4`。工具如实提醒，实际加载也确认版本不同。本轮未观察到由此造成的故障。对确实要求跨端同版的依赖，先统一依赖版本，再用 `lockstepMods` 核对。
 
 ## 五、分端与玩家附加文件
 
-核对本地 Vanish 发行包的 `VanishManager` 和内嵌库，发现它注册了名为 `vanish` 的 JSON 存储，路径由世界根、`player-mod-data`、玩家 UUID 和文件名组成。[金织的玩家存档安装](../../src/main/java/imsng/player_to_player/group/PlayerStateFiles.java#L30)不自动收录这个目录。它可能按普通世界文件处理。
+核对本地 Vanish 发行包的 `VanishManager` 和内嵌库，发现它注册了名为 `vanish` 的 JSON 存储，路径由世界根、`player-mod-data`、玩家 UUID 和文件名组成。金织的玩家存档安装（`group/PlayerStateFiles.java#L30`）不自动收录这个目录。它可能按普通世界文件处理。
 
 用虚构 UUID 和空 JSON 运行发行工具 `check`。把 `melius-vanish` 指定为仅中心服，同时设置 `shareUnknownConfigs=false` 后，JAR、`config/vanish.json` 和 `world/data/melius-vanish.dat` 只分给中心，但以下两条仍出现在两份玩家角色预览中。
 
 - `world/player-mod-data/<UUID>/vanish.json`
 - `world/data/data.dat`
 
-[路径归属](../../src/main/java/imsng/player_to_player/env/pack/PackPlan.java#L243)主要按目录和模组名称推断。`shareUnknownConfigs` 只收紧配置类目录。[文本字段检查](../../src/main/java/imsng/player_to_player/env/EnvironmentSecrets.java#L21)不解析任意二进制 `.dat`。这里验证的是离线候选范围，没有传输真实玩家隐身记录，也没有断言该仅中心配置可通过所有启用数据包检查。
+路径归属（`env/pack/PackPlan.java#L243`）主要按目录和模组名称推断。`shareUnknownConfigs` 只收紧配置类目录。文本字段检查（`env/EnvironmentSecrets.java#L21`）不解析任意二进制 `.dat`。这里验证的是离线候选范围，没有传输真实玩家隐身记录，也没有断言该仅中心配置可通过所有启用数据包检查。
 
 若确认这两类数据都只供中心使用，可将以下规则合入 `player-to-player/environment-rules.json`。复测预览，两条路径均仅剩 `SERVER`。若目录中还有计算服必需的数据，需要先拆开归属或提供业务接口。仅排除文件可能让计算服按缺省值运行。
 

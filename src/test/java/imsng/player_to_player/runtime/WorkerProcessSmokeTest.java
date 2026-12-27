@@ -514,14 +514,9 @@ class WorkerProcessSmokeTest {
             String fixture = System.getProperty("p2p.worker.fixture", "");
             if (!fixture.isBlank() && Files.isDirectory(Path.of(fixture, "mods"))) {
                 var enabled = data.getCompound("DataPacks").getList("Enabled", 8);
-                try (var paths = Files.list(Path.of(fixture, "mods"))) {
-                    for (Path mod : paths.sorted().filter(p -> p.toString().endsWith(".jar")).toList()) {
-                        try (var archive = new java.util.jar.JarFile(mod.toFile(), false)) {
-                            if (archive.stream().noneMatch(e -> e.getName().startsWith("data/"))) continue;
-                        }
-                        String id = imsng.player_to_player.env.ClientEnvironmentCompatibility.metadata(mod).id();
-                        enabled.add(net.minecraft.nbt.StringTag.valueOf(id));
-                    }
+                for (String id : FixturePacks.read(Path.of(fixture, "mods"))) {
+                    var key = net.minecraft.nbt.StringTag.valueOf(id);
+                    if (!enabled.contains(key)) enabled.add(key);
                 }
                 // Fabric 将模组的内置包按 ID 插在 vanilla 和 fabric 之后。顺序影响资源覆盖，
                 // 必须模拟真实中心生成的顺序，不能为了通过测试将生产校验改成无序比较。

@@ -75,13 +75,11 @@ public final class EnvironmentScanner {
                 if (path.equals(absoluteRoot)) return;
                 empty.remove(path.getParent());
                 String relative = pathPolicy.normalize(absoluteRoot.relativize(path).toString());
-                if (!pathPolicy.includes(relative)) {
-                    return;
-                }
                 if (Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    empty.add(path);
+                    if (pathPolicy.includesDirectory(relative)) empty.add(path);
                     return;
                 }
+                if (!pathPolicy.includes(relative)) return;
                 if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
                 // 在遍历线程上先取许可再提交：io() 是 cached 无界池，每个排队任务都会
                 // 新建线程，若在任务体内才取许可，几千个文件仍会瞬间建几千个线程；

@@ -435,9 +435,17 @@ public final class EnvSyncClient {
         var writable = dataPaths(reply.json(), "writableDataPaths");
         if (reply.json().has("centerDataPaths") != reply.json().has("writableDataPaths"))
             throw new IOException("动态数据归属表不完整");
-        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, download, center, writable);
+        java.util.UUID documentSession = null;
+        try {
+            if (frozen != null && reply.json().has("worldDocuments"))
+                documentSession = java.util.UUID.fromString(reply.json().get("worldDocuments").getAsString());
+        } catch (IllegalArgumentException | IllegalStateException malformed) {
+            throw new IOException("世界文档会话无效", malformed);
+        }
+        WorldSavedData.refresh(save, worldPath, snapshot.manifest(), current, download, center, writable, documentSession != null);
         if (frozen == null) return null;
-        return WorkerData.prepare(frozen, snapshot.manifest(), overlay, worldPath, allowed, current, download);
+        var data = WorkerData.prepare(frozen, snapshot.manifest(), overlay, worldPath, allowed, current, download);
+        return documentSession == null ? data : data.withDocumentSession(documentSession);
     }
 
     private static java.util.List<String> dataPaths(JsonObject json, String key) throws IOException {

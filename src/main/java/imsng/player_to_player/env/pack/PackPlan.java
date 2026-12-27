@@ -22,6 +22,8 @@ public final class PackPlan {
     public record Pin(String version, String sha256) { }
     private static final Set<Target> ALL = Set.copyOf(EnumSet.allOf(Target.class));
     private static final Set<Target> HOSTS = Set.of(SERVER, PROXY_SERVER);
+    private static final java.util.regex.Pattern PLAYER_DOCUMENT = java.util.regex.Pattern.compile(
+            "(?:^|/)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:/|\\.[^/]+$|$)");
     private static final Set<String> CONFIG_ROOTS = Set.of("config", "defaultconfigs", "serverconfig");
     private static final Set<String> SHARED_ROOTS = Set.of("assets", "datapacks", "resourcepacks", "libraries",
             "versions", "kubejs", "scripts", "resources", "mods", "world", "saves", "data", "config", "serverconfig");
@@ -241,7 +243,17 @@ public final class PackPlan {
         if (lower.equals("kubejs/server_scripts") || lower.startsWith("kubejs/server_scripts/")) return SERVER_SIDE;
         if (lower.equals("kubejs/client_scripts") || lower.startsWith("kubejs/client_scripts/")) return Set.of(SECONDARY_CLIENT);
         String world = policy.relativeInWorld(lower);
-        String relative = world == null ? lower : world;
+        // 独立玩家数据目录的第一段往往是 UUID，不能从文件名推断其拥有者。
+        // 除了上方管理员显式指定的角色，绝不把这棵树当作公共配置分享。
+        if (world != null && (world.equals("player-mod-data") || world.startsWith("player-mod-data/")))
+            return Set.of(SERVER);
+        // 文件布局没有统一约定。其它模组以玩家 UUID 命名的独立档也默认私有。
+        // 数据包中同名的资源是静态资产，管理员上方的显式归属仍有最高优先级。
+        if (world != null && !world.startsWith("datapacks/") && !world.startsWith("serverconfig/")
+                && PLAYER_DOCUMENT.matcher(world).find()) return Set.of(SERVER);
+        if (world != null && imsng.player_to_player.env.SavedDataPaths.sharedVanilla(world)) return SERVER_SIDE;
+        String data = world == null ? null : imsng.player_to_player.env.SavedDataPaths.dataPath(world);
+        String relative = data != null ? data : world == null ? lower : world;
         int slash = relative.indexOf('/');
         String first = slash < 0 ? relative : relative.substring(0, slash);
         if (slash > 0 && (CONFIG_ROOTS.contains(first) || world != null && first.equals("data"))) {
@@ -249,12 +261,15 @@ public final class PackPlan {
             String file = relative.substring(slash + 1, end < 0 ? relative.length() : end);
             var found = matchOwner(file);
             if (found != null) return found;
-            if (CONFIG_ROOTS.contains(first) && !rules.shareUnknownConfigs()) return HOSTS;
+            if (!rules.shareUnknownConfigs()) return HOSTS;
+            if (data != null) return SERVER_SIDE;
         } else if (!SHARED_ROOTS.contains(first)) {
             // 仅以独立目录或世界根配置推断归属，不解析启动 JAR 的文件名，也不误伤同名数据包。
             if (slash > 0 || world != null) {
                 var found = matchOwner(first);
                 if (found != null) return found;
+                if (world != null && slash < 0 && first.endsWith(".dat"))
+                    return rules.shareUnknownConfigs() ? SERVER_SIDE : HOSTS;
             }
         }
         return ALL;

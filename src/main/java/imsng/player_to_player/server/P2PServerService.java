@@ -206,8 +206,12 @@ public final class P2PServerService {
         // 使用实际磁盘存档路径；显示名可能与 level-name 完全不同。
         EnvironmentPreflightServer.install(control, snapshots, worldName, worldRelativePath,
                 EnvironmentPreflightServer.readGameSettings(serverRoot), control::boundPort, groups, config);
+        imsng.player_to_player.saveddata.SavedDataBarrier.start(server);
+        WorldDataEndpoint documents = config.sharedWorldDocuments
+                ? new WorldDataEndpoint(server, groups, registry, snapshots, worldRelativePath, recovered.snapshot())
+                : null;
         environmentUpdates = EnvironmentUpdateServer.register(control, snapshots, serverRoot,
-                groups, config, worldRelativePath);
+                groups, config, worldRelativePath, documents);
         // 区块数据面（Phase 2）：CHUNK_DATA_REQUEST 下发 / CHUNK_DATA_UPLOAD 实时上行；
         // 返回的写回接口交给 RegistryHandlers 处理 CHUNK_RELEASE 携带的最终数据
         ChunkDataHandlers chunkData = ChunkDataHandlers.register(

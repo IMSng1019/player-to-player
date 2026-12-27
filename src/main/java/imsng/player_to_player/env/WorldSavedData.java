@@ -21,20 +21,16 @@ public final class WorldSavedData {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/saved-data");
     public static final String INDEX = ".p2p-saved-data.json";
     public static final String CONFLICTS = ".p2p-saved-data-conflicts";
-    private static final Set<String> VANILLA = Set.of("chunks.dat", "idcounts.dat", "scoreboard.dat",
-            "raids.dat", "raids_end.dat", "random_sequences.dat", "villages.dat", "villages_end.dat",
-            "villages_nether.dat", "fortress.dat", "mineshaft.dat", "monument.dat", "stronghold.dat",
-            "village.dat", "temple.dat", "endcity.dat", "mansion.dat", "netherfortress.dat");
 
     private WorldSavedData() { }
 
-    /** 识别主世界 data 下的扩展存档及自建数据目录。此判定不授予上传权限，仍须经过中心允许表和排除表。 */
+    /** 识别实际维度 data 下的扩展存档及自建数据目录。此判定不授予上传权限。 */
     public static boolean isManaged(String path, String worldPath) {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         return path != null && path.startsWith(prefix) && managedRelative(path.substring(prefix.length()));
     }
 
-    // 原版目录和自定义维度均由各自的持久化通道处理。规则按完整目录名判断，
+    // 原版专用目录由各自的持久化通道处理。规则按完整目录名判断，
     // 避免用 "data" 之类的字符串前缀误伤 data_extra 等模组目录。
     private static final Set<String> RESERVED = Set.of("playerdata", "players", "stats", "advancements",
             "datapacks", "serverconfig", "region", "entities", "poi", "dimensions", "dimension",
@@ -52,21 +48,17 @@ public final class WorldSavedData {
         if (slash < 0) {
             String name = relative.toLowerCase(Locale.ROOT);
             return !name.startsWith(".") && !name.contains("\\") && !name.contains(":")
-                    && name.matches(".+\\.(?:conf|json|json5|toml|yaml|yml|properties|nbt)")
+                    && SavedDataPaths.configFile(name)
                     && POLICY.includes("world/" + name);
         }
         if (slash == 0 || relative.contains("\\") || relative.contains(":")) return false;
         String folder = relative.substring(0, slash);
-        if (!customDirectory(folder) || !POLICY.includes("world/" + relative)) return false;
+        String data = SavedDataPaths.dataPath(relative);
+        if ((data == null && !customDirectory(folder)) || !POLICY.includes("world/" + relative)) return false;
         for (String part : relative.split("/", -1)) {
             if (part.isBlank() || part.startsWith(".") || part.endsWith(".") || part.endsWith(" ")) return false;
         }
-        String name = relative.substring(relative.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-        if (folder.equalsIgnoreCase("data")) {
-            if (name.startsWith("map_") || name.startsWith("command_storage_") || VANILLA.contains(name)) return false;
-            // data 根有大量原版与模组共用的记录。根层仅跟踪 SavedData，独立子树可用其他数据格式。
-            if (relative.lastIndexOf('/') == slash) return name.endsWith(".dat");
-        }
+        if (data != null && !SavedDataPaths.extension(data)) return false;
         return EnvironmentUploadStore.allowed(relative, List.of(folder));
     }
 
@@ -78,27 +70,41 @@ public final class WorldSavedData {
         EnvironmentDirectoryTransaction.validateRoot(save);
         if (Files.notExists(save, LinkOption.NOFOLLOW_LINKS)) return;
         Map<String, Entry> initial = new TreeMap<>();
-        // 只遍历模组可能拥有的子树。已有存档中的数万个 region/实体文件不能参与这里的哈希。
-        try (var roots = Files.newDirectoryStream(save)) {
-            for (Path root : roots) {
-                String name = root.getFileName().toString();
-                if (Files.isRegularFile(root, LinkOption.NOFOLLOW_LINKS) && managedRelative(name)) {
-                    initial.put(name, inspect(save, name));
-                    continue;
-                }
-                if (!customDirectory(name)
-                        || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) continue;
-                EnvironmentDirectoryTransaction.validateRoot(root);
-                try (var stream = Files.walk(root)) {
-                    for (Path path : (Iterable<Path>) stream::iterator) {
-                        String relative = save.relativize(path).toString().replace('\\', '/');
-                        if (managedRelative(relative) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                            initial.put(relative, inspect(save, relative));
-                    }
-                }
-            }
-        }
+        visitDocuments(save, path -> initial.put(path, inspect(save, path)), () -> true);
         if (!initial.isEmpty()) write(save, initial, Set.of());
+    }
+
+    @FunctionalInterface private interface Visitor { void accept(String path) throws IOException; }
+
+    /** 只遍历扩展目录和维度 data 树。地形、实体、POI 等大目录必须在遍历前剪枝。 */
+    private static void visitDocuments(Path save, Visitor visitor, BooleanSupplier current) throws IOException {
+        Files.walkFileTree(save, new SimpleFileVisitor<>() {
+            private String name(Path path) { return save.relativize(path).toString().replace('\\', '/'); }
+
+            @Override public FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs) {
+                EnvironmentDirectoryTransaction.requireCurrent(current);
+                if (dir.equals(save)) return FileVisitResult.CONTINUE;
+                String path = name(dir);
+                String first = path.substring(0, path.indexOf('/') < 0 ? path.length() : path.indexOf('/'));
+                if (attrs.isSymbolicLink() || attrs.isOther()
+                        || !(customDirectory(first) || SavedDataPaths.inDimension(first.toLowerCase(Locale.ROOT)))
+                        || !POLICY.includesDirectory("world/" + path)) return FileVisitResult.SKIP_SUBTREE;
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+                    throws IOException {
+                if (attrs.isRegularFile() && !attrs.isSymbolicLink() && !attrs.isOther()) {
+                    String name = name(file);
+                    if (managedRelative(name)) visitor.accept(name);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static boolean readOnly(String path, List<String> centerPaths, List<String> writablePaths) {
+        return EnvironmentUploadStore.allowed(path, centerPaths) && !EnvironmentUploadStore.allowed(path, writablePaths);
     }
 
     /** 返回完整的网络清单路径，便于替换静态启动清单中可能已经落后的 data 条目。 */
@@ -107,7 +113,9 @@ public final class WorldSavedData {
         Index index = read(save);
         if (!index.installing().isEmpty()) throw new IOException("模组数据安装尚未完成，拒绝上传不完整的存档");
         Map<String, Entry> result = new TreeMap<>();
-        index.files().forEach((path, entry) -> result.put(world + "/" + path, entry));
+        index.files().forEach((path, entry) -> {
+            if (managedRelative(path)) result.put(world + "/" + path, entry);
+        });
         return result;
     }
 
@@ -149,16 +157,47 @@ public final class WorldSavedData {
     static synchronized void refresh(Path save, String worldPath, EnvironmentManifest latest,
                                      BooleanSupplier current, Download download,
                                      List<String> centerPaths, List<String> writablePaths) throws IOException {
+        refresh(save, worldPath, latest, current, download, centerPaths, writablePaths, false);
+    }
+
+    static synchronized void refresh(Path save, String worldPath, EnvironmentManifest latest,
+                                     BooleanSupplier current, Download download, List<String> centerPaths,
+                                     List<String> writablePaths, boolean shared) throws IOException {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         Index base = read(save);
         Map<String, Entry> desired = new TreeMap<>();
         latest.files().forEach((path, entry) -> {
-            if (path.startsWith(prefix) && managedRelative(path.substring(prefix.length())))
-                desired.put(path.substring(prefix.length()), entry);
+            if (!path.startsWith(prefix)) return;
+            String relative = path.substring(prefix.length());
+            if (managedRelative(relative) || (shared && SavedDataPaths.sharedVanilla(relative)))
+                desired.put(relative, entry);
         });
         Set<String> paths = new TreeSet<>(base.files().keySet());
         paths.addAll(base.installing());
         paths.addAll(desired.keySet());
+        // 同机旧主的地图和命令存储可能既不在这次清单中也没有旧索引。先按正常冲突流程保留副本，
+        // 再移出活动目录。关闭共享时仅忘记共享基线，绝不撤销原版文件。
+        if (shared) {
+            Path data = EnvironmentContentReuse.resolveDestination(save, "data");
+            if (Files.isDirectory(data, LinkOption.NOFOLLOW_LINKS)) {
+                try (var files = Files.newDirectoryStream(data, "*.dat")) {
+                    for (Path file : files) {
+                        String path = "data/" + file.getFileName();
+                        if (SavedDataPaths.sharedVanilla(path)) paths.add(path);
+                    }
+                }
+            }
+        } else {
+            paths.removeIf(SavedDataPaths::sharedVanilla);
+        }
+        // 中心从未发布过的本机新文件既没有基线也不会出现在远端清单。只读树仍须逐个归档；
+        // 允许写入的子树与未声明目录继续保留旧主端未确认的进度。
+        if (centerPaths.stream().anyMatch(path -> prefix.startsWith(path + "/")
+                || path.startsWith(prefix))) {
+            visitDocuments(save, path -> {
+                if (readOnly(prefix + path, centerPaths, writablePaths)) paths.add(path);
+            }, current);
+        }
         Map<String, Entry> changed = new TreeMap<>();
         Map<String, Entry> observed = new TreeMap<>();
         Set<Path> destinations = new HashSet<>();
@@ -173,8 +212,8 @@ public final class WorldSavedData {
             // 存档丢失则从中心修复，不能把启动前的不完整缓存反传为删除操作。
             // 显式声明为中心维护的文件需在升主前恢复权威内容。即便仅本机改过，也先走下方
             // 的冲突备份再替换。更细粒度的可回传路径仍保留未交付的本地进度。
-            boolean readOnly = EnvironmentUploadStore.allowed(prefix + path, centerPaths)
-                    && !EnvironmentUploadStore.allowed(prefix + path, writablePaths);
+            boolean readOnly = (shared && SavedDataPaths.sharedVanilla(path))
+                    || readOnly(prefix + path, centerPaths, writablePaths);
             if (!readOnly && local != null && Objects.equals(base.files().get(path), remote)
                     && !base.installing().contains(path)) continue;
             observed.put(path, local);
@@ -246,13 +285,17 @@ public final class WorldSavedData {
         try {
             Index index = JsonUtil.readFile(file, Index.class);
             if (index == null || !digest(index.files(), index.installing()).equals(index.digest())
-                    || !index.installing().stream().allMatch(WorldSavedData::managedRelative)
-                    || !index.files().keySet().stream().allMatch(WorldSavedData::managedRelative))
+                    || !index.installing().stream().allMatch(WorldSavedData::indexed)
+                    || !index.files().keySet().stream().allMatch(WorldSavedData::indexed))
                 throw new IOException("模组存档基线校验失败: " + file);
             return index;
         } catch (RuntimeException malformed) {
             throw new IOException("模组存档基线读取失败: " + file, malformed);
         }
+    }
+
+    private static boolean indexed(String path) {
+        return managedRelative(path) || SavedDataPaths.sharedVanilla(path);
     }
 
     private static String digest(Map<String, Entry> files, Set<String> installing) {

@@ -51,6 +51,7 @@ public final class WorkerBootstrap {
         return last != 0 && System.nanoTime() - last < TimeUnit.SECONDS.toNanos(8);
     }
     private static volatile UUID adoptedExit;
+    private static UUID documentSession;
     private static Path bundlePath;
     private static final CountDownLatch RELEASE = new CountDownLatch(1);
     private WorkerBootstrap() { }
@@ -106,6 +107,7 @@ public final class WorkerBootstrap {
                     process.availableProcessors(), process.maxMemory() >> 20);
             context.setPlayerName(spec.get("playerName").getAsString());
             context.setClientRole(ClientRole.PRIMARY);
+            documentSession = spec.has("worldDocuments") ? UUID.fromString(spec.get("worldDocuments").getAsString()) : null;
             MetadataClient.initialize(MetadataWire.snapshotFromTag(MetadataWire.decode(
                     Base64.getDecoder().decode(spec.get("metadataSnapshot").getAsString()))));
             rpc = new WorkerRpc(WorkerBootstrap::handle, (connection, message) -> { });
@@ -349,7 +351,13 @@ public final class WorkerBootstrap {
                 case "metadata_sync" -> {
                     if (stopping || retired) throw new IllegalStateException("停止中的计算实例不能恢复实时网络");
                     remoteConnected = true;
-                    return MetadataClient.synchronize(GroupRuntime.server(), new RemoteControl()).thenApply(snapshot -> {
+                    var connection = new RemoteControl();
+                    MinecraftServer server = GroupRuntime.server();
+                    return MetadataClient.synchronize(server, connection).thenCompose(snapshot -> {
+                        if (documentSession == null) return CompletableFuture.completedFuture(snapshot);
+                        return imsng.player_to_player.saveddata.WorldDataClient.synchronize(server, connection,
+                                snapshot, documentSession).thenApply(done -> snapshot);
+                    }).thenApply(snapshot -> {
                         JsonObject result = new JsonObject(); result.addProperty("worldId", snapshot.worldId());
                         result.addProperty("version", snapshot.version()); result.addProperty("term", snapshot.term());
                         return ControlMessage.of(MessageType.WORKER_EVENT, result);
@@ -408,14 +416,30 @@ public final class WorkerBootstrap {
     }
 
     /** 正常退出先冻结并确认模拟字段尾部；失败保留进程及冻结，交给已有耐久退出流程重试。 */
+    public static CompletableFuture<Void> flushWorldDocuments(MinecraftServer server) {
+        if (documentSession == null) return CompletableFuture.completedFuture(null);
+        // 只在受管世界已经冻结时采集。文件操作沿用原版保存线程，等待回执发生在异步续体。
+        // 等待结束后再提交结构化计分板与地图，交接双方使用同一实时游标追赶。
+        return CompletableFuture.runAsync(() -> {
+            if (!GroupRuntime.isManagedServer(server) || !GroupRuntime.isTickFrozen() || retired)
+                throw new IllegalStateException("世界文档尾部要求当前写入者已经冻结");
+            for (var level : server.getAllLevels()) level.getDataStorage().save();
+        }, GroupControlTasks.executor(server))
+                .thenCompose(ignored -> rpc.request("flush_world_documents", null))
+                .thenCompose(ignored -> imsng.player_to_player.saveddata.WorldDataClient.flush(
+                        server, new RemoteControl(), MetadataClient.snapshot()));
+    }
+
     private static synchronized CompletionStage<ControlMessage> stopWithMetadata(ControlConnection exitConnection) {
         MinecraftServer server = GroupRuntime.server();
         if (server == null) return CompletableFuture.failedFuture(new IllegalStateException("计算世界尚未启动"));
         if (stopFuture != null && !stopFuture.isCompletedExceptionally()) return stopFuture;
         stopping = true;
         GroupRuntime.setTickFrozen(true);
+        // 本地退出、已退休进程、退出专用重连都不再拥有普通文件的实时写入权。
         CompletableFuture<?> flush = retired ? CompletableFuture.completedFuture(null)
-                : MetadataEvents.flushTransferState(server, exitConnection);
+                : (exitConnection == null ? flushWorldDocuments(server) : CompletableFuture.completedFuture(null))
+                        .thenCompose(ignored -> MetadataEvents.flushTransferState(server, exitConnection));
         stopFuture = flush.thenApply(ignored -> {
             GroupRuntime.markFreezeStage("halt_request");
             // halt(false)只请求停止，真正的save/最终bundle仍由原版生命周期完成。
@@ -482,6 +506,7 @@ public final class WorkerBootstrap {
                 java.io.DataOutputStream output = new java.io.DataOutputStream(stream.outputStream());
                 MetadataSnapshot applied;
                 if (sending) {
+                    flushWorldDocuments(server).get(30, TimeUnit.SECONDS);
                     MetadataSnapshot durable = MetadataEvents.flushTransferState(server).get(30, TimeUnit.SECONDS);
                     applied = MetadataClient.synchronize(server, new RemoteControl()).get(30, TimeUnit.SECONDS);
                     if (!MetadataTransferFence.of(durable).coveredBy(applied))
@@ -495,6 +520,8 @@ public final class WorkerBootstrap {
                 } else {
                     MetadataTransferFence required = MetadataTransferFence.read(input, false);
                     applied = MetadataClient.synchronize(server, new RemoteControl()).get(30, TimeUnit.SECONDS);
+                    imsng.player_to_player.saveddata.WorldDataClient.flush(server, new RemoteControl(), applied)
+                            .get(30, TimeUnit.SECONDS);
                     if (!required.coveredBy(applied)) throw new IOException("接收端元数据未达到源端冻结尾部屏障");
                     CompletableFuture.runAsync(() -> MetadataRuntime.assertTransferSafe(server),
                             GroupControlTasks.executor(server)).get();

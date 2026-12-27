@@ -51,7 +51,8 @@ public final class EnvironmentSnapshotStore {
     private static final int COPY_BUFFER_BYTES = 128 * 1024;
     private static final int MAX_STABLE_COPY_ATTEMPTS = 3;
     /** 旧清单无法证明文件来源是否经过链接。升级后按现行规则从源树重新发布，合法 Blob 仍可复用。 */
-    private static final int SCAN_VERSION = 3;
+    // v4 按维度只放行扩展存档，旧版没有玩家附加目录的默认保护，历史清单一律重新投影。
+    private static final int SCAN_VERSION = 4;
 
     private final Path sourceRoot;
     private final Path repositoryRoot;
@@ -290,7 +291,7 @@ public final class EnvironmentSnapshotStore {
                     if (!pathPolicy.includes(path)) throw new IOException("旧环境快照包含当前已排除的路径: " + path);
                 }
                 for (String path : snapshot.manifest().emptyDirectories()) {
-                    if (!pathPolicy.includes(path)) throw new IOException("旧环境快照包含当前已排除的目录: " + path);
+                    if (!pathPolicy.includesDirectory(path)) throw new IOException("旧环境快照包含当前已排除的目录: " + path);
                 }
                 validateSnapshotBlobs(snapshot, verified, buffer);
                 loaded.put(snapshot.snapshotId(), snapshot);
@@ -549,7 +550,7 @@ public final class EnvironmentSnapshotStore {
                     String name = relative(directory);
                     if (name.isEmpty()) return FileVisitResult.CONTINUE;
                     empty.remove(relative(directory.getParent()));
-                    if (attributes.isSymbolicLink() || attributes.isOther() || !pathPolicy.includes(name))
+                    if (attributes.isSymbolicLink() || attributes.isOther() || !pathPolicy.includesDirectory(name))
                         return FileVisitResult.SKIP_SUBTREE;
                     empty.add(name);
                     return FileVisitResult.CONTINUE;

@@ -32,12 +32,13 @@ public final class EnvironmentUploads {
     private final Consumer<String> notice;
     private final Map<String, String> blocked = new HashMap<>();
     private Map<String, Entry> baseline;
-    // 模组常用“删除旧文件，再写新文件”；轮询只提交连续两次看到的相同内容或删除。
+    // 删除与未知格式仍要求两次观测相同。持续变化的压缩 NBT 可按完整帧确认。
     private Map<String, String> observed = new HashMap<>();
     private UUID generation;
     private List<String> allowed;
     private EnvironmentPathPolicy policy;
     private int maxBytes;
+    private int maxDocumentBytes;
     private boolean batch;
 
     public EnvironmentUploads(EnvironmentManifest installed, String world, Consumer<String> notice) {
@@ -59,16 +60,30 @@ public final class EnvironmentUploads {
     /** 轮询、退出和退休收尾互斥。发送中若连接或角色变动，只有本次进程还可接收确认。 */
     public void poll(ControlConnection connection, UUID runtimeId, Path runtime, Path save,
                      BooleanSupplier sameWorker, BooleanSupplier canSend) throws Exception {
-        collect(connection, runtimeId, runtime, save, null, sameWorker, canSend, false);
+        collect(connection, runtimeId, runtime, save, null, sameWorker, canSend, false, false);
     }
 
     public void flush(ControlConnection connection, UUID runtimeId, Path runtime, Path save,
                       UUID merge, BooleanSupplier sameWorker, BooleanSupplier canSend) throws Exception {
-        collect(connection, runtimeId, runtime, save, merge, sameWorker, canSend, true);
+        collect(connection, runtimeId, runtime, save, merge, sameWorker, canSend, true, false);
+    }
+
+    /**
+     * 交接只排空当前计算存档的授权文件。信号必须在原版主线程标脏对象完成保存之后发出。
+     * 与普通回传共用进程基线，无法读取、冲突或未确认一律阻止本次迁移，不把报告警告当成成功。
+     */
+    public synchronized void flushDocuments(ControlConnection connection, UUID runtimeId, Path runtime, Path save,
+                                             BooleanSupplier sameWorker, BooleanSupplier canSend) throws Exception {
+        if (runtimeId == null || save == null || !Files.isDirectory(save, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("交接存档不可用");
+        collect(connection, runtimeId, runtime, save, null, sameWorker, canSend, true, true);
+        if (!sameWorker.getAsBoolean() || !canSend.getAsBoolean() || !runtimeId.equals(generation))
+            throw new IOException("交接期间计算进程或写入权发生变化");
     }
 
     private synchronized void collect(ControlConnection connection, UUID runtimeId, Path runtime, Path save,
-                                      UUID merge, BooleanSupplier sameWorker, BooleanSupplier canSend, boolean stopped) throws Exception {
+                                      UUID merge, BooleanSupplier sameWorker, BooleanSupplier canSend,
+                                      boolean stopped, boolean documentsOnly) throws Exception {
         BooleanSupplier current = () -> sameWorker.getAsBoolean() && canSend.getAsBoolean();
         if (runtimeId == null || !current.getAsBoolean()) return;
         if (!runtimeId.equals(generation)) {
@@ -84,6 +99,8 @@ public final class EnvironmentUploads {
                     .filter(path -> EnvironmentUploadStore.allowed(path, paths)).distinct().toList();
             maxBytes = Math.min(EnvironmentUploadBatch.MAX_BYTES, JsonUtil.getInt(policy, "maxBytes", 0));
             if (maxBytes <= 0) throw new IOException("环境回传大小上限无效");
+            maxDocumentBytes = Math.max(maxBytes, Math.min(EnvironmentUploadBatch.MAX_DOCUMENT,
+                    JsonUtil.getInt(policy, "maxDocumentBytes", maxBytes)));
             batch = JsonUtil.getBoolean(policy, "batch", false);
             var fresh = new TreeMap<String, Entry>();
             EnvironmentManifest active = installed.get();
@@ -108,8 +125,11 @@ public final class EnvironmentUploads {
         Set<String> skipped = new HashSet<>();
         for (String prefix : allowed) {
             if (!current.getAsBoolean()) return;
+            if (documentsOnly && !prefix.equals(world) && !prefix.startsWith(world + "/")) continue;
             scan(runtime, save, prefix, candidates, skipped, current);
         }
+        if (documentsOnly && skipped.stream().anyMatch(policy::includes))
+            throw new IOException("存档子树暂不可读，不能确认交接");
 
         Map<String, String> previous = observed;
         observed = new HashMap<>();
@@ -120,19 +140,26 @@ public final class EnvironmentUploads {
             if (!current.getAsBoolean()) return;
             if (underSkipped(path, skipped) || !included(path)
                     || !(EnvironmentRuntimeIdentity.isRuntimePath(path, world) || WorldSavedData.isManaged(path, world))) continue;
+            if (documentsOnly) {
+                if (!WorldSavedData.isManaged(path, world)) continue;
+                blocked.remove(path);
+            }
             Change change;
             try {
                 change = inspect(runtime, save, path);
             } catch (IOException | InvalidPathException | SecurityException failure) {
                 // 个别模组临时独占文件时，其余配置仍应正常上传，读取失败永远不能解释为删除。
                 warn(path, "unreadable", "文件暂时不可读，保留本机副本");
+                if (documentsOnly) throw new IOException("交接文件读取失败 " + path, failure);
                 continue;
             }
             if (change == null) continue;
             if (!stopped) {
                 String hash = change.bytes() == null ? "" : Sha256.hex(change.bytes());
                 observed.put(path, hash);
-                if (!hash.equals(previous.get(path))) continue;
+                String last = previous.get(path);
+                if (!hash.equals(last) && (last == null || last.isEmpty() || change.bytes() == null
+                        || !WorldSavedData.isManaged(path, world) || !completeNbt(change.bytes()))) continue;
             }
             if (!changes.isEmpty() && (!batch || changes.size() >= EnvironmentUploadBatch.MAX_FILES
                     || pendingBytes + change.size() > EnvironmentUploadBatch.MAX_BYTES)) {
@@ -140,11 +167,43 @@ public final class EnvironmentUploads {
                 changes.clear();
                 pendingBytes = 0;
             }
-            changes.add(change);
-            pendingBytes += change.size();
+            if (change.size() > EnvironmentUploadBatch.MAX_BYTES) {
+                send(connection, runtime, save, merge, current, sameWorker, List.of(change));
+            } else {
+                changes.add(change);
+                pendingBytes += change.size();
+            }
         }
         if (!changes.isEmpty()) send(connection, runtime, save, merge, current, sameWorker, changes);
+        if (documentsOnly) {
+            for (String path : candidates) {
+                if (!WorldSavedData.isManaged(path, world) || !included(path)) continue;
+                if (!current.getAsBoolean()) throw new IOException("交接期间连接失效");
+                Path file = RuntimeEnvironmentPaths.resolve(runtime, save, world, path);
+                Entry entry = baseline.get(path);
+                boolean confirmed = entry == null ? Files.notExists(file, LinkOption.NOFOLLOW_LINKS)
+                        : Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) == entry.size()
+                        && Sha256.hexOfFile(file).equals(entry.sha256());
+                if (!confirmed) throw new IOException("世界文档尚未确认，取消交接 " + path);
+            }
+        }
         if (merge != null && current.getAsBoolean()) request(connection, "finish", merge, current);
+    }
+
+    /**
+     * 高频存盘即使轮轮不同也能提交一份确定完整的快照。只在 IO 线程上检查已读取的字节，
+     * 要求 NBT 边界恰好落在 gzip 数据末尾，继续读一次以强制验证尾部 CRC 与原始长度。
+     * 未知二进制格式继续走稳定两轮的兼容路径，不把临时删除误判为有效更新。
+     */
+    static boolean completeNbt(byte[] bytes) {
+        if (bytes.length < 18 || bytes[0] != 0x1f || bytes[1] != (byte) 0x8b) return false;
+        try (var gzip = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(bytes));
+             var input = new java.io.DataInputStream(gzip)) {
+            net.minecraft.nbt.NbtIo.read(input, net.minecraft.nbt.NbtAccounter.create(32L << 20));
+            return input.read() == -1;
+        } catch (IOException | RuntimeException incomplete) {
+            return false;
+        }
     }
 
     private static List<String> readPaths(JsonObject policy, String key) throws IOException {
@@ -189,7 +248,7 @@ public final class EnvironmentUploads {
                     if (!current.getAsBoolean()) return FileVisitResult.TERMINATE;
                     String child = path(dir);
                     // 白名单是父目录时，管理员排除的子树和链接都不能成为读取候选。
-                    if (!policy.includes(child) || attrs.isSymbolicLink() || attrs.isOther()) {
+                    if (!policy.includesDirectory(child) || attrs.isSymbolicLink() || attrs.isOther()) {
                         skipped.add(child);
                         return FileVisitResult.SKIP_SUBTREE;
                     }
@@ -258,7 +317,8 @@ public final class EnvironmentUploads {
             return base.isEmpty() || "".equals(blocked.get(path)) ? null : new Change(path, base, null);
         }
         if (!before.isRegularFile()) return null;
-        if (before.size() > maxBytes) {
+        int limit = WorldSavedData.isManaged(path, world) ? maxDocumentBytes : maxBytes;
+        if (before.size() > limit) {
             warn(path, "limit", "超过上传限制，保留本机副本");
             return null;
         }
@@ -277,7 +337,10 @@ public final class EnvironmentUploads {
             return null;
         }
         String next = Sha256.hex(bytes);
-        return next.equals(base) || next.equals(blocked.get(path)) ? null : new Change(path, base, bytes);
+        if (next.equals(base) || next.equals(blocked.get(path))) return null;
+        if (WorldSavedData.isManaged(path, world) && !EnvironmentUploadStore.completeCompressed(path, bytes))
+            return null;
+        return new Change(path, base, bytes);
     }
 
     private void send(ControlConnection connection, Path runtime, Path save, UUID merge, BooleanSupplier current,
@@ -289,8 +352,9 @@ public final class EnvironmentUploads {
             if (attempt != 0) Thread.sleep(150L * attempt);
             if (!current.getAsBoolean()) return;
             try {
-                ControlMessage response = connection.request(EnvironmentUploadBatch.encode(pending, merge))
-                        .get(20, TimeUnit.SECONDS);
+                ControlMessage response = pending.size() == 1 && pending.get(0).size() > EnvironmentUploadBatch.MAX_BYTES
+                        ? sendDocument(connection, pending.get(0), merge, current)
+                        : connection.request(EnvironmentUploadBatch.encode(pending, merge)).get(20, TimeUnit.SECONDS);
                 pending = acknowledge(runtime, save, sameWorker, pending, response);
                 if (attempt >= 2 && !pending.isEmpty()) {
                     // 单项持续被占用不能饿死后续批次。保留原基线，在线时下一轮仍会重试。
@@ -300,6 +364,29 @@ public final class EnvironmentUploads {
             } catch (ExecutionException | TimeoutException failure) {
                 if (attempt >= 2 || !connection.isOpen()) throw failure;
             }
+        }
+    }
+
+    /** 丢失回执时外层重试仍从首片重新确认进度，整个过程使用同一份不可变的内容及基础摘要。 */
+    private ControlMessage sendDocument(ControlConnection connection, Change file, UUID merge,
+                                        BooleanSupplier current) throws Exception {
+        String digest = Sha256.hex(file.bytes());
+        int offset = 0;
+        while (true) {
+            if (!current.getAsBoolean()) throw new IOException("传输期间世界文档所属会话失效");
+            var message = EnvironmentUploadBatch.part(file, merge, digest, offset);
+            var reply = connection.request(message).get(20, TimeUnit.SECONDS);
+            if (reply.type() != MessageType.ENV_UPLOAD_RESULT) throw new IOException("存档片段回执类型错误");
+            String status = JsonUtil.getString(reply.json(), "status", "");
+            if (!status.equals("partial")) {
+                if ((status.equals("applied") || status.equals("unchanged"))
+                        && offset + message.binary().length != file.size()) throw new IOException("存档片段提前完成");
+                return reply;
+            }
+            int next = JsonUtil.getInt(reply.json(), "nextOffset", -1);
+            if (next <= offset || next >= file.size() || next % EnvironmentUploadBatch.PART_BYTES != 0)
+                throw new IOException("存档片段回执偏移非法");
+            offset = next;
         }
     }
 

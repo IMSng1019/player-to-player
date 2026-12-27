@@ -22,8 +22,8 @@ public final class EnvironmentPathPolicy {
      * stats、advancements 下的玩家 UUID 文件随玩家状态传输，同名目录中的其他模组资源仍可同步。
      */
     private static final List<String> WORLD_STATE_PATHS = List.of(
-            "level.dat", "level.dat_old", "session.lock", "playerdata", "dimensions",
-            "region", "entities", "poi", "DIM-1", "DIM1",
+            "level.dat", "level.dat_old", "session.lock", "playerdata",
+            "region", "entities", "poi",
             WorldSavedData.INDEX, WorldSavedData.CONFLICTS,
             imsng.player_to_player.metadata.MetadataFiles.CACHE_IDENTITY,
             imsng.player_to_player.world.WorldIdentityMarker.INSTANCE_FILE);
@@ -185,6 +185,15 @@ public final class EnvironmentPathPolicy {
      * 玩家状态原子替换的中间文件在扫描与复制之间消失，或触发无意义的环境更新。
      */
     public boolean includes(String relativePath) {
+        return includes(relativePath, false);
+    }
+
+    /** 维度的目录遍历和文件检查分开，不能因允许走到 data/ 就公开整个维度。 */
+    public boolean includesDirectory(String relativePath) {
+        return includes(relativePath, true);
+    }
+
+    private boolean includes(String relativePath, boolean directory) {
         String normalized = normalize(relativePath);
         String lower = normalized.toLowerCase(Locale.ROOT);
         if (lower.isEmpty() || lower.endsWith(".tmp") || lower.endsWith(".p2p-tmp")) {
@@ -192,6 +201,12 @@ public final class EnvironmentPathPolicy {
         }
         // 音量、语言和按键属于每位玩家自己的设置，不能被打包下发或推动环境版本。
         if (ClientLocalSettings.isLocalPath(lower) || privatePath(lower)) return false;
+        for (String prefix : worldPrefixes) {
+            if (lower.startsWith(prefix)) {
+                if (!SavedDataPaths.dimensionEntry(lower.substring(prefix.length()), directory)) return false;
+                break;
+            }
+        }
         int slash = lower.lastIndexOf('/');
         if (slash > 0 && lower.endsWith(".json") && profileDirectories.contains(lower.substring(0, slash))
                 && PLAYER_PROFILE.matcher(lower.substring(slash + 1)).matches()) return false;

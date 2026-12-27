@@ -21,6 +21,43 @@ class WorldSavedDataTest {
     private static final String WORLD = "saves/custom";
     private static final String FILE = WORLD + "/data/mod.dat";
 
+    @Test void managedWorldDocumentsUseSegmentBoundariesAndKeepDimensionIdentity() throws Exception {
+        var files = new TreeMap<String, String>();
+        for (String path : List.of("data.dat", "data/quests.json", "data/map_widgets.dat",
+                "data/example/scoreboard.dat", "data/example/map_42.dat", "data/command_storage_meta.json",
+                "DIM1/data/state.dat", "DIM-1/data/state.dat", "dimensions/example/sky/island/data/state.dat")) {
+            files.put(WORLD + "/" + path, path);
+            assertTrue(WorldSavedData.isManaged(WORLD + "/" + path, WORLD), path);
+        }
+        update(files);
+        for (String value : files.values()) assertEquals(value, read(value));
+        WorldSavedData.recordInitial(save);
+        assertEquals(manifest(files).files(), WorldSavedData.startupFiles(save, WORLD));
+        update(Map.of());
+        for (String value : files.values()) assertFalse(Files.exists(save.resolve(value)));
+        for (String path : List.of("level.dat", "level77.dat", "data/map_12.dat", "data/map_-1.dat",
+                "data/command_storage_demo.dat", "DIM1/data/chunks.dat", "DIM1/data/raids_end.dat",
+                "DIM-1/region/a.mca", "dimensions/foo/bar/poi/data/record.dat", "dimensions/x/data/mod.dat",
+                "dimensions/foo/bar/data/../../evil.dat", "DIM1/data/side.db", "DIM1/data/secret.key",
+                "DIM1/data/.priv.dat", "data/data.dat.tmp", "dimensions/foo/bar/data/logic.js")) {
+            assertFalse(WorldSavedData.isManaged(WORLD + "/" + path, WORLD), path);
+        }
+    }
+
+    @Test void readOnlySubtreesQuarantineUnindexedStraysWithoutTouchingWritableOrVanillaFiles() throws Exception {
+        for (String path : List.of("data/local.dat", "DIM-1/data/new.dat", "data/chunks.dat",
+                "data/writable/keep.dat", "other/pending.json", "dimensions/demo/moon/region/keep.mca"))
+            write(save.resolve(path), "local");
+        WorldSavedData.refresh(save, WORLD, manifest(Map.of()), () -> true, prepare(Map.of()),
+                List.of(WORLD + "/data", WORLD + "/DIM-1/data"), List.of(WORLD + "/data/writable"));
+        for (String path : List.of("data/local.dat", "DIM-1/data/new.dat")) {
+            assertFalse(Files.exists(save.resolve(path)), path);
+            assertEquals("local", read(WorldSavedData.CONFLICTS + "/" + Sha256.hex("local") + "/" + path));
+        }
+        for (String path : List.of("data/chunks.dat", "data/writable/keep.dat", "other/pending.json",
+                "dimensions/demo/moon/region/keep.mca")) assertEquals("local", read(path));
+    }
+
     @Test void explicitlyReadOnlySavedDataCannotCarryAnUnuploadedLocalChangeIntoPromotion() throws Exception {
         write(save.resolve("data/mod.dat"), "authority");
         write(save.resolve("data/other.dat"), "baseline");
@@ -52,7 +89,7 @@ class WorldSavedDataTest {
         assertEquals("local", read(WorldSavedData.CONFLICTS + "/" + Sha256.hex("local") + "/" + name));
         for (String path : List.of("level.dat", "entities/r.mca", "region/r.mca", "datapacks/test/data.json",
                 "serverconfig/test.json", "playerdata/player.dat", "advancements/user.json", "stats/user.json",
-                "dimensions/mod/moon/data/test.dat", "DIM1/data/mod.dat", "ExampleMod/test.db", "mod/hook.js")) {
+                "dimensions/mod/moon/data/chunks.dat", "DIM1/data/raids_end.dat", "ExampleMod/test.db", "mod/hook.js")) {
             assertFalse(WorldSavedData.isManaged(WORLD + "/" + path, WORLD), path);
         }
     }
@@ -156,7 +193,7 @@ class WorldSavedDataTest {
         assertTrue(WorldSavedData.isManaged(WORLD + "/data/mod/nested.dat", WORLD));
         for (String name : List.of("chunks.dat", "raids.dat", "raids_end.dat", "scoreboard.dat", "random_sequences.dat",
                 "command_storage_test.dat", "idcounts.dat", "MAP_42.DAT", "../mod.dat", "sub//mod.dat",
-                "mod.dat.tmp", "mod.jar", "config.json")) {
+                "mod.dat.tmp", "mod.jar", "config.js")) {
             assertFalse(WorldSavedData.isManaged(WORLD + "/data/" + name, WORLD), name);
         }
         assertFalse(WorldSavedData.isManaged("world/data/mod.dat", WORLD));

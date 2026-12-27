@@ -19,13 +19,27 @@ public final class WorkerData {
     private final Path overlay;
     private final Set<String> replacements;
     private final boolean changed;
+    private final UUID documentSession;
 
     private WorkerData(EnvironmentManifest manifest, Path overlay, Set<String> replacements, boolean changed) {
+        this(manifest, overlay, replacements, changed, null);
+    }
+
+    private WorkerData(EnvironmentManifest manifest, Path overlay, Set<String> replacements, boolean changed,
+                       UUID documentSession) {
         this.manifest = manifest;
         this.overlay = overlay;
         this.replacements = Set.copyOf(replacements);
         this.changed = changed;
+        this.documentSession = documentSession;
     }
+
+    /** 只随本次持有目录锁的晋升传递，不缓存到静态环境或下一个计算进程。 */
+    WorkerData withDocumentSession(UUID session) {
+        return new WorkerData(manifest, overlay, replacements, changed, session);
+    }
+
+    public UUID documentSession() { return documentSession; }
 
     public EnvironmentManifest manifest() { return manifest; }
     public boolean changed() { return changed; }

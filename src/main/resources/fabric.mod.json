@@ -11,6 +11,11 @@
 	"license": "MIT",
 	"icon": "assets/player_to_player/icon.png",
 	"environment": "*",
+	"custom": {
+		"lithium:options": {
+			"mixin.world.tick_scheduler": false
+		}
+	},
 	"entrypoints": {
 		"preLaunch": [
 			"imsng.player_to_player.env.ClientRuntimeStartup"

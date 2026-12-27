@@ -141,9 +141,14 @@ public final class GroupServerHooks {
         });
 
         ServerTickEvents.START_SERVER_TICK.register(DurableTicks::begin);
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(
+                imsng.player_to_player.saveddata.WorldDataClient::detach);
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             IdleTicketClient.tick(server);
             imsng.player_to_player.metadata.MetadataEvents.tickWorker(server);
+            if (GroupRuntime.isManagedServer(server))
+                imsng.player_to_player.saveddata.WorldDataClient.tick(server, GroupRuntime.conn(),
+                        imsng.player_to_player.metadata.MetadataClient.snapshot());
             LocalPermissions.onServerTick(server);
             reportPositions(server);
             DurableTicks.end(server);

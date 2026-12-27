@@ -41,6 +41,10 @@ public final class EnvironmentLiveUpdates {
         });
         // 捕获本次会话，不能在旧 worker 停止时通过全局 active 把旧世界文件回传给新服务器。
         WorkerProcess.setStoppedFlush(path -> flushSession(session, path));
+        WorkerProcess.setDocumentFlush(path -> CompletableFuture.runAsync(() -> {
+            try { session.upload(path, true, true); }
+            catch (Exception failure) { throw new java.util.concurrent.CompletionException(failure); }
+        }, ThreadPools.io()));
         session.timer = ThreadPools.scheduler().scheduleWithFixedDelay(session::tick, 10, 10, TimeUnit.SECONDS);
     }
 
@@ -134,17 +138,25 @@ public final class EnvironmentLiveUpdates {
 
         /** 路径相同不代表还是同一子服，取代次并跨越每次网络等待检查。 */
         void upload(Path runtime, boolean stopped) throws Exception {
+            upload(runtime, stopped, false);
+        }
+
+        void upload(Path runtime, boolean stopped, boolean documentsOnly) throws Exception {
             UUID generation = WorkerProcess.currentRuntimeId();
             Path save = WorkerProcess.currentSaveDirectory();
             ControlConnection target = WorkerProcess.uploadConnection();
             UUID merge = WorkerProcess.retiredMerge();
-            if (generation == null || target == null || !ownsRuntime(runtime)) return;
+            if (generation == null || target == null || !ownsRuntime(runtime)) {
+                if (documentsOnly) throw new java.io.IOException("交接期间计算实例已变更");
+                return;
+            }
             java.util.function.BooleanSupplier sameWorker = () ->
                     generation.equals(WorkerProcess.currentRuntimeId()) && ownsRuntime(runtime)
                     && Objects.equals(save, WorkerProcess.currentSaveDirectory());
             java.util.function.BooleanSupplier canSend = () -> target == WorkerProcess.uploadConnection() && target.isOpen()
                     && Objects.equals(merge, WorkerProcess.retiredMerge());
-            if (stopped) uploads.flush(target, generation, runtime, save, merge, sameWorker, canSend);
+            if (documentsOnly) uploads.flushDocuments(target, generation, runtime, save, sameWorker, canSend);
+            else if (stopped) uploads.flush(target, generation, runtime, save, merge, sameWorker, canSend);
             else if (merge == null) uploads.poll(target, generation, runtime, save, sameWorker, canSend);
         }
 

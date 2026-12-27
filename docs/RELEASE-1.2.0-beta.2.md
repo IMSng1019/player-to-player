@@ -1,6 +1,13 @@
 # 金织 1.2.0-beta.2 联测说明
 
-> 此版本号下还有后续环境系统开发构建。若使用带 `check` 和 `launch` 的 JAR，请参考[分端部署指南](ENVIRONMENT_ROLES.md)以及[对应构建的摘要与实测](verification/2026-12-27-environment-upgrade.md)。本页原有发行摘要和历史数据保留供旧包核对。
+> 当前世界文档修复构建保留 v15，跨组共享默认关闭。启用说明见[世界文档指南](WORLD_DOCUMENTS.md)，验证组合及边界见[修复验收](verification/2026-12-27-world-documents.md)。升级前请阅读[分端部署指南](ENVIRONMENT_ROLES.md)。
+
+| 世界文档修复构建 | 当前文件 |
+| --- | --- |
+| JAR | `player_to_player-1.2.0-beta.2.jar` |
+| SHA-256 | `ef1185c1276fde8f3db327b486cce89cc0f163604ee1d6cc8c44fb48360b674f` |
+
+下文原有发行摘要与历史实测仅供早期同名构建对照。文件选择以实际校验值为准。
 
 适用于 Minecraft Java 1.20.4、Java 17 和 Fabric。本次联测使用 Fabric Loader 0.19.3 与 Fabric API 0.97.3+1.20.4。控制协议为 **v15**，中心服、中转服和所有玩家端都要换成同一份 JAR。
 

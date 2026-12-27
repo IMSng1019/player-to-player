@@ -966,7 +966,8 @@ public final class SplitMonitor {
             GroupRuntime.setTickFrozen(true);
         }
         operation.metadataFlushPending = true;
-        MetadataEvents.flushTransferState(operation.server)
+        imsng.player_to_player.runtime.WorkerBootstrap.flushWorldDocuments(operation.server)
+                .thenCompose(ignored -> MetadataEvents.flushTransferState(operation.server))
                 .thenCompose(durable -> MetadataClient.synchronize(operation.server, operation.connection).thenApply(applied -> {
                     if (!MetadataTransferFence.of(durable).coveredBy(applied))
                         throw new IllegalStateException("分离模拟字段未达到已提交尾部版本");
