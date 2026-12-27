@@ -91,4 +91,102 @@ class RedstoneOrderTest {
         terrain.put(ChunkState.KEY, state);
         assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
     }
+
+    @Test void liveBlockEntityStateMustMatchOneRealBlockEntityInTheSameColumn() {
+        var terrain = new CompoundTag();
+        var blocks = new ListTag();
+        var piston = task(one, "ignored");
+        piston.putString("id", "minecraft:piston");
+        piston.putFloat("progress", 0.5F);
+        blocks.add(piston);
+        var hopper = task(two, "ignored");
+        hopper.putString("id", "minecraft:hopper");
+        blocks.add(hopper);
+        terrain.put("block_entities", blocks);
+        var state = ChunkState.columns(null, null);
+        var timing = new CompoundTag();
+        timing.putUUID("origin", a);
+        timing.putLong("tick", 90);
+        var entries = new ListTag();
+        var moving = new CompoundTag();
+        moving.putLong("pos", one.asLong());
+        moving.putInt("rank", 51);
+        moving.putFloat("motion", 1);
+        moving.putBoolean("ticked", true);
+        entries.add(moving);
+        var other = new CompoundTag();
+        other.putLong("pos", two.asLong());
+        other.putInt("rank", 42);
+        entries.add(other);
+        timing.put("tickers", entries);
+        state.put("timing", timing);
+        terrain.put(ChunkState.KEY, state);
+        assertDoesNotThrow(() -> ChunkState.validate(pos, terrain));
+        for (float invalid : new float[]{Float.NaN, Float.POSITIVE_INFINITY, -1, 0, 1.1F}) {
+            moving.putFloat("motion", invalid);
+            assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        }
+        moving.putFloat("motion", 1);
+        other.putInt("rank", 51);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        other.putInt("rank", 42);
+        for (BlockPos invalid : List.of(one, one.above(), one.east())) {
+            other.putLong("pos", invalid.asLong());
+            assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        }
+        other.putLong("pos", two.asLong());
+        piston.putString("id", "minecraft:hopper");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+    }
+
+    @Test void torchHistoryIsBoundedByVanillaWindowAndSortedOldestFirst() {
+        var terrain = new CompoundTag();
+        var state = ChunkState.columns(null, null);
+        var timing = new CompoundTag();
+        timing.putUUID("origin", a);
+        timing.putLong("tick", 150L);
+        timing.putLongArray("torches", new long[]{one.asLong(), two.asLong(), one.asLong()});
+        timing.putByteArray("ages", new byte[]{60, 4, 0});
+        state.put("timing", timing);
+        terrain.put(ChunkState.KEY, state);
+        assertDoesNotThrow(() -> ChunkState.validate(pos, terrain));
+        for (var invalid : List.of(new byte[]{61, 4, 0}, new byte[]{60, 0, 4},
+                new byte[]{60, 4, -1}, new byte[]{60, 4})) {
+            timing.putByteArray("ages", invalid);
+            assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        }
+        timing.putByteArray("ages", new byte[]{60, 4, 0});
+        timing.putLongArray("torches", new long[]{one.east().asLong(), two.asLong(), one.asLong()});
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        timing.remove("torches");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+    }
+
+    @Test void ordinaryUnloadAgesEvenAtTheLastTickOfTheBurnoutWindow() {
+        assertEquals(0, RedstoneTorchHistory.elapsed(1, 3));
+        assertEquals(60, RedstoneTorchHistory.elapsed(101, 41));
+        assertEquals(61, RedstoneTorchHistory.elapsed(102, 41));
+        assertEquals(61, RedstoneTorchHistory.elapsed(Long.MAX_VALUE, Long.MIN_VALUE));
+    }
+
+    @Test void invalidActivationCannotHoldUnrelatedChunks() {
+        var terrain = new CompoundTag();
+        var state = ChunkState.columns(null, null);
+        var timing = new CompoundTag();
+        timing.putUUID("origin", a);
+        timing.putLong("tick", 2);
+        timing.putBoolean("live", true);
+        state.put("timing", timing);
+        terrain.put(ChunkState.KEY, state);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain),
+                "空运行态不应让接管端延迟正常世界");
+        timing.putLongArray("torches", new long[]{one.asLong()});
+        timing.putByteArray("ages", new byte[]{1});
+        assertDoesNotThrow(() -> ChunkState.validate(pos, terrain));
+        timing.putBoolean("ageWhileUnloaded", true);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+        timing.remove("live");
+        timing.putByte("ageWhileUnloaded", (byte) 2);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, terrain));
+    }
 }

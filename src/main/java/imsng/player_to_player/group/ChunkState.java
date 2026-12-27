@@ -55,6 +55,19 @@ public final class ChunkState {
     }
 
     public static CompoundTag snapshot(ServerLevel level, ChunkAccess chunk) {
+        return snapshot(level, chunk, true);
+    }
+
+    /**
+     * 失去原版票据的真实卸载。计划刻仍由原版逐列保存相对延迟，重载时由 unpack
+     * 重新分配负序号。仅在冻结交权或制作可接管的检查点时保留连续模拟的内存状态。
+     * 维度队列中的方块事件在原版卸载后仍然存在，两条路径都要交还给中心。
+     */
+    public static CompoundTag unloadSnapshot(ServerLevel level, ChunkAccess chunk) {
+        return snapshot(level, chunk, false);
+    }
+
+    private static CompoundTag snapshot(ServerLevel level, ChunkAccess chunk, boolean continuous) {
         // 结构起点的 holder 也可能读到了 FULL 存档。包装类只转发部分方法，直接写它
         // 会丢失居住时间、方块实体位置及待后处理位置。解包不会把这列提升为活动区块。
         if (chunk instanceof ImposterProtoChunk imposter) chunk = imposter.getWrapped();
@@ -65,7 +78,7 @@ public final class ChunkState {
         CompoundTag terrain = GroupRuntime.isManagedLevel(level) && level.getServer().isSameThread()
                 ? UniformSectionPacking.capture(() -> ChunkSerializer.write(level, current))
                 : ChunkSerializer.write(level, current);
-        return attach(level, current.getPos(), terrain);
+        return attach(level, current.getPos(), terrain, continuous);
     }
 
     /**
@@ -73,11 +86,13 @@ public final class ChunkState {
      * 才复制内容，避免给每一列都额外缓存一份完整 NBT。回调的生命周期由原版掌管。
      */
     private record DeferredPostLoad(LevelChunk.PostLoadProcessor original, ListTag blocks,
-                                    ListTag legacyEntities, BitSet lights) implements LevelChunk.PostLoadProcessor {
+                                    ListTag legacyEntities, BitSet lights, CompoundTag timing)
+            implements LevelChunk.PostLoadProcessor {
         @Override
         public void run(LevelChunk chunk) {
             // 纯光照列的原版回调为空。仍使用相同的 postLoad 生命周期释放区段位图。
             if (original != null) original.run(chunk);
+            if (timing != null) RedstoneBlockEntities.restore(chunk, timing);
         }
     }
 
@@ -87,7 +102,7 @@ public final class ChunkState {
         var legacy = tag.getList("entities", Tag.TAG_COMPOUND);
         BitSet lights = tag.getBoolean("isLightOn") ? lightLayers(tag) : null;
         if (blocks.isEmpty() && legacy.isEmpty() && lights == null) return original;
-        return new DeferredPostLoad(original, blocks, legacy, lights);
+        return new DeferredPostLoad(original, blocks, legacy, lights, RedstoneOrder.deferred(tag));
     }
 
     /** 未消费的旧版地形内嵌实体仍归原版 postLoad 处理，不能混入独立 entities 区域文件。 */
@@ -95,6 +110,7 @@ public final class ChunkState {
         if (!(processor instanceof DeferredPostLoad pending)) return;
         restoreDeferredList(tag, "block_entities", pending.blocks(), true);
         restoreDeferredList(tag, "entities", pending.legacyEntities(), false);
+        if (pending.timing() != null) RedstoneOrder.retain(tag, pending.timing());
         if (pending.lights() != null && tag.getBoolean("isLightOn")) {
             // queueSectionData 异步排队，刚刚读到的光层有可能还无法从光照引擎取回。
             // 快照缺层时撤掉完成标记，由下次原版 LIGHT 阶段重算。绝不覆盖较新的光照。
@@ -152,13 +168,18 @@ public final class ChunkState {
 
     /** 调用者传入独立的地形标签，避免将网络扩展写入 Worker 本地原版存档。 */
     public static CompoundTag attach(ServerLevel level, ChunkPos pos, CompoundTag terrain) {
+        return attach(level, pos, terrain, true);
+    }
+
+    private static CompoundTag attach(ServerLevel level, ChunkPos pos, CompoundTag terrain, boolean continuous) {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程捕获状态");
         CompoundTag state = columns(captureEntities(level, pos), capturePoi(level, pos));
         var events = new ListTag();
         var order = new ArrayList<Integer>();
+        var timeline = RedstoneOrder.timeline(level);
         int ordinal = 0;
         for (BlockEventData event : ((LevelStateAccess) level).player_to_player$blockEvents()) {
-            int rank = ordinal++;
+            int rank = timeline.rank(event, ordinal++);
             if (!inside(pos, event.pos())) continue;
             order.add(rank);
             CompoundTag encoded = new CompoundTag();
@@ -169,7 +190,8 @@ public final class ChunkState {
             events.add(encoded);
         }
         if (!events.isEmpty()) state.put(EVENTS, events);
-        RedstoneOrder.attach(level, terrain, state, order.stream().mapToInt(Integer::intValue).toArray());
+        RedstoneOrder.attach(level, pos, terrain, state, order.stream().mapToInt(Integer::intValue).toArray(),
+                continuous && IdleTicketClient.continues(level, pos));
         ChunkTickets.capture(level, pos, state);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
         ChunkDataRegistry.INSTANCE.save(level, pos, state);
@@ -344,8 +366,7 @@ public final class ChunkState {
         entityCache(level).player_to_player$install(pos.toLong(), (CompoundTag) state.get(ENTITIES),
                 terrain.map(tag -> tag.getLong("LastUpdate")).orElse(0L));
         var events = ((LevelStateAccess) level).player_to_player$blockEvents();
-        events.removeIf(event -> inside(pos, event.pos()));
-        RedstoneOrder.install(level, terrain.orElse(null), state, events, pending);
+        RedstoneOrder.install(level, pos, terrain.orElse(null), state, events, pending);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.install(level, pos, state);
         ChunkDataRegistry.INSTANCE.load(level, pos, state);
         terrain.ifPresent(tag -> tag.remove(KEY));
@@ -367,6 +388,7 @@ public final class ChunkState {
     }
 
     public static void forget(ServerLevel level, long key) {
+        RedstoneOrder.forget(level, key);
         ChunkDataRegistry.INSTANCE.forget(level, key);
         entityCache(level).player_to_player$forget(key);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.forget(level, key);

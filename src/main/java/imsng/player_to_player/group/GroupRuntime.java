@@ -596,7 +596,7 @@ public final class GroupRuntime {
         if (manifest == null || managedServer != server) {
             return;
         }
-        IdleTicketClient.captureExit(server);
+        IdleTicketClient.captureExit(server, manifest);
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (manifest.playerIds().contains(player.getUUID())) {
                 exitPlayers.put(player.getUUID(),
@@ -725,7 +725,9 @@ public final class GroupRuntime {
                 if (!isManagedLevel(level)) {
                     throw new IllegalStateException("区块所属世界已不再受组运行时接管");
                 }
-                future.complete(ChunkState.snapshot(level, chunk));
+                // 分离会先冻结演算，再用原版卸载链交权。正常走远则必须使用真正的卸载语义。
+                future.complete(isTickFrozen() ? ChunkState.snapshot(level, chunk)
+                        : ChunkState.unloadSnapshot(level, chunk));
             } catch (Throwable error) {
                 future.completeExceptionally(error);
             }

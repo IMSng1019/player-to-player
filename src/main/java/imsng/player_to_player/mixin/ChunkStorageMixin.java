@@ -3,6 +3,7 @@ package imsng.player_to_player.mixin;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkUploadService;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RedstoneOrder;
 import imsng.player_to_player.registry.ChunkKey;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ChunkMap;
@@ -55,20 +56,24 @@ public abstract class ChunkStorageMixin {
             return;
         }
         ServerLevel level = ((ChunkMapAccess) this).player_to_player$level();
-        if (!GroupRuntime.isManagedLevel(level)) {
+        if (!GroupRuntime.isManagedLevel(level) || tag == null) {
             return; // 非组接管：物理服务端写回 / 单人游戏，均放行不上行
         }
-        ChunkUploadService uploads = GroupRuntime.uploads();
-        if (GroupRuntime.writerRetired() || uploads == null || tag == null) {
-            return;
+        try {
+            ChunkUploadService uploads = GroupRuntime.uploads();
+            if (GroupRuntime.writerRetired() || uploads == null) return;
+            ChunkKey key = new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);
+            var releases = GroupRuntime.preUnloads();
+            // 最终态已由可靠释放流程接管，原版随后的本地保存不再排一份普通上行。
+            if (releases != null && releases.isReleasing(key)) return;
+            // 强同步时 FULL 列随时间帧提交。退出快照仍由原有可靠尾部路径捕获。
+            if (imsng.player_to_player.group.DurableTicks.enabled() && !GroupRuntime.isExitDraining()
+                    && ("minecraft:full".equals(tag.getString("Status")) || "full".equals(tag.getString("Status")))) return;
+            uploads.enqueue(key, ChunkState.attach(level, pos, tag.copy()));
+        } finally {
+            // 网络快照消费临时序号后，交给原版 IOWorker 的本地备份只保留原版读档信息。
+            // 未走普通上行的卸载、逐刻提交和退休保存同样要清理。
+            RedstoneOrder.clearTransient(tag);
         }
-        ChunkKey key = new ChunkKey(level.dimension().location().toString(), pos.x, pos.z);
-        var releases = GroupRuntime.preUnloads();
-        // 最终态已由可靠释放流程接管，原版随后的本地保存不再排一份普通上行。
-        if (releases != null && releases.isReleasing(key)) return;
-        // 强同步时 FULL 列随时间帧提交。退出快照仍由原有可靠尾部路径捕获。
-        if (imsng.player_to_player.group.DurableTicks.enabled() && !GroupRuntime.isExitDraining()
-                && ("minecraft:full".equals(tag.getString("Status")) || "full".equals(tag.getString("Status")))) return;
-        uploads.enqueue(key, ChunkState.attach(level, pos, tag.copy()));
     }
 }

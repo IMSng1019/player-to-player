@@ -21,6 +21,20 @@ class IdleTicketClientTest {
     private static final ChunkTickets.Snapshot PORTAL = new ChunkTickets.Snapshot(false, List.of(
             new ChunkTickets.Portal(new BlockPos(-32, 64, 48), 3, 17)));
 
+    @Test void lastPlayerExitKeepsOnlyFullColumnsOfSurvivingTicketsInTheirOwnDimensions() {
+        var portal = new CompoundTag();
+        var forced = new CompoundTag();
+        var pos = new ChunkPos(KEY.x(), KEY.z());
+        ChunkTickets.write(pos, portal, PORTAL);
+        ChunkTickets.write(pos, forced, new ChunkTickets.Snapshot(true, List.of()));
+        var retained = IdleTicketClient.retainedColumns(java.util.Map.of(KEY, portal, OTHER, forced));
+        assertEquals(49 + 25, retained.size());
+        assertTrue(retained.contains(new ChunkKey(KEY.dimension(), 1, 6)));
+        assertFalse(retained.contains(new ChunkKey(OTHER.dimension(), 1, 6)));
+        assertTrue(retained.contains(new ChunkKey(OTHER.dimension(), 0, 5)));
+        assertTrue(IdleTicketClient.retainedColumns(java.util.Map.of(KEY, new CompoundTag())).isEmpty());
+    }
+
     @Test
     void repeatedCenterPollDoesNotRenewExpiredPortal() {
         var state = new IdleTicketClient.Assignments();

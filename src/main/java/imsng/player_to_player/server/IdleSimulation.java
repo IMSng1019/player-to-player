@@ -239,14 +239,15 @@ public final class IdleSimulation {
 
     public static void unloading(ServerLevel level, ChunkAccess chunk) {
         var idle = current;
-        if (owns(level) && !idle.frozen.contains(key(level, chunk.getPos()))) idle.capture(level, chunk);
+        if (owns(level) && !idle.frozen.contains(key(level, chunk.getPos())))
+            idle.capture(level, chunk, idle.phase == Phase.DRAINING);
     }
 
-    private void capture(ServerLevel level, ChunkAccess chunk) {
+    private void capture(ServerLevel level, ChunkAccess chunk, boolean continuous) {
         if (chunk instanceof ImposterProtoChunk imposter) chunk = imposter.getWrapped();
         if (!(chunk instanceof LevelChunk) && (!chunk.isUnsaved() || chunk.getStatus() == ChunkStatus.EMPTY)) return;
         ChunkKey key = key(level, chunk.getPos());
-        CompoundTag snapshot = ChunkState.snapshot(level, chunk);
+        CompoundTag snapshot = continuous ? ChunkState.snapshot(level, chunk) : ChunkState.unloadSnapshot(level, chunk);
         CompoundTag tickets = frozenTickets.remove(key);
         if (tickets != null) ChunkTickets.preserve(tickets, snapshot.getCompound(ChunkState.KEY));
         pending.put(key, snapshot);
@@ -261,7 +262,7 @@ public final class IdleSimulation {
             for (ChunkHolder holder : holders) {
                 ChunkAccess chunk = holder.getChunkToSave().getNow(null);
                 if (chunk == null && holder.getLastAvailable() instanceof LevelChunk full) chunk = full;
-                if (chunk != null) capture(level, chunk);
+                if (chunk != null) capture(level, chunk, true);
             }
         }
     }

@@ -1,15 +1,19 @@
 package imsng.player_to_player.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
+import imsng.player_to_player.group.ChunkTickets;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RedstoneActivation;
 import imsng.player_to_player.world.SpawnChunkPolicy;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,7 +72,47 @@ import java.util.function.BooleanSupplier;
  * </ul>
  */
 @Mixin(ServerLevel.class)
-public abstract class ServerLevelMixin {
+public abstract class ServerLevelMixin implements RedstoneActivation.Owner {
+
+    @Unique private final RedstoneActivation player_to_player$machines = new RedstoneActivation();
+    @Unique private boolean player_to_player$dispatching;
+
+    @Override public RedstoneActivation player_to_player$redstone() {
+        return player_to_player$machines;
+    }
+
+    /** 只有已登记的在线交接列延迟解包，等待期间仍由原版 SavedTick 保管剩余时间与去重键。 */
+    @WrapWithCondition(method = "startTickingChunk", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/chunk/LevelChunk;unpackTicks(J)V"))
+    private boolean player_to_player$unpackWhenReady(LevelChunk chunk, long time) {
+        return !player_to_player$machines.defer(chunk.getPos().toLong());
+    }
+
+    /** 等到方块、流体、事件及方块实体都能参与同一刻，再一起恢复。 */
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V", ordinal = 0))
+    private void player_to_player$beginRedstone(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        player_to_player$machines.begin((ServerLevel) (Object) this);
+        player_to_player$dispatching = true;
+    }
+
+    /** 仅在本轮世界演算内挡住晚到列，原版对票据、区块加载和登录准备的判断仍然可见。 */
+    @ModifyReturnValue(method = "shouldTickBlocksAt(J)Z", at = @At("RETURN"))
+    private boolean player_to_player$holdArrivals(boolean allowed, long pos) {
+        return allowed && (!player_to_player$dispatching || !player_to_player$machines.waiting(pos));
+    }
+
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("RETURN"))
+    private void player_to_player$endRedstone(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        player_to_player$dispatching = false;
+    }
+
+    /** 保留原版方块实体的遍历、移除和票据判断。 */
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerLevel;tickBlockEntities()V"))
+    private void player_to_player$prepareTickers(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        player_to_player$machines.beforeBlockEntities((ServerLevel) (Object) this);
+    }
 
     @Unique
     private static final Logger player_to_player$LOGGER =
@@ -136,6 +180,7 @@ public abstract class ServerLevelMixin {
         // 完全一致 —— 保留区块服务与实体装载，玩家画面不断连，只是世界静止。
         if (ctx.isClient() && GroupRuntime.isManagedLevel(self)
                 && !GroupRuntime.canSimulate()) {
+            ChunkTickets.holdPortalsForMaintenance(self);
             self.getChunkSource().tick(hasTimeLeft, false);
             this.entityManager.tick();
             ci.cancel();

@@ -49,6 +49,8 @@ public final class IdleTicketClient {
     private final Set<ChunkKey> observed = new HashSet<>();
     private final Map<ChunkKey, ChunkTickets.Snapshot> candidates = new HashMap<>();
     private final Map<ChunkKey, CompoundTag> closing = new HashMap<>();
+    /** 仅在末位玩家离开、原版即将清除票据时填写，其他交接不改变连续性。 */
+    private Set<ChunkKey> continuingAtExit;
     private CompletableFuture<ControlMessage> request;
     private ChunkClaimClient.InheritedReview reviewing;
     private int delay;
@@ -329,7 +331,7 @@ public final class IdleTicketClient {
      * 必须早于原版 removeTicketsOnClosing。同一列的地形可能从未变脏，也要保存票据变动；
      * 已移除的 /forceload 和已到期的 PORTAL 也要送空状态，以清掉中心上一次存盘的标记。
      */
-    static void captureExit(MinecraftServer server) {
+    static void captureExit(MinecraftServer server, ExitManifest manifest) {
         IdleTicketClient client = current;
         if (client == null || client.server != server || client.stopping) return;
         client.stopping = true;
@@ -346,6 +348,14 @@ public final class IdleTicketClient {
             ChunkTickets.Snapshot pending = client.assignments.resolve(key, client.candidates.get(key));
             if (pending != null && !ChunkTickets.read(pos, state).active()) ChunkTickets.write(pos, state, pending);
             client.closing.put(key, state);
+        }
+        // 先汇齐各维度的票据，才能决定另一列是否属于仍在运行的机器。
+        if (manifest.playerIds().size() == 1) client.continuingAtExit = retainedColumns(client.closing);
+        for (var entry : client.closing.entrySet()) {
+            ChunkKey key = entry.getKey();
+            ServerLevel level = client.levels.get(key.dimension());
+            ChunkPos pos = new ChunkPos(key.x(), key.z());
+            CompoundTag state = entry.getValue();
             var chunk = level.getChunkSource().getChunkNow(pos.x, pos.z);
             if (chunk != null) {
                 GroupRuntime.recordExitChunk(key, ChunkState.snapshot(level, chunk));
@@ -359,6 +369,29 @@ public final class IdleTicketClient {
                 }
             }
         }
+    }
+
+    /**
+     * 原版 FORCED 是 ENTITY_TICKING 级，距 FULL 两层，PORTAL 为三层。票据按棋盘距离
+     * 传播，包含对角线。仅判断哪些已有区块保留内存状态，不创建新票据也不扩大占用。
+     */
+    static Set<ChunkKey> retainedColumns(Map<ChunkKey, CompoundTag> tickets) {
+        Set<ChunkKey> result = new HashSet<>();
+        tickets.forEach((key, state) -> {
+            var snapshot = ChunkTickets.read(new ChunkPos(key.x(), key.z()), state);
+            if (!snapshot.active()) return;
+            int radius = snapshot.portals().isEmpty() ? 2 : snapshot.portals().get(0).radius();
+            for (int dx = -radius; dx <= radius; ++dx)
+                for (int dz = -radius; dz <= radius; ++dz)
+                    result.add(new ChunkKey(key.dimension(), key.x() + dx, key.z() + dz));
+        });
+        return result;
+    }
+
+    static boolean continues(ServerLevel level, ChunkPos pos) {
+        var client = current;
+        return client == null || client.server != level.getServer() || client.continuingAtExit == null
+                || client.continuingAtExit.contains(key(level, pos));
     }
 
     /** 每一次保存都只替换票据子字段，保留停服末尾最新的实体、地形、POI 等变化。 */

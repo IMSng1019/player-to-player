@@ -24,7 +24,7 @@
 - **模组数据接口**。第三方模组可通过 [ChunkDataAdapter](docs/CHUNK_ADAPTERS.md) 保存区块状态，或通过 [GlobalData](docs/GLOBAL_DATA.md) 让多个组按版本更新共享文档。
 - **[世界存档与跨组共享](docs/WORLD_DOCUMENTS.md)**。受管文件覆盖存档根和各维度扩展数据。中心确认更新后会阻止旧缓存覆盖。服主可按需开启 `sharedWorldDocuments`，让计算组共享地图编号与内容、计分板、命令存储以及已授权的标准 SavedData。默认关闭。
 - **跨组自然生成**。中心按维度和生物类别分配额度，原版的局部密度和生成条件照常生效。见[自然生成上限](docs/GLOBAL_SPAWNING.md)。
-- **跨区块红石**。保留来自同一来源的方块和流体计划刻顺序、待处理方块事件。见[时序和实机验证](docs/REDSTONE_TRANSFERS.md)。
+- **跨区块红石**。在线交接保留计划刻、待处理方块事件、运动活塞、方块实体执行顺序和红石火把熄灭记录。普通卸载仍按原版读档。见[与原版逐刻对照的结果和限制](docs/REDSTONE_TRANSFERS.md)。
 
 ## 运行环境
 

@@ -84,6 +84,27 @@ public final class ChunkTickets {
     }
 
     /**
+     * P2P 等待提交或移交时，ServerChunkCache.tick(false) 仍会先给票据时钟加一并清理过期项。
+     * 只为仍有效的原版传送门票据同步挪动一刻创建时间，避免机器没运行却失去加载票。
+     * 不能重新 addRegionTicket，那会重置整段寿命。也不能停掉整个 purge，否则原版临时票
+     * 和登录预加载票无法到期，分离需要等待的真实卸载可能永远不能完成。
+     */
+    public static void holdPortalsForMaintenance(ServerLevel level) {
+        DistanceManager manager = manager(level);
+        var entries = ((DistanceManagerAccess) manager).player_to_player$tickets().long2ObjectEntrySet().fastIterator();
+        long now = clock(manager);
+        while (entries.hasNext()) {
+            for (var ticket : entries.next().getValue()) {
+                if (!vanillaPortal(ticket)) continue;
+                var access = access(ticket);
+                long created = access.player_to_player$createdTick();
+                long age = now - created;
+                if (age >= 0 && age <= TicketType.PORTAL.timeout()) access.player_to_player$setCreatedTick(created + 1);
+            }
+        }
+    }
+
+    /**
      * 原版 Ticket.timedOut 使用 age > timeout，恰好 300 时仍存在，
      * 下次 purge 才会移除。因此剩余 0 有效，不能丢弃或重置为 300。
      */

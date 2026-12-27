@@ -1,6 +1,8 @@
 package imsng.player_to_player.group;
 
 import imsng.player_to_player.mixin.LevelClockAccess;
+import imsng.player_to_player.mixin.LevelStateAccess;
+import imsng.player_to_player.server.IdleSimulation;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -21,8 +23,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.WeakHashMap;
 import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
 
 /**
  * 原版在每个区块单独保存计划刻时会忘记同优先级的跨列次序。此处只补充缺失的信息，
@@ -32,7 +34,6 @@ public final class RedstoneOrder {
     private static final String TIMING = "timing";
     private static final String TRANSIENT = "player_to_player:scheduled";
     private static final long UNTRACKED = Long.MIN_VALUE;
-    private static final Map<ServerLevel, Timeline<BlockEventData>> TIMELINES = new WeakHashMap<>();
 
     private RedstoneOrder() { }
 
@@ -42,7 +43,7 @@ public final class RedstoneOrder {
 
     /** 只随具体的 LevelChunkTicks 实例存活。卸载、重读同一坐标或换世界都不会串用旧队列。 */
     public interface OrderedTicks {
-        void player_to_player$setOrders(Map<Key, Long> orders, long base);
+        void player_to_player$setOrders(Map<Key, Long> orders, LongUnaryOperator activation);
         Map<Key, Long> player_to_player$orders();
     }
 
@@ -50,6 +51,24 @@ public final class RedstoneOrder {
         private final UUID identity = UUID.randomUUID();
         private final LinkedHashMap<Cycle, Long> activation = new LinkedHashMap<>();
         private final IdentityHashMap<T, Slot> attached = new IdentityHashMap<>();
+        private IdentityHashMap<T, Integer> frozenRanks;
+
+        /** 分离时各列按原版回调逐列写回。清理第一列之前固定序号，后续列不能重新从零排。 */
+        void beforeRemoval(ObjectLinkedOpenHashSet<T> queue) {
+            if (queue.isEmpty() || frozenRanks != null) return;
+            frozenRanks = new IdentityHashMap<>(queue.size());
+            for (T event : queue) frozenRanks.put(event, frozenRanks.size());
+        }
+
+        int rank(T event, int ordinal) {
+            if (frozenRanks == null) return ordinal;
+            // 冻结期由区块服务额外产生的新事件按实际插入顺序排在已存在的队尾。
+            return frozenRanks.computeIfAbsent(event, ignored -> frozenRanks.size());
+        }
+
+        void resumed() {
+            frozenRanks = null;
+        }
 
         long basis(Cycle cycle, long now) {
             Long known = activation.get(cycle);
@@ -97,8 +116,8 @@ public final class RedstoneOrder {
         }
     }
 
-    private static Timeline<BlockEventData> timeline(ServerLevel level) {
-        synchronized (TIMELINES) { return TIMELINES.computeIfAbsent(level, ignored -> new Timeline<>()); }
+    static Timeline<BlockEventData> timeline(ServerLevel level) {
+        return RedstoneActivation.of(level).timeline;
     }
 
     private static void verifyPositions(int[] positions, int size) {
@@ -146,19 +165,61 @@ public final class RedstoneOrder {
                 value -> BuiltInRegistries.BLOCK.getKey(value).toString());
         long[] fluid = orders(tag.getList("fluid_ticks", Tag.TAG_COMPOUND), full.getFluidTicks(),
                 value -> BuiltInRegistries.FLUID.getKey(value).toString());
-        if (block == null && fluid == null) return;
-        CompoundTag data = new CompoundTag();
+        if (block == null && fluid == null && full.getBlockEntities().isEmpty()) return;
+        CompoundTag data = tag.getCompound(TRANSIENT);
+        if (full.getLevel() instanceof ServerLevel level) RedstoneBlockEntities.capture(level, full, tag, data);
         if (block != null) data.putLongArray("block_ticks", block);
         if (fluid != null) data.putLongArray("fluid_ticks", fluid);
-        tag.put(TRANSIENT, data);
+        if (!data.isEmpty()) tag.put(TRANSIENT, data);
     }
 
-    static void attach(ServerLevel level, CompoundTag terrain, CompoundTag state, int[] ranks) {
-        var info = terrain.getCompound(TRANSIENT);
+    /** 本地 MCA 不负责在线交权，不能留下只能在本次内存编解码过程中使用的临时字段。 */
+    public static void clearTransient(CompoundTag terrain) {
         terrain.remove(TRANSIENT);
+    }
+
+    /** 仅消费本次 install 已校验的交接信息。普通读盘没有这个标记。 */
+    static CompoundTag deferred(CompoundTag terrain) {
+        var data = terrain.getCompound(TRANSIENT);
+        return data.getBoolean("installed") && data.contains(RedstoneBlockEntities.TICKERS) ? data : null;
+    }
+
+    /** 尚未进入原版 postLoad 又被交还时，同步保留未消费的运行数据，不复制旧世界的基准。 */
+    static void retain(CompoundTag terrain, CompoundTag pending) {
+        var data = new CompoundTag();
+        data.put(RedstoneBlockEntities.TICKERS, pending.getList(RedstoneBlockEntities.TICKERS, Tag.TAG_COMPOUND).copy());
+        if (pending.contains(RedstoneBlockEntities.ORDER_TICK))
+            data.putLong(RedstoneBlockEntities.ORDER_TICK, pending.getLong(RedstoneBlockEntities.ORDER_TICK));
+        terrain.put(TRANSIENT, data);
+    }
+
+    static void forget(ServerLevel level, long key) {
+        RedstoneActivation.of(level).forget(level, key);
+        // 交接时已在原版移除 holder 前把事件放进最终快照。原主即使继续演算其他列，
+        // 也不能再因一条旧事件主动读回已交还的列。正常走远仍让原版保留队列位置。
+        if ((GroupRuntime.isManagedLevel(level) && GroupRuntime.isTickFrozen())
+                || (IdleSimulation.owns(level) && !IdleSimulation.isRunning(level))) {
+            var queue = ((LevelStateAccess) level).player_to_player$blockEvents();
+            timeline(level).beforeRemoval(queue);
+            queue.removeIf(event -> ChunkPos.asLong(event.pos()) == key);
+            if (queue.isEmpty()) timeline(level).resumed();
+        }
+    }
+
+    static void attach(ServerLevel level, ChunkPos pos, CompoundTag terrain, CompoundTag state,
+                       int[] ranks, boolean continuous) {
+        var info = continuous ? terrain.getCompound(TRANSIENT) : new CompoundTag();
+        terrain.remove(TRANSIENT);
+        var timeline = timeline(level);
+        RedstoneActivation.of(level).captureTorches(level, pos, info, continuous);
         if (info.isEmpty() && ranks.length == 0) return;
-        info.putUUID("origin", timeline(level).identity);
-        info.putLong("tick", level.getGameTime());
+        // 只有方块实体顺序、没有定时任务时，沿用这版顺序首次出现的刻。
+        // 这样空闲漏斗不会使逐刻提交和合并预暂存的整列摘要每刻失效。
+        boolean onlyTickers = ranks.length == 0 && info.size() == 2 && info.contains(RedstoneBlockEntities.TICKERS)
+                && info.contains(RedstoneBlockEntities.ORDER_TICK);
+        info.putUUID("origin", timeline.identity);
+        if (continuous) info.putBoolean("live", true);
+        info.putLong("tick", onlyTickers ? info.getLong(RedstoneBlockEntities.ORDER_TICK) : level.getGameTime());
         if (ranks.length > 0) info.putIntArray("events", ranks);
         state.put(TIMING, info);
     }
@@ -168,9 +229,15 @@ public final class RedstoneOrder {
         var info = state.getCompound(TIMING);
         if (!info.hasUUID("origin") || !info.contains("tick", Tag.TAG_LONG))
             throw new IllegalArgumentException("缺少逻辑时间来源");
+        if (info.contains("live") && (!info.contains("live", Tag.TAG_BYTE) || info.getByte("live") != 1
+                || (info.getIntArray("events").length == 0 && info.getLongArray("block_ticks").length == 0
+                && info.getLongArray("fluid_ticks").length == 0 && !info.contains(RedstoneBlockEntities.TICKERS)
+                && !RedstoneTorchHistory.hasRecords(info)))) throw new IllegalArgumentException("红石交接模式错误");
         if (info.contains("events") && !info.contains("events", Tag.TAG_INT_ARRAY))
             throw new IllegalArgumentException("方块事件序号类型错误");
         verifyPositions(info.getIntArray("events"), state.getList("events", Tag.TAG_COMPOUND).size());
+        RedstoneBlockEntities.validate(pos, terrain, info);
+        RedstoneTorchHistory.validate(pos, info);
         for (String name : List.of("block_ticks", "fluid_ticks")) {
             if (!info.contains(name)) continue;
             if (!info.contains(name, Tag.TAG_LONG_ARRAY)) throw new IllegalArgumentException("计划刻顺序表类型错误");
@@ -178,39 +245,58 @@ public final class RedstoneOrder {
         }
     }
 
-    /** 在维度主线程上建立共同基准，并让将来新建计划刻排在已经接管的序号之后。 */
-    static void install(ServerLevel level, CompoundTag terrain, CompoundTag state,
+    /** 在维度主线程上保留序号，并让将来新建计划刻排在已经接管的序号之后。 */
+    static void install(ServerLevel level, ChunkPos pos, CompoundTag terrain, CompoundTag state,
                         ObjectLinkedOpenHashSet<BlockEventData> queue, List<BlockEventData> events) {
         if (terrain != null) terrain.remove(TRANSIENT);
+        var info = state.getCompound(TIMING);
+        var timeline = timeline(level);
+        boolean sameWorld = info.hasUUID("origin") && timeline.identity.equals(info.getUUID("origin"));
+        long saved = sameWorld || terrain == null ? info.getLong("tick") : terrain.getLong("LastUpdate");
+        RedstoneActivation.of(level).install(level, pos, info, saved);
+        // 同一维度原版卸载不移除 blockEvents。重复删除、再追加会让本列活塞排到其他列之后。
+        // 仅保留本次权威快照仍包含的原对象，外部来源和旧格式仍按整列替换。
+        if (!queue.isEmpty()) {
+            var retained = sameWorld
+                    ? new java.util.HashSet<>(events) : java.util.Set.<BlockEventData>of();
+            queue.removeIf(event -> (event.pos().getX() >> 4) == pos.x && (event.pos().getZ() >> 4) == pos.z
+                    && !retained.contains(event));
+        }
         if (!state.contains(TIMING)) {
-            if (!events.isEmpty()) timeline(level).merge(queue, null, events, null);
+            if (!events.isEmpty()) timeline.merge(queue, null, events, null);
             return;
         }
-        var info = state.getCompound(TIMING);
         var cycle = new Cycle(info.getUUID("origin"), info.getLong("tick"));
-        var timeline = timeline(level);
-        timeline.merge(queue, cycle, events, info.getIntArray("events"));
-        if (terrain == null || (!info.contains("block_ticks") && !info.contains("fluid_ticks"))) return;
+        if (!events.isEmpty()) timeline.merge(queue, cycle, events, info.getIntArray("events"));
+        if (terrain == null || (!info.contains("block_ticks") && !info.contains("fluid_ticks")
+                && !info.contains(RedstoneBlockEntities.TICKERS))) return;
         long highest = Math.max(Arrays.stream(info.getLongArray("block_ticks")).max().orElse(-1),
                 Arrays.stream(info.getLongArray("fluid_ticks")).max().orElse(-1));
         var clock = (LevelClockAccess) level;
         if (highest >= clock.player_to_player$order()) clock.player_to_player$order(highest + 1);
         var pending = info.copy();
-        pending.putLong("base", timeline.basis(cycle, level.getGameTime()));
+        pending.putBoolean("installed", true);
         terrain.put(TRANSIENT, pending);
     }
 
     /** 原版对 FULL 区块先反序列化，再按实际需要调用 unpackTicks。调用发生在哪个线程都不访问世界。 */
     public static void decoded(LevelChunk full, CompoundTag terrain) {
         var info = terrain.getCompound(TRANSIENT);
-        if (!info.contains("base", Tag.TAG_LONG)) return;
+        if (!info.getBoolean("installed")) return;
         if (info.contains("block_ticks")) bind(full, full.getBlockTicks(), terrain, info, "block_ticks");
         if (info.contains("fluid_ticks")) bind(full, full.getFluidTicks(), terrain, info, "fluid_ticks");
     }
 
     private static void bind(LevelChunk full, Object container, CompoundTag terrain, CompoundTag info, String key) {
         if (!(container instanceof OrderedTicks pending)) throw new IllegalStateException("计算端没有安装计划刻顺序钩子");
+        var cycle = new Cycle(info.getUUID("origin"), info.getLong("tick"));
+        var timeline = timeline((ServerLevel) full.getLevel());
+        // 新快照由 RedstoneActivation 将同一片活动列放在同一刻解包，不再按传输时刻
+        // 推断激活时间。否则同一快照中相隔很远、稍后才开始模拟的机器会直接跳过延迟。
+        // 没有 live 标记的旧 v15 快照仍兼容原来的短期共同基准，首次解包才开始计时。
+        LongUnaryOperator activation = info.getBoolean("live") ? LongUnaryOperator.identity()
+                : now -> timeline.basis(cycle, now);
         pending.player_to_player$setOrders(index(full.getPos(), terrain.getList(key, Tag.TAG_COMPOUND),
-                info.getLongArray(key)), info.getLong("base"));
+                info.getLongArray(key)), activation);
     }
 }

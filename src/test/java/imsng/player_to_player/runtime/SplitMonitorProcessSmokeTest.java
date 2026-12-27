@@ -41,7 +41,13 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.smoke", matches = "true")
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
-    private enum Scene { NORMAL, END_ISLAND, RESPAWN }
+    private enum Scene {
+        NORMAL, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE;
+
+        boolean redstone() {
+            return this == REDSTONE || this == REDSTONE_RECEIVE || this == REDSTONE_LIVE;
+        }
+    }
 
     private record Scenario(int viewDistance, int simulationDistance, int initialX, int initialZ,
                             int destinationX, int destinationZ, boolean moveHost, int observationSeconds,
@@ -86,6 +92,14 @@ class SplitMonitorProcessSmokeTest {
         // 26.11.9现场：两人先在(32,34)，主端传送至原点附近，副端留在原位置；
         // 两方渲染范围已经分开，但旧规划器会把半径24的生成依赖矩形当作玩家需求。
         runProbe(true, true, new Scenario(10, 10, 32, 34, 0, -1, true, 35, true));
+    }
+
+    @Test
+    void movingMachinesMatchUninterruptedTicksAndOrdinaryReloadUsesVanillaOrder() throws Exception {
+        var stored = new java.util.concurrent.ConcurrentHashMap<ChunkKey, byte[]>();
+        for (var scene : java.util.List.of(Scene.REDSTONE, Scene.REDSTONE_RECEIVE, Scene.REDSTONE_LIVE))
+            runProbe(true, false, new Scenario(2, 2, 0, 0, 0, 0, false, 100, false, scene),
+                    scene == Scene.REDSTONE ? stored : new java.util.concurrent.ConcurrentHashMap<>(stored));
     }
 
     private void runProbe(boolean realChunks, boolean completeSplit) throws Exception {
@@ -209,6 +223,13 @@ class SplitMonitorProcessSmokeTest {
                         binary = chunkData.get(key(message)); response.addProperty("exists", binary != null);
                         loadCounts[phaseIndex.get()][1]++;
                         if (binary != null) loadCounts[phaseIndex.get()][2] += binary.length;
+                        if (scenario.scene() == Scene.REDSTONE_LIVE && key(message).x() == -30 && key(message).z() == 0
+                                && boundaryClaimHeld.compareAndSet(false, true)) {
+                            // 右列提升到 BLOCK_TICKING 所需的东邻 FULL 晚到四秒，超过原版火把计数窗口。
+                            // 两列均有票并且属于同一计算服，接管端不使用测试冻结。
+                            ControlMessage answer = message.reply(type, response, binary);
+                            return CompletableFuture.supplyAsync(() -> answer, CompletableFuture.delayedExecutor(4, TimeUnit.SECONDS));
+                        }
                     }
                     case PLAYER_DATA_UPLOAD -> {
                         playerData.put(message.json().get("playerUuid").getAsString(), message.binary().clone());
@@ -326,6 +347,20 @@ class SplitMonitorProcessSmokeTest {
                             "simulation-distance", Integer.toString(scenario.simulationDistance())),
                     manifest, manifest.globalHash());
             JsonObject fullReadiness = null;
+            if (scenario.scene().redstone()) {
+                Path report = WorkerProcess.currentDirectory().resolve("redstone-result.txt");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(scenario.observationSeconds());
+                while (!Files.isRegularFile(report) && WorkerProcess.isRunning() && System.nanoTime() < deadline)
+                    Thread.sleep(50);
+                assertTrue(Files.isRegularFile(report), "红石对照探针未完成，见 " + folder);
+                String result = Files.readString(report);
+                Files.writeString(root.resolve("redstone-result.txt"), result);
+                assertTrue(result.startsWith("OK "), result);
+                assertTrue(loadCounts[0][1] >= (warmDeparture ? 2 : 4), "必须实际回读释放到中心的跨列机器");
+                if (scenario.scene() == Scene.REDSTONE_LIVE) assertTrue(boundaryClaimHeld.get(), "没有施加邻列延时");
+                if (warmDeparture) verifyLastPlayerExit(context.clientId(), scenario.scene() == Scene.REDSTONE_LIVE);
+                return;
+            }
             if (scenario.scene() == Scene.RESPAWN) {
                 Path report = WorkerProcess.currentDirectory().resolve("respawn-ok");
                 Path crash = WorkerProcess.currentDirectory().resolve("crash-reports");
@@ -573,6 +608,49 @@ class SplitMonitorProcessSmokeTest {
         Files.writeString(target, report.toString());
     }
 
+    /** 无图形玩家的专用探针：写入最小合法玩家文件，走真实的 EXIT_BEGIN、停服和最终包回读。 */
+    private static void verifyLastPlayerExit(UUID playerId, boolean forced) throws Exception {
+        var player = net.minecraft.nbt.TagParser.parseTag("{Dimension:'minecraft:overworld',Pos:[-500.5d,220.0d,8.5d]}");
+        var directory = WorkerProcess.currentSaveDirectory().resolve("playerdata");
+        Files.createDirectories(directory);
+        Files.write(directory.resolve(playerId + ".dat"), imsng.player_to_player.group.PlayerStateNbt.encode(player));
+        var delivered = new CompletableFuture<imsng.player_to_player.group.ExitBundle>();
+        WorkerProcess.setExitBundleListener(delivered::complete);
+        try {
+            var manifest = WorkerProcess.beginExitDrain(UUID.randomUUID()).get(20, TimeUnit.SECONDS);
+            assertEquals(java.util.Set.of(playerId), manifest.playerIds());
+            WorkerProcess.adoptExitManifest(manifest);
+            WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
+            var bundle = delivered.get(20, TimeUnit.SECONDS);
+            for (int x : new int[]{-32, -31}) {
+                var key = new ChunkKey("minecraft:overworld", x, 0);
+                // 交接所需的临时序号只能进入中心附加列，不能出现在计算服原版 MCA 备份。
+                var regions = directory.resolveSibling("region");
+                var file = regions.resolve("r.-1.0.mca");
+                assertTrue(Files.isRegularFile(file));
+                try (var region = new net.minecraft.world.level.chunk.storage.RegionFile(file, regions, false);
+                     var input = region.getChunkDataInputStream(new net.minecraft.world.level.ChunkPos(x, 0))) {
+                    assertNotNull(input);
+                    var local = net.minecraft.nbt.NbtIo.read(input, net.minecraft.nbt.NbtAccounter.create(64L << 20));
+                    assertFalse(local.contains("player_to_player:scheduled"), "本地存档残留临时红石交接字段");
+                    assertFalse(local.contains(imsng.player_to_player.group.ChunkState.KEY));
+                }
+                byte[] bytes = bundle.chunkData(key);
+                assertNotNull(bytes, "最终包缺少测试机器 " + key);
+                var terrain = net.minecraft.nbt.NbtIo.readCompressed(new java.io.ByteArrayInputStream(bytes),
+                        net.minecraft.nbt.NbtAccounter.create(64L << 20));
+                var state = terrain.getCompound(imsng.player_to_player.group.ChunkState.KEY);
+                assertEquals(forced && x == -32, imsng.player_to_player.group.ChunkTickets.read(
+                        new net.minecraft.world.level.ChunkPos(x, 0), state).forced());
+                var timing = state.getCompound("timing");
+                assertEquals(forced, timing.getBoolean("live"), "末位玩家离开时以强加载范围决定是否继续模拟 " + key);
+                assertEquals(forced, timing.contains("tickers"), "退出后的漏斗是否应保持原有执行序号 " + key);
+            }
+        } finally {
+            WorkerProcess.setExitBundleListener(ignored -> { });
+        }
+    }
+
     private static void closeWorker() throws Exception {
         WorkerProcess.closeSession();
         // closeSession异步停止子JVM；等待进程消失，避免Gradle先退出切断最终卸载的IPC。
@@ -582,6 +660,25 @@ class SplitMonitorProcessSmokeTest {
     }
 
     private static void createProbe(Path root, Path jar, boolean realChunks, Scenario scenario) throws Exception {
+        if (scenario.scene().redstone()) {
+            // 红石探针单独运行，不借用玩家移动、预热或分离计时来猜测机器处于哪个阶段。
+            String entry = RedstoneProbe.class.getName();
+            String path = entry.replace('.', '/') + ".class";
+            try (var bytes = RedstoneProbe.class.getResourceAsStream("/" + path);
+                 var output = new JarOutputStream(Files.newOutputStream(jar))) {
+                output.putNextEntry(new JarEntry("fabric.mod.json"));
+                output.write("""
+                        {"schemaVersion":1,"id":"%s","version":"1.0.0","environment":"server",
+                         "entrypoints":{"main":["%s"]},"depends":{"fabricloader":">=0.15.0"}}
+                        """.formatted("p2p_" + scenario.scene().name().toLowerCase(java.util.Locale.ROOT),
+                        entry).getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+                output.putNextEntry(new JarEntry(path));
+                java.util.Objects.requireNonNull(bytes).transferTo(output);
+                output.closeEntry();
+            }
+            return;
+        }
         Path source = root.resolve("fixture-source/SplitProbe.java");
         Files.createDirectories(source.getParent());
         Files.writeString(source, """

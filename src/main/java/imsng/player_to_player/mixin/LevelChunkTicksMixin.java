@@ -16,6 +16,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
+import java.util.function.LongUnaryOperator;
 
 /**
  * 只替换本次从已授权区块读出的计划刻的次序。旧世界和无顺序信息的条目保留原版负序号。
@@ -24,11 +25,12 @@ import java.util.Map;
 @Mixin(LevelChunkTicks.class)
 public abstract class LevelChunkTicksMixin<T> implements RedstoneOrder.OrderedTicks {
     @Unique private Map<RedstoneOrder.Key, Long> player_to_player$pending;
+    @Unique private LongUnaryOperator player_to_player$activation;
     @Unique private long player_to_player$basis;
 
-    @Override public void player_to_player$setOrders(Map<RedstoneOrder.Key, Long> order, long basis) {
+    @Override public void player_to_player$setOrders(Map<RedstoneOrder.Key, Long> order, LongUnaryOperator activation) {
         player_to_player$pending = order;
-        player_to_player$basis = basis;
+        player_to_player$activation = activation;
     }
 
     @Override public Map<RedstoneOrder.Key, Long> player_to_player$orders() {
@@ -45,8 +47,11 @@ public abstract class LevelChunkTicksMixin<T> implements RedstoneOrder.OrderedTi
             Long restored = id == null ? null : player_to_player$pending.get(new RedstoneOrder.Key(task.pos(), id));
             if (restored != null) {
                 ordinal = restored;
-                if (now >= player_to_player$basis && now - player_to_player$basis <= 40)
-                    now = player_to_player$basis;
+                if (player_to_player$activation != null) {
+                    player_to_player$basis = player_to_player$activation.applyAsLong(now);
+                    player_to_player$activation = null;
+                }
+                now = player_to_player$basis;
             }
         }
         return original.call(task, now, ordinal);
@@ -55,5 +60,6 @@ public abstract class LevelChunkTicksMixin<T> implements RedstoneOrder.OrderedTi
     @Inject(method = "unpack", at = @At("RETURN"))
     private void player_to_player$forgetOrders(long now, CallbackInfo ci) {
         player_to_player$pending = null;
+        player_to_player$activation = null;
     }
 }
