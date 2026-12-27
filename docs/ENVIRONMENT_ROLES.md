@@ -122,4 +122,4 @@ java -Xmx4G -jar mods/player_to_player-1.2.0-beta.2.jar launch nogui
 - 遇到缺少依赖或启用数据包的报错，先检查 `environment-report.json`，再核对 `environment-files.json`。报告中的候选路径只表示授权范围。已经被全局规则排除的文件不会列入路径预览。最终实际存档路径、启用包列表和已加载容器以运行时为准。
 - 遇到角色目录已被修改时，保持原文件，停服后将该摘要目录中的本机改动另行备份，再重新准备。不要删除玩家存档或退出包。
 - 渲染客户端只继承有本机来源证据的纯客户端 JAR。旧托管实例没有记录时，从原启动器重新加入以重新建立记录。若本机辅助模组依赖未获分发的通用库，启动前会提示缺库，应核对该库的运行职责。
-- 真实验证范围见[分端升级回归](verification/2026-12-27-environment-upgrade.md)。
+- 金织 `1.2.0-beta.2` 与 Lithium `0.12.1` 默认配置会在计划刻类加载时冲突。该组合在测试副本的 `config/lithium.properties` 设置 `mixin.world.tick_scheduler=false` 后通过启动检查。还需核对玩家附加文件的接收角色，详见[真实模组与存档调查](verification/2026-12-27-saved-data-compatibility.md)和[分端升级回归](verification/2026-12-27-environment-upgrade.md)。
