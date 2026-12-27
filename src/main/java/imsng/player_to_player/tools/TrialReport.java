@@ -120,6 +120,8 @@ public final class TrialReport {
         private String transfer = "";
         private long started = -1;
         private long retired = -1;
+        private long playersSaved = -1, drained = -1, saved = -1, unloadWrites;
+        private boolean invalidOrder;
         private long split = -1;
         // 只有同一笔从 freeze_begin 到 tail_ack 的完整记录才能进入分项统计。
         private final TreeMap<String, Long> phases = new TreeMap<>();
@@ -127,7 +129,9 @@ public final class TrialReport {
         void finish() {
             if (retired >= 0) increment("incomplete_retirement", 1);
             if (split >= 0) increment("incomplete_split_freeze", 1);
-            split = retired = started = -1;
+            split = retired = started = playersSaved = drained = saved = -1;
+            unloadWrites = 0;
+            invalidOrder = false;
             phases.clear();
             transfer = "";
         }
@@ -157,6 +161,16 @@ public final class TrialReport {
                         sample("merge_freeze_ms", duration);
                         sample("merge_authority_retired_ms", retired);
                         sample("merge_after_retirement_ms", duration - retired);
+                        // 原版停服期间的标记从冻结开始累计。按完整链求差，避免旧版日志、跨进程
+                        // 或缺少中间步骤时把某段计为零。卸载列数按实际调用次数汇总多维度记录。
+                        if (!invalidOrder && retired <= playersSaved && playersSaved <= drained
+                                && drained <= saved && saved <= duration) {
+                            sample("merge_retired_to_players_ms", playersSaved - retired);
+                            sample("merge_vanilla_drain_ms", drained - playersSaved);
+                            sample("merge_vanilla_save_ms", saved - drained);
+                            sample("merge_vanilla_close_ms", duration - saved);
+                            if (unloadWrites > 0) sample("merge_unload_writes", unloadWrites);
+                        }
                         retired = -1;
                     }
                     finish();
@@ -210,7 +224,30 @@ public final class TrialReport {
                         finish();
                         split = number(data, "elapsed_ms");
                     } else if ("split_rollback".equals(phase)) finish();
+                    else if (retired >= 0) {
+                        long time = number(data, "elapsed_ms");
+                        switch (phase) {
+                            case "players_saved" -> {
+                                invalidOrder |= playersSaved >= 0 || time < retired;
+                                playersSaved = time;
+                            }
+                            case "vanilla_drained" -> {
+                                invalidOrder |= drained >= 0 || playersSaved < 0 || time < playersSaved;
+                                drained = time;
+                            }
+                            case "vanilla_saved" -> {
+                                invalidOrder |= saved >= 0 || drained < 0 || time < drained;
+                                saved = time;
+                            }
+                        }
+                    }
                 }
+                case "retired_pack" -> {
+                    long writes = number(data, "columns");
+                    if (retired >= 0 && playersSaved >= 0 && drained < 0 && "unload".equals(field(data, "phase"))
+                            && writes > 0 && writes <= Integer.MAX_VALUE) unloadWrites += writes;
+                }
+                case "worker_cache_reclaimed" -> sample("worker_cache_cleanup_ms", number(data, "elapsed_ms"));
                 case "tick_mode_end" -> {
                     increment("ended_worker_commits", number(data, "commits"));
                     increment("ended_worker_deferred", number(data, "deferred"));

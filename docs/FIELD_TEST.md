@@ -44,6 +44,8 @@ java -cp .\mods\player_to_player-1.2.0-beta.2.jar imsng.player_to_player.tools.T
 - 采集过程提供完整分项时，`merge_frozen_validation_ms` 是冻结后进入主线程核验的时间，`merge_frozen_columns_ms` 包含旧增量和最终区块采集、压缩及暂存。普通上行回执与采集重叠，`merge_upload_wait_ms` 只计采集结束后的剩余等待。`merge_final_stage_ms` 包含玩家最终数据与检查点尾部，`merge_peer_ack_ms` 为随后等待对端确认的耗时。
 - 分离冻结从原主的 `runtime/worker-console.log` 读取。只有同一份日志中 `freeze_stage phase=split_commit` 后的完整 `freeze.total_ms` 才进入 `split_freeze_ms`。回滚和正常停服不计入。汇总合并与分离时，加入两台计算服日志和实际发生角色切换的客户端日志，中心日志只传一次。
 - `relay_sealed` 只统计明确带有 `sealed=true` 的首次中转就绪事件。它的单位是各端的事件数，不能直接当成独立会话数。
+- 对完整且顺序正确的旧主停服日志，`merge_retired_to_players_ms` 从交还写权计到保存并移除玩家，`merge_vanilla_drain_ms` 计到卸载结束，`merge_vanilla_save_ms` 计到整批保存返回，`merge_vanilla_close_ms` 计到冻结结束。四项均为相邻标记之差，已计入 `merge_after_retirement_ms`。旧日志缺少分项时只报告已有的总时长。若卸载期间实际记录了地形写入，还会汇总 `merge_unload_writes`，单位为调用次数。
+- `worker_cache_cleanup_ms` 是新计算服已通过权限与元数据确认后，后台回收上一代安装目录的耗时。它可以与登录重叠。目录锁释放仍需等旧进程退出和清理任务结束。
 - `*_playable_ms` 来自客户端对应流程起点到重新可玩。`worker_ready_ms` 截止计算实例就绪。`sampled_tick_ack_ms` 只覆盖实际输出日志的确认样本。以上指标相互重叠，不相加。
 - `p50` 和 `p95` 按最近秩法取值，保留最大值和样本数。事件字段为日志出现次数，同一操作在多端出现会分别计数。此工具只作诊断，不能代替状态核对或用作审计凭证。
 

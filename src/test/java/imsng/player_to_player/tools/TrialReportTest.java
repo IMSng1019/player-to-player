@@ -14,6 +14,37 @@ import static org.junit.jupiter.api.Assertions.*;
 class TrialReportTest {
     @TempDir Path root;
 
+    @Test void breakDownOnlyCompleteOrderedRetirementsAndKeepCacheWorkSeparate() throws Exception {
+        String report = TrialReport.summarize(Files.writeString(root.resolve("worker.log"), """
+                [main/INFO]: [P2P-DIAG] event=worker_cache_reclaimed elapsed_ms=683
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=109
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=players_saved elapsed_ms=142
+                [main/INFO]: [P2P-DIAG] event=retired_pack phase=unload columns=72 elapsed_ms=84
+                [main/INFO]: [P2P-DIAG] event=retired_pack phase=unload columns=3 elapsed_ms=5
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=vanilla_drained elapsed_ms=238
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=vanilla_saved elapsed_ms=307
+                [main/INFO]: freeze.total_ms=329
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=11
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=players_saved elapsed_ms=42
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=vanilla_drained elapsed_ms=12
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=vanilla_saved elapsed_ms=82
+                [main/INFO]: freeze.total_ms=99
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=11
+                [main/INFO]: [P2P-DIAG] event=retired_pack phase=unload columns=100 elapsed_ms=85
+                [main/INFO]: [P2P-DIAG] event=worker_init
+                [main/INFO]: [P2P-DIAG] event=freeze_stage phase=authority_retired elapsed_ms=55
+                [main/INFO]: freeze.total_ms=75
+                """));
+        assertTrue(report.contains("merge_freeze_ms n=3"), report);
+        assertTrue(report.contains("merge_retired_to_players_ms n=1 p50=33"), report);
+        assertTrue(report.contains("merge_vanilla_drain_ms n=1 p50=96"), report);
+        assertTrue(report.contains("merge_vanilla_save_ms n=1 p50=69"), report);
+        assertTrue(report.contains("merge_vanilla_close_ms n=1 p50=22"), report);
+        assertTrue(report.contains("merge_unload_writes n=1 p50=75"), report);
+        assertTrue(report.contains("worker_cache_cleanup_ms n=1 p50=683"), report);
+        assertTrue(report.contains("incomplete_retirement=1"));
+    }
+
     @Test void countOnlyCompleteRetiredWorkersAndNeverEchoRawData() throws Exception {
         Path worker = Files.writeString(root.resolve("private-machine-name.log"), """
                 [Render thread/INFO]: [CHAT] PrivatePlayer verification-text
