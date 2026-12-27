@@ -15,6 +15,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class ClientEnvironmentCompatibilityTest {
     @TempDir Path root;
 
+    @Test void untrackedClientOnlyExtrasInManagedGamesMustBeReplacedEvenWithAMatchingStartupManifest() throws Exception {
+        var empty = new EnvironmentManifest(Map.of());
+        var pair = new EnvSyncClient.PairResult(empty.globalHash(),empty.globalHash(),empty.globalHash(),empty,empty);
+        var view = new ClientEnvironmentView(root.resolve("a"),root.resolve("b"),pair);
+        var loaded = Map.of("removed",new ClientEnvironmentCompatibility.LoadedMod(
+                "removed","1","client","f".repeat(64)));
+        assertFalse(ClientEnvironmentCompatibility.check(view,loaded,java.util.Set.of()).isEmpty());
+        assertTrue(ClientEnvironmentCompatibility.check(view,loaded,java.util.Set.of("removed")).isEmpty());
+    }
+
     @Test void physicalDiscoveryDoesNotPromoteHiddenJarsAuxiliaryFoldersOrPlainLibraries() throws Exception {
         Path hidden = mod(".old.jar", "retired", "*", "1");
         Path nested = mod("libs/bridge.jar", "external", "*", "1");

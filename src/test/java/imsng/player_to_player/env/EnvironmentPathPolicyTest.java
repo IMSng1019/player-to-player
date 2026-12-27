@@ -8,6 +8,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EnvironmentPathPolicyTest {
+    @Test void customUniverseRegionAndDeploymentArtifactsNeverBecomeOrdinaryEnvironmentFiles() {
+        var policy = EnvironmentPathPolicy.create(EnvironmentPathPolicy.worldMetadataExclusions("maps/alternate"));
+        for (String key : java.util.List.of("maps/alternate/region/file.mca", "maps/alternate/DIM1/data/data.dat",
+                "maps/alternate/poi/poi.mca", "start.bat", "launch.ps1", "server.sh", "user_jvm_args.txt",
+                "backup-2026.zip","world-backup.7z")) assertFalse(policy.includes(key), key);
+        assertTrue(policy.includes("scripts/file.sh"));
+        assertTrue(policy.includes("maps/alternate/datapacks/backup.zip"));
+        assertTrue(policy.includes("maps/alternate/serverconfig/pack.json"));
+    }
 
     @Test void keepsPrivateMaterialAndDatabaseFamiliesOutsideTheEnvironment() {
         var policy = EnvironmentPathPolicy.create(List.of());

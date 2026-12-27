@@ -23,6 +23,9 @@ public final class PackPlan {
     private static final Set<Target> ALL = Set.copyOf(EnumSet.allOf(Target.class));
     private static final Set<Target> HOSTS = Set.of(SERVER, PROXY_SERVER);
     private static final Set<String> CONFIG_ROOTS = Set.of("config", "defaultconfigs", "serverconfig");
+    private static final Set<String> SHARED_ROOTS = Set.of("assets", "datapacks", "resourcepacks", "libraries",
+            "versions", "kubejs", "scripts", "resources", "mods", "world", "saves", "data", "config", "serverconfig");
+    private static final Set<Target> SERVER_SIDE = Set.of(SERVER, PROXY_SERVER, PRIMARY_CLIENT);
     private final PackRules rules;
     private final EnvironmentPathPolicy policy;
     private final Map<String, Artifact> artifacts = new TreeMap<>();
@@ -35,6 +38,24 @@ public final class PackPlan {
     public static PackPlan inspect(Path root, PackRules rules, EnvironmentPathPolicy policy,
                                    Set<String> enabledPacks) throws IOException {
         return inspect(root, rules, policy, enabledPacks, ALL, "0.19.3");
+    }
+
+    /** 玩家自选模组和中心下发的包合并后，须在退出旧进程前再次核对整套依赖。
+     * 这里只查看即将写入 mods 的实际文件，不能重复按名称剔除服主已通过 ID 分配的组件。 */
+    public static void validateRenderFiles(Map<String, Path> files, String loaderVersion) throws IOException {
+        var roots = new ArrayList<FabricPackage>();
+        for (var entry : new TreeMap<>(files).entrySet()) {
+            if (!ClientEnvironmentCompatibility.candidate(entry.getKey())) continue;
+            Path jar = entry.getValue();
+            ManagedPath.check(jar);
+            var mod = FabricPackage.read(jar, Sha256.hexOfFile(jar));
+            if (mod != null && RoleDependencies.supports(mod.side(), SECONDARY_CLIENT)) roots.add(mod);
+        }
+        var issues = new ArrayList<String>();
+        new RoleDependencies(SECONDARY_CLIENT, RoleDependencies.platform(loaderVersion), issues, new ArrayList<>())
+                .resolve(roots);
+        if (!issues.isEmpty()) throw new IOException("渲染端安装依赖不完整，请核对本机辅助模组和整合包。"
+                + String.join("；", issues.subList(0, Math.min(issues.size(), 5))));
     }
 
     public static PackPlan inspect(Path root, PackRules rules, EnvironmentPathPolicy policy, Set<String> enabledPacks,
@@ -119,6 +140,14 @@ public final class PackPlan {
         for (String id : rules.pathOwners().values()) {
             if (!byId.containsKey(id)) warnings.add("路径所属模组未安装，不向玩家分发 " + id);
         }
+        // 已撤回模组可能留下私有配置。仍存在的服主声明必须继续生效，不能回退到未知配置共享。
+        rules.modRoles().forEach((selector, targets) -> {
+            String id = selector.split("@", 2)[0];
+            if (!byId.containsKey(id)) {
+                owner(id, intersect(targets, HOSTS));
+                warnings.add("未找到规则指定的模组，继续保留其私有配置 " + selector);
+            }
+        });
         byId.forEach(this::owner);
     }
 
@@ -126,6 +155,16 @@ public final class PackPlan {
         String id = mod.id(), version = mod.version().getFriendlyString();
         String selector = rules.modRoles().containsKey(id + "@" + version) ? id + "@" + version : id;
         Set<Target> explicit = rules.modRoles().get(selector);
+        // 服主只批准了某个版本、但文件已被升级时不能默默扩大到全部角色。
+        if (explicit == null && rules.modRoles().keySet().stream().anyMatch(entry -> entry.startsWith(id + "@"))) {
+            errors.add("模组 " + id + " " + version + " 未命中指定版本的分端规则");
+            explicit = Set.of();
+        }
+        String stem = ModPrefixResolver.unprefixed(name.substring(0, name.length() - 4));
+        if (explicit == null && ModPrefixResolver.hasPrefix(stem.toLowerCase(Locale.ROOT))) {
+            errors.add(key + " 疑似角色前缀大小写错误，请用小写前缀或按 ID 指定角色");
+            explicit = Set.of();
+        }
         Set<Target> requested = explicit != null ? explicit : ModPrefixResolver.targetsOf(name);
         String reason = explicit != null ? "modRoles " + selector
                 : ModPrefixResolver.hasPrefix(name) ? "文件名前缀" : "默认角色与物理端";
@@ -143,13 +182,17 @@ public final class PackPlan {
         artifacts.put(key, new Artifact(id, version, mod.side(), mod.hash(), roles, reason));
         byId.computeIfAbsent(id, k -> EnumSet.noneOf(Target.class)).addAll(roles);
         // 一些旧模组的配置沿用 JAR 的产品名而非 mod id。只去掉连续角色前缀和末尾数字版本。
-        String stem = ModPrefixResolver.unprefixed(name.substring(0, name.length() - 4));
         owner(stem.replaceFirst("[-_][0-9].*$", ""), roles);
     }
 
     private Set<Target> restrict(String path, Set<Target> roles) {
-        if (policy.includes(path)) return Set.copyOf(roles);
-        return intersect(roles, HOSTS);
+        String key = path.toLowerCase(Locale.ROOT);
+        // 对顶层 JAR，路径规则只能进一步缩小 ID/前缀的集合，不能给私有 JAR 增加接收者。
+        var limit = rules.pathRoles().getOrDefault(key, rules.pathRoles().get("mods"));
+        var selected = limit == null ? Set.copyOf(roles) : intersect(roles, limit);
+        if (limit != null && !limit.isEmpty() && selected.isEmpty() && !roles.isEmpty())
+            errors.add("文件路径与模组角色冲突 " + path);
+        return policy.includes(path) ? selected : intersect(selected, HOSTS);
     }
 
     private static Set<Target> intersect(Set<Target> a, Set<Target> b) {
@@ -194,6 +237,9 @@ public final class PackPlan {
             var parent = end == -1 ? null : matchOwner(lower.substring(5, end));
             return parent == null ? Set.copyOf(selected) : intersect(selected, parent);
         }
+        // KubeJS 的启动脚本两端都需要。仅按其明确区分的目录分发物理端专用脚本。
+        if (lower.equals("kubejs/server_scripts") || lower.startsWith("kubejs/server_scripts/")) return SERVER_SIDE;
+        if (lower.equals("kubejs/client_scripts") || lower.startsWith("kubejs/client_scripts/")) return Set.of(SECONDARY_CLIENT);
         String world = policy.relativeInWorld(lower);
         String relative = world == null ? lower : world;
         int slash = relative.indexOf('/');
@@ -204,8 +250,7 @@ public final class PackPlan {
             var found = matchOwner(file);
             if (found != null) return found;
             if (CONFIG_ROOTS.contains(first) && !rules.shareUnknownConfigs()) return HOSTS;
-        } else if (!Set.of("assets", "datapacks", "resourcepacks", "libraries", "versions", "kubejs",
-                "scripts", "resources", "mods", "world", "saves", "data", "config", "serverconfig").contains(first)) {
+        } else if (!SHARED_ROOTS.contains(first)) {
             // 仅以独立目录或世界根配置推断归属，不解析启动 JAR 的文件名，也不误伤同名数据包。
             if (slash > 0 || world != null) {
                 var found = matchOwner(first);

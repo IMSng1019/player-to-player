@@ -40,11 +40,16 @@ public final class ClientEnvironmentCompatibility {
     /** 主计算进程使用 server；渲染进程使用 client。两者都按真正加载的 JAR 字节检查。 */
     public static List<String> check(Path environmentRoot, EnvironmentManifest manifest,
                                      Map<String, LoadedMod> loaded, String targetEnvironment) throws IOException {
-        return check(environmentRoot::resolve, manifest, loaded, targetEnvironment);
+        return check(environmentRoot::resolve, manifest, loaded, targetEnvironment, null);
     }
 
     public static List<String> check(ClientEnvironmentView view, Map<String, LoadedMod> loaded) throws IOException {
-        return check(view::source, view.manifest(), loaded, "client");
+        return check(view, loaded, null);
+    }
+
+    public static List<String> check(ClientEnvironmentView view, Map<String, LoadedMod> loaded,
+                                     Set<String> portableClientIds) throws IOException {
+        return check(view::source, view.manifest(), loaded, "client", portableClientIds);
     }
 
     @FunctionalInterface
@@ -53,7 +58,8 @@ public final class ClientEnvironmentCompatibility {
     }
 
     private static List<String> check(Source environmentRoot, EnvironmentManifest manifest,
-                                      Map<String, LoadedMod> loaded, String targetEnvironment) throws IOException {
+                                      Map<String, LoadedMod> loaded, String targetEnvironment,
+                                      Set<String> portableClientIds) throws IOException {
         if (!targetEnvironment.equals("server") && !targetEnvironment.equals("client"))
             throw new IllegalArgumentException("未知 Fabric 运行端");
         List<String> problems = new ArrayList<>();
@@ -74,10 +80,12 @@ public final class ClientEnvironmentCompatibility {
                 problems.add("已加载版本/内容不同: " + metadata.id());
         }
         for (LoadedMod active : loaded.values()) {
-            if (!required.contains(active.id()) && !LAUNCH_PLATFORM_IDS.contains(active.id())
-                    && !active.nested() && !active.developmentOnly()
-                    && (!targetEnvironment.equals("client") || !active.environment().equals("client")))
-                problems.add("当前进程额外加载了通用模组: " + active.id());
+            if (required.contains(active.id()) || LAUNCH_PLATFORM_IDS.contains(active.id())
+                    || active.nested() || active.developmentOnly()) continue;
+            if (targetEnvironment.equals("client") && active.environment().equals("client")) {
+                if (portableClientIds != null && !portableClientIds.contains(active.id()))
+                    problems.add("本次不再保留客户端模组: " + active.id());
+            } else problems.add("当前进程额外加载了通用模组: " + active.id());
         }
         return List.copyOf(problems);
     }

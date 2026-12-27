@@ -13,6 +13,32 @@ import static org.junit.jupiter.api.Assertions.*;
 class PublicEnvironmentTest {
     @TempDir Path temp;
 
+    @Test void worldProgressAndRoutingAreDynamicButRoleChangesForStartupFilesAreNot() throws Exception {
+        Path source = temp.resolve("source");
+        Files.createDirectories(source.resolve("config"));
+        Files.writeString(source.resolve("config/game"), "runtime");
+        var store = publishing(source,"{\"pathRoles\":{\"config/game\":[\"client\"],\"world/data\":[\"server_client\"]}}");
+        var before = store.buildSnapshot();
+        Files.writeString(Files.createDirectories(source.resolve("world/data")).resolve("one.dat"),"custom");
+        var next = store.buildSnapshot();
+        assertNotEquals(before.snapshotId(),next.snapshotId());
+        assertEquals(before.runtimeHash("world",Map.of()),next.runtimeHash("world",Map.of()));
+        var changed = publishing(source,"{\"pathRoles\":{\"config/game\":[\"server_client\"],\"world/data\":[\"server_client\"]}}")
+                .buildSnapshot();
+        assertNotEquals(next.runtimeHash("world",Map.of()),changed.runtimeHash("world",Map.of()));
+    }
+
+    @Test void mustShipAnEnabledExternalPackFromTheRealWorldDirectory() throws Exception {
+        Path source = temp.resolve("game");
+        Path pack = Files.createDirectories(source.resolve("custom/map/datapacks/pack"));
+        Files.writeString(pack.resolve("pack.mcmeta"),"{}");
+        var rules = PackRules.parse("{\"pathRoles\":{\"custom/map/datapacks/pack\":[\"server\"]}}");
+        var store = new EnvironmentSnapshotStore(source,temp.resolve("repo"),
+                EnvironmentPathPolicy.worldMetadataExclusions("custom/map"),
+                new EnvironmentPublisher(rules,Set.of("file/pack"),"0.19.3",null,"custom/map"));
+        assertThrows(IOException.class,store::buildSnapshot);
+    }
+
     @Test void commonCredentialFieldsAreNeverPublishedOrAcceptedAsOrdinaryConfig() throws Exception {
         Path source = temp.resolve("settings");
         var config = Files.createDirectories(source.resolve("config"));

@@ -53,8 +53,12 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
                             } else {
                                 String path = validatePath(name);
                                 if (paths.containsKey(path) || owners.containsKey(path)) throw new IOException("重复路径 " + path);
-                                if (field.equals("pathOwners")) owners.put(path, validateId(string(reader)));
-                                else paths.put(path, targets(reader));
+                                if (field.equals("pathOwners")) {
+                                    if (path.equals("mods") || path.startsWith("mods/") && path.lastIndexOf('/') == 4
+                                            && path.endsWith(".jar"))
+                                        throw new IOException("顶层模组请使用 modRoles 指定角色 " + path);
+                                    owners.put(path, validateId(string(reader)));
+                                } else paths.put(path, targets(reader));
                             }
                         }
                         reader.endObject();

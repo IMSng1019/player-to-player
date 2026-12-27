@@ -151,9 +151,12 @@ public final class P2PServerService {
         }
         String loaderVersion = FabricLoader.getInstance().getModContainer("fabricloader").orElseThrow()
                 .getMetadata().getVersion().getFriendlyString();
+        String worldRelativePath = serverRoot.toAbsolutePath().normalize()
+                .relativize(worldRoot.toAbsolutePath().normalize()).toString().replace('\\', '/');
         EnvironmentSnapshotManager snapshots = new EnvironmentSnapshotManager(
                 serverRoot, paths.environmentSnapshotsDir(), scanExclusions, config.envSnapshotRetentionMinutes,
-                new imsng.player_to_player.env.EnvironmentPublisher(rules, enabledPacks, loaderVersion, paths.environmentReport()));
+                new imsng.player_to_player.env.EnvironmentPublisher(rules, enabledPacks, loaderVersion,
+                        paths.environmentReport(), worldRelativePath));
         snapshots.start();
 
         // c. 运行期区块 WAL 先恢复，再创建注册表。WAL 是 MCA 的领先视图，服务端
@@ -201,8 +204,6 @@ public final class P2PServerService {
                 new HelloHandler(config, computes, snapshots, worldName, players, permissions, server.usesAuthentication()));
         EnvSyncServerHandlers.register(control, snapshots, config, id -> true, publisher);
         // 使用实际磁盘存档路径；显示名可能与 level-name 完全不同。
-        String worldRelativePath = serverRoot.toAbsolutePath().normalize()
-                .relativize(worldRoot.toAbsolutePath().normalize()).toString().replace('\\', '/');
         EnvironmentPreflightServer.install(control, snapshots, worldName, worldRelativePath,
                 EnvironmentPreflightServer.readGameSettings(serverRoot), control::boundPort, groups, config);
         environmentUpdates = EnvironmentUpdateServer.register(control, snapshots, serverRoot,
@@ -530,24 +531,7 @@ public final class P2PServerService {
      * @return 追加到扫描排除表的相对路径列表；存档不在服务端根下（异常布局）时为空
      */
     private static List<String> worldDataExclusions(Path serverRoot, Path worldRoot) {
-        List<String> exclusions = new ArrayList<>();
-        Path normalizedServerRoot = serverRoot.toAbsolutePath().normalize();
-        Path normalizedWorldRoot = worldRoot.toAbsolutePath().normalize();
-        if (!normalizedWorldRoot.startsWith(normalizedServerRoot)) {
-            // 存档目录不在服务端根下（自定义 universe 等布局）：本就不会被扫进清单，无需排除
-            return exclusions;
-        }
-        // Windows 下 relativize 产生反斜杠，统一规范化为正斜杠（排除表约定正斜杠比较）
-        String worldPrefix = normalizedServerRoot.relativize(normalizedWorldRoot)
-                .toString().replace('\\', '/');
-        for (String dim : List.of("region", "poi", "entities", "DIM-1", "DIM1")) {
-            exclusions.add(worldPrefix.isEmpty() ? dim : worldPrefix + "/" + dim);
-        }
-        // 玩家存档每秒耐久回传，但它属于世界数据而非模组环境；和下载端/中转端共用
-        // 同一规则，避免保存位置/背包触发全环境哈希、临时复制及版本发布。
-        exclusions.addAll(EnvironmentPathPolicy.worldMetadataExclusions(
-                normalizedServerRoot, normalizedWorldRoot));
-        return exclusions;
+        return EnvironmentPathPolicy.worldMetadataExclusions(serverRoot, worldRoot);
     }
 
     private static void sleepUninterruptibly(long duration, TimeUnit unit) {

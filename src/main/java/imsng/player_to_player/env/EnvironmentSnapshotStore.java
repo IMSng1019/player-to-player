@@ -192,6 +192,7 @@ public final class EnvironmentSnapshotStore {
             snapshot = lastBuilt;
             snapshot.touch();
         } else {
+            if (publisher != null) publisher.verifyResources(snapshot);
             persistSnapshot(snapshot);
         }
         deferred = Set.copyOf(retry);
@@ -530,52 +531,57 @@ public final class EnvironmentSnapshotStore {
     }
 
     /** 仅记录空的末级目录。非空父目录可由子项还原，空根不对应任何相对路径。 */
-    private record Inventory(Map<String, Path> files, Set<String> emptyDirectories) { }
+    record Inventory(Map<String, Path> files, Set<String> emptyDirectories) {
+        /** 离线预览和正式快照共用同一遍历规则，预览没有可沿用的稳定缓存。 */
+        static Inventory scan(Path sourceRoot, EnvironmentPathPolicy pathPolicy, Set<String> cached) throws IOException {
+            // 源根意外卸载或被换成链接时应保留上次发布结果，不能将故障解释成全服删除。
+            ManagedPath.check(sourceRoot);
+            if (!Files.isDirectory(sourceRoot, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("环境源目录暂不可用: " + sourceRoot);
+            Map<String, Path> files = new TreeMap<>();
+            Set<String> empty = new HashSet<>();
+            Files.walkFileTree(sourceRoot, new SimpleFileVisitor<>() {
+                private String relative(Path path) {
+                    return pathPolicy.normalize(sourceRoot.relativize(path).toString());
+                }
+
+                @Override public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                    String name = relative(directory);
+                    if (name.isEmpty()) return FileVisitResult.CONTINUE;
+                    empty.remove(relative(directory.getParent()));
+                    if (attributes.isSymbolicLink() || attributes.isOther() || !pathPolicy.includes(name))
+                        return FileVisitResult.SKIP_SUBTREE;
+                    empty.add(name);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
+                    String name = relative(path);
+                    empty.remove(relative(path.getParent()));
+                    // 遍历器未启用 FOLLOW_LINKS，必须使用其提供的属性，Files.isRegularFile 默认会跟随链接。
+                    if (attributes.isRegularFile() && !attributes.isSymbolicLink() && !attributes.isOther()
+                            && pathPolicy.includes(name)) files.put(name, path);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFileFailed(Path path, IOException failure) throws IOException {
+                    if (path.equals(sourceRoot)) throw failure;
+                    String name = relative(path);
+                    empty.remove(relative(path.getParent()));
+                    if (!pathPolicy.includes(name)) return FileVisitResult.CONTINUE;
+                    // 已知普通文件的访问异常在复制阶段统一重试。目录失败会导致未枚举的子项消失，
+                    // 因此不能把未知路径或目录失败当作“没有内容”。
+                    if (!cached.contains(name)) throw failure;
+                    files.put(name, path);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            return new Inventory(files, empty);
+        }
+    }
 
     private Inventory listIncludedFiles() throws IOException {
-        // 源根意外卸载或被换成链接时应保留上次发布结果，不能将故障解释成全服删除。
-        ManagedPath.check(sourceRoot);
-        if (!Files.isDirectory(sourceRoot, LinkOption.NOFOLLOW_LINKS))
-            throw new IOException("环境源目录暂不可用: " + sourceRoot);
-        Map<String, Path> files = new TreeMap<>();
-        Set<String> empty = new HashSet<>();
-        Files.walkFileTree(sourceRoot, new SimpleFileVisitor<>() {
-            private String relative(Path path) {
-                return pathPolicy.normalize(sourceRoot.relativize(path).toString());
-            }
-
-            @Override public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
-                String name = relative(directory);
-                if (name.isEmpty()) return FileVisitResult.CONTINUE;
-                empty.remove(relative(directory.getParent()));
-                if (attributes.isSymbolicLink() || attributes.isOther() || !pathPolicy.includes(name))
-                    return FileVisitResult.SKIP_SUBTREE;
-                empty.add(name);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
-                String name = relative(path);
-                empty.remove(relative(path.getParent()));
-                // 遍历器未启用 FOLLOW_LINKS，必须使用其提供的属性，Files.isRegularFile 默认会跟随链接。
-                if (attributes.isRegularFile() && !attributes.isSymbolicLink() && !attributes.isOther()
-                        && pathPolicy.includes(name)) files.put(name, path);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override public FileVisitResult visitFileFailed(Path path, IOException failure) throws IOException {
-                if (path.equals(sourceRoot)) throw failure;
-                String name = relative(path);
-                empty.remove(relative(path.getParent()));
-                if (!pathPolicy.includes(name)) return FileVisitResult.CONTINUE;
-                // 已知普通文件的访问异常在复制阶段统一重试。目录失败会导致未枚举的子项消失，
-                // 因此不能把未知路径或目录失败当作“没有内容”。
-                if (!sourceCache.containsKey(name)) throw failure;
-                files.put(name, path);
-                return FileVisitResult.CONTINUE;
-            }
-        });
-        return new Inventory(files, empty);
+        return Inventory.scan(sourceRoot, pathPolicy, sourceCache.keySet());
     }
 
     /**

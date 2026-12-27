@@ -79,6 +79,33 @@ class HostEnvironmentTest {
         assertEquals("client", JsonUtil.parseObject(Files.readString(paths.globalConfig())).get("mode").getAsString());
     }
 
+    @Test void filePreviewUsesTheRealSavePathAndDoesNotPublishOrPrintSensitiveContents() throws Exception {
+        Files.writeString(root.resolve("server.properties"),"level-name=maps/alternate\n");
+        Files.writeString(Files.createDirectories(root.resolve("maps/alternate/region")).resolve("test.mca"),"region");
+        Files.writeString(Files.createDirectories(root.resolve("maps/alternate/serverconfig")).resolve("panel.json"),"{}");
+        var credential = UUID.randomUUID().toString();
+        var settings = Files.createDirectories(root.resolve("config")).resolve("example.toml");
+        Files.writeString(settings,"password='"+credential+"'");
+        Files.writeString(root.resolve("config/sim.json"),"{}");
+        var host = HostEnvironment.inspect(root,"0.19.3", false);
+        assertThrows(IOException.class,host::preview);
+        var report = Files.readString(paths.environmentFilesReport());
+        assertFalse(report.contains(credential));
+        assertFalse(report.contains("test.mca"));
+        assertTrue(report.contains("config/example.toml"));
+        Files.writeString(paths.environmentRules(),"""
+                {"pathRoles":{"config/example.toml":["server"]}}
+                """);
+        HostEnvironment.inspect(root,"0.19.3",false).preview();
+        var audited = JsonUtil.parseObject(Files.readString(paths.environmentFilesReport()));
+        assertEquals(0,audited.getAsJsonArray("blocked").size());
+        var files = audited.getAsJsonObject("files");
+        assertEquals("[\"SERVER\"]",files.get("config/example.toml").toString());
+        assertEquals("[\"PRIMARY_CLIENT\"]",files.get("config/sim.json").toString());
+        assertEquals("[\"SERVER\"]",files.get("maps/alternate/serverconfig/panel.json").toString());
+        assertFalse(Files.exists(paths.environmentSnapshotsDir()));
+    }
+
     @Test void launchCommandUsesAnExplicitModsDirectoryAndNoInheritedExtraJars() throws Exception {
         var folder = root.resolve("角色 目录");
         var cmd = EnvironmentCommand.command(Path.of("java"), Path.of("fabric-server-launch.jar"),folder,

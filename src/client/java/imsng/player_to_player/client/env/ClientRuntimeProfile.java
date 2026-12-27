@@ -116,6 +116,11 @@ public final class ClientRuntimeProfile {
     static Installation install(Path worldFolder, RenderFiles files,
                                 EnvironmentPreflightInfo info, String serverAddress) throws IOException {
         boolean canLaunch = supportsLaunch();
+        var loader = FabricLoader.getInstance();
+        if (!loader.isDevelopmentEnvironment()) {
+            String loaderVersion = loader.getModContainer("fabricloader").orElseThrow().getMetadata().getVersion().getFriendlyString();
+            imsng.player_to_player.env.pack.PackPlan.validateRenderFiles(files.sources(), loaderVersion);
+        }
         String limitation = !canLaunch
                 ? "当前启动方式无法安全自动重启。请在启动器中复制当前 Fabric 1.20.4 配置，将游戏目录设为下方已安装目录，然后启动并连接原服务器。"
                 : "客户端将自动正常退出，再用此环境启动并连接原服务器；失败后可在游戏中手动重试。";

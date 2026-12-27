@@ -16,6 +16,17 @@ public final class EnvironmentPackAudit {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env");
     private EnvironmentPackAudit() { }
 
+    /** file/ 下启用的外部包需要压缩包本体或目录中的 pack.mcmeta，按真实世界相对路径核对。 */
+    static void verifyFiles(Set<String> enabled, String worldPath, EnvironmentManifest primary) throws IOException {
+        for (String pack : enabled) {
+            if (!pack.startsWith("file/")) continue;
+            String key = worldPath + "/datapacks/" + pack.substring("file/".length());
+            EnvironmentDirectoryTransaction.validateRelativePath(key);
+            if (!primary.files().containsKey(key) && !primary.files().containsKey(key + "/pack.mcmeta"))
+                throw new IOException("已启用的外部数据包未进入计算服环境 " + pack);
+        }
+    }
+
     public static void check(Path root, Set<String> enabled, EnvironmentPathPolicy policy) {
         try {
             for (String id : missing(root, enabled, policy)) {

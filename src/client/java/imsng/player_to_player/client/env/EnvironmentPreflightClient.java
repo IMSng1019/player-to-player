@@ -244,7 +244,7 @@ public final class EnvironmentPreflightClient {
             phase = "verify";
             ClientRuntimeProfile.Loaded current = loaded.get(60, TimeUnit.SECONDS);
             var view = new imsng.player_to_player.env.ClientEnvironmentView(primary, secondary, pair);
-            List<String> mismatches = ClientEnvironmentCompatibility.check(view, current.mods());
+            List<String> mismatches = ClientEnvironmentCompatibility.check(view, current.mods(), current.clientOnlyJars().keySet());
             var renderFiles = ClientRuntimeProfile.renderFiles(view, info, current);
             // 全局 runtimeHash 包括主端专属模组、数据包和服务器属性。仅这些内容变化时，
             // 同一世界的渲染进程可继续用启动时的证据，正式 HELLO 和子服仍绑定中心最新版本。

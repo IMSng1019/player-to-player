@@ -23,6 +23,7 @@ public final class EnvironmentPathPolicy {
      */
     private static final List<String> WORLD_STATE_PATHS = List.of(
             "level.dat", "level.dat_old", "session.lock", "playerdata", "dimensions",
+            "region", "entities", "poi", "DIM-1", "DIM1",
             WorldSavedData.INDEX, WorldSavedData.CONFLICTS,
             imsng.player_to_player.metadata.MetadataFiles.CACHE_IDENTITY,
             imsng.player_to_player.world.WorldIdentityMarker.INSTANCE_FILE);
@@ -42,11 +43,7 @@ public final class EnvironmentPathPolicy {
             ".fabric/processedMods",
             ".fabric/remappedJars",
             ".fabric/tmp",
-            "world/region",
-            "world/poi",
-            "world/entities",
-            "world/DIM-1",
-            "world/DIM1",
+            "user_jvm_args.txt",
             "session.lock",
             "server.properties",
             "ops.json",
@@ -80,7 +77,8 @@ public final class EnvironmentPathPolicy {
     private static final java.util.regex.Pattern TRANSIENT_WORLD_FILE = java.util.regex.Pattern.compile(
             "(?:level[0-9]+\\.dat|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\.dat(?:_old)?)");
     private static final java.util.regex.Pattern ROOT_ARTIFACT = java.util.regex.Pattern.compile(
-            "(?:hs_err_pid[0-9]+\\.(?:log|mdmp)|qr-[0-9]+\\.png|.*\\.(?:deb|rpm|dmp|mdmp))");
+            "(?:hs_err_pid[0-9]+\\.(?:log|mdmp)|qr-[0-9]+\\.png|.*\\.(?:deb|rpm|dmp|mdmp|bat|cmd|ps1|sh|bash)"
+                    + "|.*backup.*\\.(?:zip|7z|rar|tar|tar\\.gz))");
 
     private boolean privatePath(String path) {
         int slash = path.lastIndexOf('/');

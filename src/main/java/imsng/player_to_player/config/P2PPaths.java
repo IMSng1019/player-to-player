@@ -72,6 +72,10 @@ public final class P2PPaths {
         return root.resolve("environment-report.json");
     }
 
+    public Path environmentFilesReport() {
+        return root.resolve("environment-files.json");
+    }
+
     /** 只在中心的受保护管理目录保存签名身份，客户端以连接地址摘要区分发布者。 */
     public Path publisherIdentity() { return root.resolve("environment-identity.key"); }
 

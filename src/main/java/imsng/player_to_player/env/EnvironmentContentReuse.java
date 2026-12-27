@@ -23,7 +23,8 @@ import java.util.Map;
  */
 final class EnvironmentContentReuse {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/env");
+    // 部署工具仅调用静态路径校验，不应因此要求本机预先装好游戏的日志后端。
+    private final Logger logger = LoggerFactory.getLogger("player_to_player/env");
 
     private record Source(Path root, String relativePath) {
     }
@@ -43,7 +44,7 @@ final class EnvironmentContentReuse {
                 }
             } catch (IOException | SecurityException e) {
                 // 索引只是优化；本地目录不可读时仍保留原有按服务端清单下载的机会。
-                LOGGER.debug("环境复用源不可读，跳过: {} ({})", file.getKey(), e.toString());
+                logger.debug("环境复用源不可读，跳过: {} ({})", file.getKey(), e.toString());
             }
         }
     }
@@ -73,7 +74,7 @@ final class EnvironmentContentReuse {
                 temporary = Files.createTempFile(destination.getParent(), ".p2pcopy-", ".tmp");
                 Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING);
                 if (!matches(temporary, entry)) {
-                    LOGGER.debug("环境复用源已变化，回退下载: {}", relativePath);
+                    logger.debug("环境复用源已变化，回退下载: {}", relativePath);
                     continue;
                 }
                 try {
@@ -84,14 +85,14 @@ final class EnvironmentContentReuse {
                 }
                 return true;
             } catch (IOException | SecurityException e) {
-                LOGGER.debug("环境文件复用失败，回退下载: {} ({})", relativePath, e.toString());
+                logger.debug("环境文件复用失败，回退下载: {} ({})", relativePath, e.toString());
             } finally {
                 if (temporary != null) {
                     try {
                         Files.deleteIfExists(temporary);
                     } catch (IOException e) {
                         // .tmp 被扫描器排除；清理失败不能遮蔽下载回退或已成功的复制结果。
-                        LOGGER.debug("清理环境复用临时文件失败: {} ({})", temporary, e.toString());
+                        logger.debug("清理环境复用临时文件失败: {} ({})", temporary, e.toString());
                     }
                 }
             }

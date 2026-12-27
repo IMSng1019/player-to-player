@@ -110,6 +110,60 @@ public class PackPlanTest {
         assertTrue(errors.contains("java"));
     }
 
+    @Test void loaderProvidedNestedLibrariesDoNotRequireDuplicationInTheGameModsFolder() throws Exception {
+        mod(root,"logic","logic","*",",\"depends\":{\"mixinextras\":\">=0.5\"}");
+        var result = plan("{}");
+        result.requireValid();
+        assertEquals(1, result.artifacts().size());
+        mod(root,"future","future","*",",\"depends\":{\"mixinextras\":\">=999\"}");
+        assertTrue(plan("{}").errors().toString().contains("mixinextras"));
+    }
+
+    @Test void fileRoleCanNarrowButNeverBroadenAnExplicitModRole() throws Exception {
+        mod(root,"sample","sample","*","");
+        mod(root,"server-admin","admin","*","");
+        var plan = plan("""
+                {"pathRoles":{"mods/sample.jar":["server"],"mods/server-admin.jar":["client"]}}
+                """);
+        assertEquals(Set.of(SERVER), plan.roles("mods/sample.jar"));
+        assertFalse(plan.roles("mods/server-admin.jar").contains(SECONDARY_CLIENT));
+        assertThrows(IOException.class,plan::requireValid);
+    }
+
+    @Test void finalRenderValidationUsesTheInstalledListNotASecondPrefixFilter() throws Exception {
+        mod(root,"client-local-hud","hud","client",",\"depends\":{\"ui_lib\":\">=1\"}");
+        var files = new TreeMap<String,Path>();
+        files.put("mods/client-local-hud.jar",root.resolve("mods/client-local-hud.jar"));
+        var missing = assertThrows(IOException.class, () -> PackPlan.validateRenderFiles(files,"0.19.3"));
+        assertTrue(missing.getMessage().contains("ui_lib"));
+        // modRoles 可以把文件名带 server- 的通用库明确分配给渲染端。
+        mod(root,"server-library","ui_lib","*","");
+        files.put("mods/server-library.jar",root.resolve("mods/server-library.jar"));
+        PackPlan.validateRenderFiles(files,"0.19.3");
+    }
+
+    @Test void versionOrPrefixTypoNeverSilentlySharesAnAdminMod() throws Exception {
+        mod(root,"panel","admin","*","");
+        var unmatched = plan("{\"modRoles\":{\"admin@0.9\":[\"server\"]}}");
+        assertThrows(IOException.class, unmatched::requireValid);
+        assertFalse(unmatched.roles("mods/panel.jar").contains(PRIMARY_CLIENT));
+        mod(root,"Server-wrong","wrong","*","");
+        assertThrows(IOException.class, () -> plan("{}").requireValid());
+        var overridden = plan("{\"modRoles\":{\"wrong\":[\"server\"],\"admin\":[\"proxy_server\"]}}");
+        overridden.requireValid();
+        assertEquals(Set.of(PROXY_SERVER),overridden.roles("mods/panel.jar"));
+    }
+
+    @Test void startupAndSideScriptsAndRetiredConfigRespectTheDeclaredOwner() throws Exception {
+        var result = plan("{\"modRoles\":{\"retired\":[\"server\"]}}");
+        assertFalse(result.roles("config/retired.toml").contains(PRIMARY_CLIENT));
+        assertTrue(result.roles("kubejs/server_scripts/a.js").contains(PRIMARY_CLIENT));
+        assertFalse(result.roles("kubejs/server_scripts/a.js").contains(SECONDARY_CLIENT));
+        assertEquals(Set.of(SECONDARY_CLIENT),result.roles("kubejs/client_scripts/a.js"));
+        assertEquals(EnumSet.allOf(imsng.player_to_player.env.ModPrefixResolver.Target.class),
+                result.roles("kubejs/startup_scripts/a.js"));
+    }
+
     @Test void matchingConfigOwnersAndNarrowerPermissions() throws Exception {
         mod(root, "server-panel", "admin_panel", "*", "");
         mod(root, "client-hud", "hud", "client", "");

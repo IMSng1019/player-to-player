@@ -20,10 +20,16 @@ public final class EnvironmentPublisher {
     private final Set<String> enabledPacks;
     private final String loader;
     private final Path report;
+    private final String worldPath;
     private PackPlan checked;
     private String fingerprint;
 
     public EnvironmentPublisher(PackRules rules, Set<String> enabledPacks, String loader, Path report) {
+        this(rules, enabledPacks, loader, report, "world");
+    }
+
+    public EnvironmentPublisher(PackRules rules, Set<String> enabledPacks, String loader, Path report, String worldPath) {
+        this.worldPath = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath);
         this.rules = rules;
         this.enabledPacks = Set.copyOf(enabledPacks);
         this.loader = loader;
@@ -77,6 +83,13 @@ public final class EnvironmentPublisher {
     }
 
     String fingerprint() { return fingerprint; }
+
+    void verifyResources(EnvironmentSnapshot snapshot) throws IOException {
+        if (enabledPacks.stream().anyMatch(name -> name.startsWith("file/")))
+            EnvironmentPackAudit.verifyFiles(enabledPacks, worldPath, snapshot.view(PRIMARY_CLIENT));
+        // 在快照发布线程预计算静态身份，避免首名玩家预检时在网络线程遍历大型清单。
+        snapshot.runtimeHash(worldPath, Map.of());
+    }
 
     /** 枚举后再核对实际物化的字节，禁止让相同文件名的新 JAR 继承旧角色。 */
     static void verify(PackPlan plan, Map<String, EnvironmentManifest.Entry> files) throws IOException {

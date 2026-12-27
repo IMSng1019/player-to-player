@@ -165,8 +165,7 @@ public final class EnvironmentPreflightServer {
     private synchronized EnvironmentPreflightInfo latest() {
         EnvironmentSnapshot snapshot = snapshots.current();
         if (snapshot != cachedSnapshot) {
-            cachedRuntimeHash = snapshot == null ? "" : EnvironmentRuntimeIdentity.hash(
-                    snapshot.manifest(), worldPath, worldProperties);
+            cachedRuntimeHash = snapshot == null ? "" : snapshot.runtimeHash(worldPath, worldProperties);
             cachedSnapshot = snapshot;
         }
         return new EnvironmentPreflightInfo(controlPort.getAsInt(), PortSyncServer.publishedRelayPort(),

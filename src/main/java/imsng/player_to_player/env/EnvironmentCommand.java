@@ -22,7 +22,11 @@ public final class EnvironmentCommand {
             long count = env.plan().artifacts().values().stream().filter(item -> item.roles().contains(role)).count();
             System.out.println(role + " 顶层 JAR 数 " + count);
         }
-        if (args[0].equals("check")) return 0;
+        if (args[0].equals("check")) {
+            env.preview();
+            System.out.println("文件分发预览 " + new P2PPaths(game).environmentFilesReport());
+            return 0;
+        }
         if (all) {
             for (var role : ModPrefixResolver.Target.values()) System.out.println(role + " " + env.install(role));
             return 0;

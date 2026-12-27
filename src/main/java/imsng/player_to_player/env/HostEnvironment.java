@@ -18,7 +18,7 @@ import static imsng.player_to_player.env.ModPrefixResolver.Target.*;
  * 本机宿主和分发源分离。启动工具在 Fabric 发现前选择 JAR，preLaunch 只做二次核验。
  * 不在运行中卸载容器或修改 Loader 内部集合，不给已应用的 Mixin 制造虚假的卸载状态。
  */
-record HostEnvironment(Path root, Target role, PackPlan plan) {
+record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPolicy policy) {
     private static volatile Map<String, ClientEnvironmentCompatibility.LoadedMod> centerMods;
 
     static HostEnvironment inspect(Path game, String loader, boolean allRoles) throws IOException {
@@ -42,6 +42,14 @@ record HostEnvironment(Path root, Target role, PackPlan plan) {
                 throw new IOException("无法读取本机节点模式或排除表，保留原配置", invalid);
             }
         }
+        Path properties = root.resolve("server.properties");
+        ManagedPath.check(properties);
+        if (Files.isRegularFile(properties, LinkOption.NOFOLLOW_LINKS)) {
+            var settingsFile = new Properties();
+            try (var reader = Files.newBufferedReader(properties)) { settingsFile.load(reader); }
+            String world = settingsFile.getProperty("level-name","world");
+            exclusions.addAll(EnvironmentPathPolicy.worldMetadataExclusions(root,root.resolve(world)));
+        }
         var rules = PackRules.load(paths.environmentRules());
         var policy = EnvironmentPathPolicy.create(exclusions);
         var roles = allRoles ? EnumSet.allOf(Target.class) : role == SERVER
@@ -49,7 +57,34 @@ record HostEnvironment(Path root, Target role, PackPlan plan) {
         var plan = PackPlan.inspect(root, rules, policy, Set.of(), roles, loader);
         writeReport(paths.environmentReport(), plan);
         plan.requireValid();
-        return new HostEnvironment(root, role, plan);
+        return new HostEnvironment(root, role, plan, policy);
+    }
+
+    /** 服主主动检查时列出将参与分端的路径，不复制 JAR、配置和世界数据，也不新建正式快照。 */
+    void preview() throws IOException {
+        var inventory = EnvironmentSnapshotStore.Inventory.scan(root, policy, Set.of());
+        var files = new TreeMap<String, Set<Target>>();
+        var blocked = new TreeSet<String>();
+        for (var item : inventory.files().entrySet()) {
+            var key = item.getKey();
+            var roles = new TreeSet<>(plan.roles(key));
+            files.put(key, roles);
+            if (EnvironmentRouting.reserved(key)) blocked.add(key);
+            if (roles.contains(PRIMARY_CLIENT) || roles.contains(SECONDARY_CLIENT)) {
+                try { EnvironmentSecrets.check(key, item.getValue()); }
+                catch (EnvironmentSecrets.PrivateConfig privateFile) { blocked.add(key); }
+            }
+        }
+        for (String directory : inventory.emptyDirectories()) {
+            if (EnvironmentRouting.reserved(directory)) blocked.add(directory);
+            files.put(directory + "/", new TreeSet<>(plan.roles(directory)));
+        }
+        Path report = new P2PPaths(root).environmentFilesReport();
+        ManagedPath.check(report);
+        ManagedPath.check(report.resolveSibling(report.getFileName() + ".tmp"));
+        JsonUtil.writeFileAtomic(report, Map.of("files", files, "blocked", blocked));
+        if (!blocked.isEmpty()) throw new IOException("以下配置可能包含凭据或占用保留路径，请先处理 " + blocked);
+        EnvironmentRouting.project(plan, inventory.files().keySet(), inventory.emptyDirectories());
     }
 
     static void writeReport(Path report, PackPlan plan) throws IOException {

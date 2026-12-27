@@ -435,10 +435,9 @@ class WorkerProcessSmokeTest {
 
     static void copyProductionRuntime(Path environment, Path source, Path builtMod) throws Exception {
         assertTrue(Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS), "正式环境源必须是本机普通目录");
-        // 直接调用生产选择逻辑；保留现场原始文件名，使版本化/重命名入口得到真实验证。
-        List<String> command = RuntimeLaunchCommand.build(Path.of("java"), source,
-                environment.resolve("unused-saves"), "world", environment.resolve("unused-session.json"));
-        Path launcher = Path.of(command.get(command.indexOf("-jar") + 1));
+        // 正式宿主联测和 Loom 计算服冒烟可在同一个测试 JVM 中运行。直接使用实际发行启动器
+        // 选择器，避免受另一套测试的 p2p.worker.developmentSpec 影响而误取 java 可执行文件。
+        Path launcher = RuntimeLaunchCommand.findServerLauncher(source);
         Files.copy(launcher, environment.resolve(launcher.getFileName()));
         for (String directory : List.of("libraries", ".fabric/server", "versions")) {
             Path dependencies = source.resolve(directory);

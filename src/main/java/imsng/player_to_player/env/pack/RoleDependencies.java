@@ -4,6 +4,10 @@ import imsng.player_to_player.env.ModPrefixResolver.Target;
 import net.fabricmc.loader.api.Version;
 import net.fabricmc.loader.api.VersionParsingException;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.*;
 
 /**
@@ -19,6 +23,25 @@ final class RoleDependencies {
     private final Set<String> nestedHashes = new HashSet<>();
     private int attempts;
 
+    /** Loader 自己也可以内嵌库。读取当前实际 API 所在的发行文件一次，不能把某个版本的
+     * MixinExtras 写死成永远存在的内置 ID。运行环境与被检查的版本不同时不冒充该版本。 */
+    private static final class LoaderLibraries {
+        private static final FabricPackage ROOT = load();
+
+        private static FabricPackage load() {
+            try {
+                var source = Version.class.getProtectionDomain().getCodeSource();
+                if (source == null || !"file".equals(source.getLocation().getProtocol())) return null;
+                var path = Path.of(source.getLocation().toURI());
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+                return FabricPackage.read(path, imsng.player_to_player.util.Sha256.hexOfFile(path));
+            } catch (IOException | java.net.URISyntaxException | RuntimeException unavailable) {
+                // 非标准开发类路径不一定有独立的 Loader JAR，仍由显式依赖满足检查。
+                return null;
+            }
+        }
+    }
+
     static Map<String, Version> platform(String loader) {
         try {
             return Map.of("minecraft", Version.parse("1.20.4"), "java",
@@ -33,6 +56,10 @@ final class RoleDependencies {
         this.platform = platform;
         this.errors = errors;
         this.warnings = warnings;
+        var loader = LoaderLibraries.ROOT;
+        if (loader != null && loader.id().equals("fabricloader")
+                && loader.version().compareTo(platform.get("fabricloader")) == 0)
+            loader.children().forEach(this::offer);
     }
 
     static boolean supports(String side, Target target) {

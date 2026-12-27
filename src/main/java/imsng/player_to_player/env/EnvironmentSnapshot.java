@@ -16,6 +16,8 @@ public final class EnvironmentSnapshot {
     private final imsng.player_to_player.env.pack.PackPlan plan;
     private final long createdAtMillis;
     private final AtomicLong lastAccessMillis;
+    private record RuntimeFiles(String world, String hash) { }
+    private volatile RuntimeFiles runtimeFiles;
 
     public EnvironmentSnapshot(EnvironmentManifest manifest, long createdAtMillis) {
         this(manifest.globalHash(), manifest, createdAtMillis, createdAtMillis);
@@ -48,6 +50,20 @@ public final class EnvironmentSnapshot {
 
     public EnvironmentManifest manifest() {
         return manifest;
+    }
+
+    /** 清单版本覆盖全部可下载数据。入组版本只覆盖启动文件及其分端，动态世界进度不推动换版。 */
+    public String runtimeHash(String worldPath, java.util.Map<String, String> properties) {
+        RuntimeFiles loaded = runtimeFiles;
+        if (loaded == null || !loaded.world().equals(worldPath)) {
+            String hash = routing == null ? EnvironmentRuntimeIdentity.hash(manifest, worldPath)
+                    : imsng.player_to_player.util.Sha256.hex(
+                            EnvironmentRuntimeIdentity.hash(view(ModPrefixResolver.Target.PRIMARY_CLIENT), worldPath)
+                            + "\n" + EnvironmentRuntimeIdentity.hash(view(ModPrefixResolver.Target.SECONDARY_CLIENT), worldPath));
+            loaded = new RuntimeFiles(worldPath, hash);
+            runtimeFiles = loaded;
+        }
+        return imsng.player_to_player.util.Sha256.hex(loaded.hash() + "\n" + new java.util.TreeMap<>(properties));
     }
 
     /** 外部只能看到可供玩家使用的清单。私有文件在构建快照时已经剔除。 */
