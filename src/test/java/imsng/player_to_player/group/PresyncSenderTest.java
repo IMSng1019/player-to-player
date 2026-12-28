@@ -301,6 +301,48 @@ class PresyncSenderTest {
     }
 
     @Test
+    void transferCannotSealUnfinishedRedstoneOrPublishAfterABoundaryCancellation() throws Exception {
+        var key = new ChunkKey("minecraft:overworld", 6, 11);
+        for (boolean cancel : new boolean[]{true, false}) {
+            var world = new TestWorld();
+            world.boundary = true;
+            world.chunks.put(key, tag(key, 1));
+            world.boundaryReached = new CompletableFuture<>();
+            try (Pair pair = new Pair()) {
+                var received = receive(pair, world);
+                var sender = new PresyncSender(pair.a, world, "mid-turn", phase -> { });
+                var sent = CompletableFuture.supplyAsync(() -> {
+                    try { return sender.run(); }
+                    catch (Exception failure) { throw new CompletionException(failure); }
+                });
+                world.boundaryRequested.get(5, TimeUnit.SECONDS);
+                assertFalse(world.paused);
+                assertFalse(sent.isDone());
+                assertFalse(received.isDone());
+                assertTrue(world.checkpoints.isEmpty());
+                assertEquals(0, world.captures);
+                // 这一步模拟同刻的后续计划刻、方块事件和其他维度完成结算。
+                world.chunks.put(key, tag(key, 2));
+                if (cancel) {
+                    world.boundaryReached.cancel(false);
+                    assertThrows(java.util.concurrent.ExecutionException.class, () -> sent.get(5, TimeUnit.SECONDS));
+                    assertFalse(world.frozen || world.paused);
+                    assertFalse(world.boundaryReached.complete(null));
+                    assertTrue(world.checkpoints.isEmpty());
+                    pair.b.abort();
+                    assertThrows(Exception.class, () -> received.get(5, TimeUnit.SECONDS));
+                } else {
+                    world.boundaryReached.complete(null);
+                    var proof = sent.get(5, TimeUnit.SECONDS);
+                    var receiver = received.get(5, TimeUnit.SECONDS);
+                    receiver.commit(Set.of(key), proof.tailDigest());
+                    assertEquals(tag(key, 2), PresyncStore.take(key));
+                }
+            }
+        }
+    }
+
+    @Test
     void frozenColumnsCanStageDuringUploadDrainButNeverPublishPlayersOrFinishEarly() throws Exception {
         verifyDrainBarrier(false);
     }
@@ -583,6 +625,8 @@ class PresyncSenderTest {
         boolean paused;
         boolean rejectCheckpoint;
         boolean failFrozenCapture;
+        final CompletableFuture<Void> boundaryRequested = new CompletableFuture<>();
+        CompletableFuture<Void> boundaryReached = CompletableFuture.completedFuture(null);
         CompletableFuture<Void> drain = CompletableFuture.completedFuture(null);
         final CompletableFuture<Void> columnStaged = new CompletableFuture<>();
         CompoundTag player;
@@ -650,10 +694,14 @@ class PresyncSenderTest {
             tag.put("Pos", pos);
             return tag;
         }
-        public void setFrozen(boolean value) {
-            frozen = value;
-            if (frozen) freezeAt = System.nanoTime();
+        public CompletableFuture<Void> freeze() {
+            boundaryRequested.complete(null);
+            return boundaryReached.thenRun(() -> {
+                frozen = true;
+                freezeAt = System.nanoTime();
+            });
         }
+        public void resume() { frozen = false; }
     }
 
     private static final class Pair implements AutoCloseable {

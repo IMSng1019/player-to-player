@@ -14,6 +14,24 @@ import java.util.Optional;
  * 同一坐标在不同世界、不同维度必须隔离。全局经济或任务数据不能使用区块级接口。
  */
 public interface ChunkDataAdapter {
+    /**
+     * 供拥有独立倒计时的机器显式选择。load 只解码并保存相对剩余时间，
+     * resume 在在线交接后的第一个实际演算刻、原版收集方块计划刻之前调用一次。
+     * 只为返回非空载荷的区块登记，不提前加载任何区域，也不替模组执行自己的调度器。
+     */
+    interface Timed extends ChunkDataAdapter {
+        /** 目标世界的上一个完整游戏刻加剩余延迟即为到期刻。不要在这里重复触发过去的操作。 */
+        void resume(ServerLevel level, ChunkPos pos, long lastCompletedTick);
+
+        /**
+         * load 可据此区分普通读档与本适配器的在线交接。不能因为同一区块的其他机器
+         * 正在等待就推迟旧版存档的加载。只在维度主线程查询，不申请或强制加载任何区块。
+         */
+        default boolean awaitingActivation(ServerLevel level, ChunkPos pos) {
+            return ChunkDataRegistry.awaitingActivation(level, pos, this);
+        }
+    }
+
     /** id 应使用模组自己的命名空间。version 从 1 开始，升级后必须能读取仍在使用的旧版本。 */
     static void register(ResourceLocation id, int version, ChunkDataAdapter adapter) {
         ChunkDataRegistry.register(id, version, adapter);

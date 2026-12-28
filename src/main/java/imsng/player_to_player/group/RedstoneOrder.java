@@ -16,7 +16,9 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.ticks.LevelChunkTicks;
 import net.minecraft.world.ticks.TickContainerAccess;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -25,6 +27,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.LongUnaryOperator;
+import java.util.function.LongFunction;
 
 /**
  * 原版在每个区块单独保存计划刻时会忘记同优先级的跨列次序。此处只补充缺失的信息，
@@ -45,6 +48,46 @@ public final class RedstoneOrder {
     public interface OrderedTicks {
         void player_to_player$setOrders(Map<Key, Long> orders, LongUnaryOperator activation);
         Map<Key, Long> player_to_player$orders();
+    }
+
+    private record Imported(UUID origin, OrderedTicks owner, boolean fluid, Key key, long original) { }
+
+    /**
+     * 两台主端各自调用 nextSubTickCount，直接拼接可能让相同时刻、相同优先级的两个任务
+     * 连最后一个比较键也相等。已有机器保持原序，外来任务在首次激活前一次性排入本地时钟。
+     * 同一来源按原子序号交错，原版旧读档可能在不同列重用负序号，此时才用位置和类型破同序。
+     * 互不相干的来源按稳定的实例标识排队，不借网络到达顺序推测不存在的共同历史。
+     */
+    static void assignImportedOrders(ServerLevel level, Map<Long, LevelChunk> ready, LongFunction<UUID> origin) {
+        if (ready.isEmpty()) return;
+        UUID local = timeline(level).identity;
+        var ordered = new ArrayList<Imported>();
+        ready.forEach((key, chunk) -> {
+            UUID source = origin.apply(key);
+            if (source.equals(local)) return;
+            addImported(ordered, source, chunk.getBlockTicks(), false);
+            addImported(ordered, source, chunk.getFluidTicks(), true);
+        });
+        if (ordered.isEmpty()) return;
+        ordered.sort(Comparator.comparing(Imported::origin).thenComparingLong(Imported::original)
+                .thenComparing(row -> row.key().pos()).thenComparing(Imported::fluid)
+                .thenComparing(row -> row.key().id()));
+        var clock = (LevelClockAccess) level;
+        long next = clock.player_to_player$order();
+        if (next < 0 || next > (1L << 56) - ordered.size())
+            throw new IllegalStateException("本地计划刻序号空间不足");
+        var assignments = new IdentityHashMap<OrderedTicks, Map<Key, Long>>();
+        for (var row : ordered)
+            assignments.computeIfAbsent(row.owner(), ignored -> new HashMap<>()).put(row.key(), next++);
+        assignments.forEach((owner, values) ->
+                owner.player_to_player$setOrders(Map.copyOf(values), LongUnaryOperator.identity()));
+        clock.player_to_player$order(next);
+    }
+
+    private static void addImported(List<Imported> result, UUID source, Object ticks, boolean fluid) {
+        if (!(ticks instanceof OrderedTicks bound)) return;
+        bound.player_to_player$orders().forEach((key, rank) ->
+                result.add(new Imported(source, bound, fluid, key, rank)));
     }
 
     static final class Timeline<T> {
@@ -212,16 +255,32 @@ public final class RedstoneOrder {
         terrain.remove(TRANSIENT);
         var timeline = timeline(level);
         RedstoneActivation.of(level).captureTorches(level, pos, info, continuous);
-        if (info.isEmpty() && ranks.length == 0) return;
+        if (continuous) RedstoneActivation.of(level).entities.capture(level, pos, state, info);
+        boolean timers = continuous && ChunkDataRegistry.hasTimers(state);
+        if (info.isEmpty() && ranks.length == 0 && !timers) return;
         // 只有方块实体顺序、没有定时任务时，沿用这版顺序首次出现的刻。
         // 这样空闲漏斗不会使逐刻提交和合并预暂存的整列摘要每刻失效。
-        boolean onlyTickers = ranks.length == 0 && info.size() == 2 && info.contains(RedstoneBlockEntities.TICKERS)
-                && info.contains(RedstoneBlockEntities.ORDER_TICK);
-        info.putUUID("origin", timeline.identity);
-        if (continuous) info.putBoolean("live", true);
+        boolean onlyTickers = ranks.length == 0 && (info.isEmpty() || (info.size() == 2
+                && info.contains(RedstoneBlockEntities.TICKERS) && info.contains(RedstoneBlockEntities.ORDER_TICK)));
+        // 尚未开始模拟就再次移交时保留原始命名空间，防止把还没有重编号的外来任务当作本地任务。
+        var inherited = continuous ? RedstoneActivation.of(level).source(pos.toLong()) : null;
+        info.putUUID("origin", inherited == null ? timeline.identity : inherited);
         info.putLong("tick", onlyTickers ? info.getLong(RedstoneBlockEntities.ORDER_TICK) : level.getGameTime());
         if (ranks.length > 0) info.putIntArray("events", ranks);
+        // 旧 v15 的校验器要求 live 必须伴随至少一张原有时序表。纯实体或自定义机器
+        // 使用可忽略的附加标记，旧节点依然可以校验、持久化和转发整份原版区块。
+        if (continuous) info.putBoolean(hasVanillaTiming(info) ? "live" : "extraLive", true);
         state.put(TIMING, info);
+    }
+
+    private static boolean hasVanillaTiming(CompoundTag info) {
+        return info.getIntArray("events").length != 0 || info.getLongArray("block_ticks").length != 0
+                || info.getLongArray("fluid_ticks").length != 0 || info.contains(RedstoneBlockEntities.TICKERS)
+                || RedstoneTorchHistory.hasRecords(info);
+    }
+
+    static boolean continuous(CompoundTag info) {
+        return info.getBoolean("live") || info.getBoolean("extraLive");
     }
 
     static void validate(ChunkPos pos, CompoundTag terrain, CompoundTag state) {
@@ -229,15 +288,19 @@ public final class RedstoneOrder {
         var info = state.getCompound(TIMING);
         if (!info.hasUUID("origin") || !info.contains("tick", Tag.TAG_LONG))
             throw new IllegalArgumentException("缺少逻辑时间来源");
-        if (info.contains("live") && (!info.contains("live", Tag.TAG_BYTE) || info.getByte("live") != 1
-                || (info.getIntArray("events").length == 0 && info.getLongArray("block_ticks").length == 0
-                && info.getLongArray("fluid_ticks").length == 0 && !info.contains(RedstoneBlockEntities.TICKERS)
-                && !RedstoneTorchHistory.hasRecords(info)))) throw new IllegalArgumentException("红石交接模式错误");
+        if (info.contains("live") && (!info.contains("live", Tag.TAG_BYTE)
+                || info.getByte("live") != 1 || !hasVanillaTiming(info)))
+            throw new IllegalArgumentException("红石交接模式错误");
+        if (info.contains("extraLive") && (!info.contains("extraLive", Tag.TAG_BYTE)
+                || info.getByte("extraLive") != 1 || hasVanillaTiming(info)
+                || (!info.contains(RedstoneEntities.ACTORS) && !ChunkDataRegistry.hasTimers(state))))
+            throw new IllegalArgumentException("机器交接模式错误");
         if (info.contains("events") && !info.contains("events", Tag.TAG_INT_ARRAY))
             throw new IllegalArgumentException("方块事件序号类型错误");
         verifyPositions(info.getIntArray("events"), state.getList("events", Tag.TAG_COMPOUND).size());
         RedstoneBlockEntities.validate(pos, terrain, info);
         RedstoneTorchHistory.validate(pos, info);
+        RedstoneEntities.validate(state, info);
         for (String name : List.of("block_ticks", "fluid_ticks")) {
             if (!info.contains(name)) continue;
             if (!info.contains(name, Tag.TAG_LONG_ARRAY)) throw new IllegalArgumentException("计划刻顺序表类型错误");
@@ -251,9 +314,10 @@ public final class RedstoneOrder {
         if (terrain != null) terrain.remove(TRANSIENT);
         var info = state.getCompound(TIMING);
         var timeline = timeline(level);
+        if (terrain != null && continuous(info)) ChunkTimestamps.alignLiveVibrations(terrain, level.getGameTime());
         boolean sameWorld = info.hasUUID("origin") && timeline.identity.equals(info.getUUID("origin"));
         long saved = sameWorld || terrain == null ? info.getLong("tick") : terrain.getLong("LastUpdate");
-        RedstoneActivation.of(level).install(level, pos, info, saved);
+        RedstoneActivation.of(level).install(level, pos, state, info, saved);
         // 同一维度原版卸载不移除 blockEvents。重复删除、再追加会让本列活塞排到其他列之后。
         // 仅保留本次权威快照仍包含的原对象，外部来源和旧格式仍按整列替换。
         if (!queue.isEmpty()) {
@@ -273,7 +337,9 @@ public final class RedstoneOrder {
         long highest = Math.max(Arrays.stream(info.getLongArray("block_ticks")).max().orElse(-1),
                 Arrays.stream(info.getLongArray("fluid_ticks")).max().orElse(-1));
         var clock = (LevelClockAccess) level;
-        if (highest >= clock.player_to_player$order()) clock.player_to_player$order(highest + 1);
+        // 外来在线快照的数值只表达其内部次序，不能让远端的大序号直接推动本地时钟。
+        if ((sameWorld || !info.getBoolean("live")) && highest >= clock.player_to_player$order())
+            clock.player_to_player$order(highest + 1);
         var pending = info.copy();
         pending.putBoolean("installed", true);
         terrain.put(TRANSIENT, pending);

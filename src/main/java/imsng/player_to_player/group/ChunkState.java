@@ -190,11 +190,11 @@ public final class ChunkState {
             events.add(encoded);
         }
         if (!events.isEmpty()) state.put(EVENTS, events);
-        RedstoneOrder.attach(level, pos, terrain, state, order.stream().mapToInt(Integer::intValue).toArray(),
-                continuous && IdleTicketClient.continues(level, pos));
         ChunkTickets.capture(level, pos, state);
         if (GroupRuntime.isManagedLevel(level)) IdleTicketClient.preserve(level, pos, state);
         ChunkDataRegistry.INSTANCE.save(level, pos, state);
+        RedstoneOrder.attach(level, pos, terrain, state, order.stream().mapToInt(Integer::intValue).toArray(),
+                continuous && IdleTicketClient.continues(level, pos));
         terrain.put(KEY, state);
         if (GroupRuntime.isManagedLevel(level)) ChunkTimestamps.shift(terrain, MetadataClient.centerTimeOffset());
         return terrain;

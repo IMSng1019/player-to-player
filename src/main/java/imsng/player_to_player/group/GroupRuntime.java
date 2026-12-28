@@ -1,6 +1,8 @@
 package imsng.player_to_player.group;
 
 import imsng.player_to_player.core.NodeContext;
+import imsng.player_to_player.mixin.LevelClockAccess;
+import imsng.player_to_player.mixin.NeighborQueueAccess;
 import imsng.player_to_player.netproto.ControlConnection;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -251,6 +253,7 @@ public final class GroupRuntime {
         groupId = null;
         localWorldIdentity = null; // 身份结论不跨接管残留（下次 arm 重新携带）
         LocalPermissions.resetRuntime(); // 只结束当前实例的应用记录，会话名单供下一次角色切换复用
+        levelTurn = null;
         managedServer = null;
         GroupControlTasks.discard(server); // 旧实例的迁移采集不得泄漏至下一次组世界。
         setTickFrozen(false); // 记录完整冻结时长（包含尾部后等待提交及原版停服）
@@ -359,15 +362,106 @@ public final class GroupRuntime {
     /** 合并冻结的唯一持有者。分离、停服、断连保护都不能被迟到的合并回滚解冻。 */
     private static String transferFreeze;
 
-    public static synchronized void freezeTransfer(MinecraftServer server, String id) {
-        if (server == null || server != managedServer || id == null || id.isBlank()
-                || tickFrozen || isExitDraining()) throw new IllegalStateException("当前世界不能进入合并冻结");
-        setTickFrozen(true);
-        transferFreeze = id;
+    private record PendingFreeze(MinecraftServer server, String id, CompletableFuture<Void> ready) {
+        boolean stopping() { return id == null; }
+    }
+    private static volatile PendingFreeze pendingFreeze;
+    // 只在所绑定的主线程读写，不能让网络上的解冻决定只放行后半轮维度。
+    private static MinecraftServer levelTurn;
+    private static boolean turnWasRunning;
+
+    public static void beginLevelTurn(MinecraftServer server) {
+        if (server != managedServer) return;
+        tryFreezeAtBoundary(server);
+        turnWasRunning = canSimulate();
+        levelTurn = server;
+    }
+
+    public static void endLevelTurn(MinecraftServer server) {
+        if (levelTurn != server) return;
+        levelTurn = null;
+        tryFreezeAtBoundary(server);
+    }
+
+    /** 保留原有的发起入口。需要读取最终态的调用方必须等待 requestTransferFreeze 的完成信号。 */
+    public static void freezeTransfer(MinecraftServer server, String id) {
+        requestTransferFreeze(server, id);
+    }
+
+    /**
+     * 后台线程只登记意向。不能在同步 getChunk 轮询中把尚在运行的半轮维度当成最终态。
+     * 单槽与事务 ID 一起受类锁保护，超时、取消或退出接管后不会有迟到的任务再冻结新世界。
+     */
+    public static CompletableFuture<Void> requestTransferFreeze(MinecraftServer server, String id) {
+        if (id == null || id.isBlank()) throw new IllegalArgumentException("缺少合并事务标识");
+        return requestFreeze(server, id);
+    }
+
+    /** 正常停服同样要让当前轮次收尾。断连隔离与已退休写者仍可立即停止。 */
+    public static CompletableFuture<Void> requestStopFreeze(MinecraftServer server) {
+        return requestFreeze(server, null);
+    }
+
+    private static CompletableFuture<Void> requestFreeze(MinecraftServer server, String id) {
+        var request = new PendingFreeze(server, id, new CompletableFuture<>());
+        synchronized (GroupRuntime.class) {
+            if (server == null || server != managedServer || server.isStopped())
+                throw new IllegalStateException("计算实例已切换或停止");
+            if (request.stopping()) {
+                if (tickFrozen || writerRetired) {
+                    setTickFrozen(true);
+                    return CompletableFuture.completedFuture(null);
+                }
+                if (pendingFreeze != null && pendingFreeze.stopping() && !pendingFreeze.ready().isDone())
+                    return pendingFreeze.ready();
+                cancelPendingFreeze();
+            } else if (pendingFreeze != null || tickFrozen || writerRetired || exitPending()) {
+                throw new IllegalStateException("当前世界不能进入合并冻结");
+            }
+            pendingFreeze = request;
+        }
+        if (server.isSameThread()) tryFreezeAtBoundary(server);
+        else java.util.concurrent.locks.LockSupport.unpark(server.getRunningThread());
+        return request.ready();
+    }
+
+    static void tryFreezeAtBoundary(MinecraftServer server) {
+        var request = pendingFreeze;
+        if (request == null || server != request.server() || !server.isSameThread() || levelTurn != null) return;
+        // 游戏刻以外的控制台指令、玩家操作也会进入原版邻居更新器。
+        for (ServerLevel level : server.getAllLevels()) {
+            if (((LevelClockAccess) level).player_to_player$neighborUpdater() instanceof NeighborQueueAccess updates
+                    && updates.player_to_player$updateCount() != 0) return;
+        }
+        synchronized (GroupRuntime.class) {
+            if (pendingFreeze != request) return;
+            pendingFreeze = null;
+            if (request.ready().isDone() || server != managedServer || server.isStopped() || tickFrozen
+                    || writerRetired || (!request.stopping() && exitPending())) {
+                request.ready().completeExceptionally(new IllegalStateException("合并冻结已取消或计算实例已失效"));
+                return;
+            }
+            setTickFrozen(true);
+            transferFreeze = request.id();
+        }
+        request.ready().complete(null);
+    }
+
+    static synchronized boolean ownsTransferFreeze(MinecraftServer server, String id) {
+        return server == managedServer && tickFrozen && transferFreeze != null && transferFreeze.equals(id)
+                && !writerRetired && !exitPending();
     }
 
     public static synchronized void resumeTransfer(String id) {
-        if (transferFreeze != null && transferFreeze.equals(id) && !isExitDraining()) setTickFrozen(false);
+        if (pendingFreeze != null && !pendingFreeze.stopping() && pendingFreeze.id().equals(id)) cancelPendingFreeze();
+        if (transferFreeze != null && transferFreeze.equals(id) && !isExitDraining() && !writerRetired)
+            setTickFrozen(false);
+    }
+
+    private static void cancelPendingFreeze() {
+        var old = pendingFreeze;
+        pendingFreeze = null;
+        if (old != null) old.ready().cancel(false);
     }
     private static long freezeStartedNanos;
 
@@ -380,8 +474,9 @@ public final class GroupRuntime {
     }
 
     /** 与解冻互斥，防止 ABORT 已恢复普通上行之后，迟到的尾部任务再次封住队列。 */
-    static synchronized CompletableFuture<Void> pauseUploadsForTransfer(MinecraftServer server, ChunkClaimClient claims) {
-        if (!tickFrozen || server != managedServer || claims != claimClient
+    static synchronized CompletableFuture<Void> pauseUploadsForTransfer(MinecraftServer server, ChunkClaimClient claims,
+                                                                      String id) {
+        if (!ownsTransferFreeze(server, id) || claims != claimClient
                 || uploadService == null || playerUploadService == null)
             throw new IllegalStateException("预同步冻结已解除或实例已失效");
         return CompletableFuture.allOf(uploadService.pauseForTransfer(), playerUploadService.pauseForTransfer(),
@@ -391,11 +486,18 @@ public final class GroupRuntime {
     /** 冻结/解冻被接管集成服务端的世界 tick（任意线程；Mixin 每 tick 一次 volatile 读）。 */
     public static synchronized void setTickFrozen(boolean frozen) {
         // 其他生命周期即使重复置位，也已接管冻结的解除权。
+        cancelPendingFreeze();
         transferFreeze = null;
         if (tickFrozen == frozen) {
             return; // 幂等去噪：失败/中止路径可能重复解冻
         }
         tickFrozen = frozen;
+        // 玩家离开或票据撤销可能在下一次 ServerLevel.tick 前就让实体退出演算队列。
+        // 主线程能在这里直接留存最终序号，后台发起的停服则在第一轮冻结维护前补取。
+        MinecraftServer server = managedServer;
+        if (frozen && server != null && server.isSameThread()) {
+            for (var level : server.getAllLevels()) RedstoneActivation.of(level).freezeEntities(level);
+        }
         if (!frozen) {
             if (uploadService != null) uploadService.resumeAfterAbort();
             if (playerUploadService != null) playerUploadService.resumeAfterAbort();
@@ -420,6 +522,8 @@ public final class GroupRuntime {
      * 避免检查后解除接管造成第二次取连接为空。
      */
     public static boolean canSimulate() {
+        MinecraftServer server = managedServer;
+        if (server != null && server.isSameThread() && levelTurn == server && !turnWasRunning) return false;
         return !DurableTicks.holding() && acceptsInput();
     }
 

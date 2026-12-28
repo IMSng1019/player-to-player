@@ -47,6 +47,38 @@ class ChunkDataRegistryTest {
     }
 
     @Test
+    void onlyExplicitlyTimedNonemptyDataRequestsActivationAndSurvivesAnUnknownReader() {
+        class Clock extends Adapter implements ChunkDataAdapter.Timed {
+            public void resume(ServerLevel level, ChunkPos pos, long lastCompletedTick) {
+                fail("读写存档时不能提前执行恢复回调");
+            }
+        }
+        var registry = new ChunkDataRegistry();
+        var clock = new Clock();
+        registry.add(machines, 1, clock);
+        registry.load(null, pos, new CompoundTag());
+        var empty = new CompoundTag();
+        registry.save(null, pos, empty);
+        assertTrue(empty.isEmpty());
+        clock.data = energy(4);
+        var state = new CompoundTag();
+        registry.save(null, pos, state);
+        var row = state.getCompound("adapters").getCompound(machines.toString());
+        assertTrue(row.getBoolean("timed"));
+        assertTrue(ChunkDataRegistry.hasTimers(state));
+        assertEquals(List.of(clock), registry.timers(state));
+        assertTrue(registry.timers(withData(1, 4)).isEmpty(), "旧存档不能凭新接口猜测需要交接");
+        var middle = new ChunkDataRegistry();
+        middle.load(null, pos, state);
+        assertTrue(middle.timers(state).isEmpty());
+        var forwarded = new CompoundTag();
+        middle.save(null, pos, forwarded);
+        assertEquals(state, forwarded);
+        row.putString("timed", "bad");
+        assertThrows(IllegalArgumentException.class, () -> ChunkDataRegistry.validate(state));
+    }
+
+    @Test
     void uninstalledAdaptersSurviveIntermediateHostAndNeverLeakAcrossColumns() {
         var passing = new ChunkDataRegistry();
         var source = withData(1, 52);

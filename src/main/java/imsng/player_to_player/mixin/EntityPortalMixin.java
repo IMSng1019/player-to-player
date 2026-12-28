@@ -1,6 +1,8 @@
 package imsng.player_to_player.mixin;
 
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.EndPortalTransit;
+import imsng.player_to_player.group.NetherPortalGate;
 import imsng.player_to_player.group.PortalPreloader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -8,25 +10,40 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.portal.PortalInfo;
 import net.minecraft.server.level.ServerPlayer;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * 传送门预检的注入点（Phase 4，规范"玩家进入传送门……提前加载另外一个维度的
- * 未知区块检查是否被其他组加载"；判定与协议逻辑全部在 {@link PortalPreloader}）。
- * <p>
- * 注入 {@code Entity.handleInsidePortal(BlockPos)}（签名已 javap 核实）——
- * 玩家<b>站进下界传送门</b>的第一时间（原版从此处开始 4 秒传送等待计时）即触发
- * 目的维度落点的只读探测：被其他组占用 → 提前打合并触发信号，让预连接/预同步
- * 借等待窗口先跑起来。不取消原版逻辑（探测纯旁路）；跨维度加载的正确性
- * 本就由区块申请门控保证，此处只负责规范要求的"提前"。
- * <p>
- * 仅在受管服务端维度探测。物品和矿车也可能跨维度，按落点合并重复探测。
+ * 站入下界门时只读探测预计落点。原版即将换维时，由 {@link NetherPortalGate} 等待实际搜索区。
+ * 物品、矿车在实体刻入口暂停，玩家和其他实体仍可自行离开。末地门的短暂物料接触由
+ * {@link EndPortalTransit} 保存，实体本身是唯一持有者，移除后不会留下可再次消费的全局记录。
+ * 成功换维后再登记两端的分离依赖，预测本身不能转移写权。
  */
 @Mixin(Entity.class)
-public abstract class EntityPortalMixin {
+public abstract class EntityPortalMixin implements EndPortalTransit.Pending {
+    @Unique private EndPortalTransit.Contact player_to_player$contact;
+
+    @Override public EndPortalTransit.Contact player_to_player$contact() {
+        return player_to_player$contact;
+    }
+
+    @Override public void player_to_player$contact(EndPortalTransit.Contact contact) {
+        player_to_player$contact = contact;
+    }
+
+    /** 玩家仍可自行离开传送门。只有下一次真实碰撞才能继续等待，提前返回不消耗冷却。 */
+    @Inject(method = "handleNetherPortal", at = @At("HEAD"), cancellable = true)
+    private void player_to_player$awaitNetherExit(CallbackInfo ci) {
+        Entity self = (Entity) (Object) this;
+        if (!NetherPortalGate.material(self) && self.level() instanceof ServerLevel from
+                && NetherPortalGate.waiting(self, from)) {
+            ((EntityPortalAccess) self).player_to_player$insidePortal(false);
+            ci.cancel();
+        }
+    }
 
     /** 实体站进下界传送门：目的维度落点提前探测（每 tick 触发，下游限速）。 */
     @Inject(method = "handleInsidePortal(Lnet/minecraft/core/BlockPos;)V", at = @At("HEAD"))

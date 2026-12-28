@@ -17,8 +17,8 @@ public final class ChunkTimestamps {
     static void shift(CompoundTag terrain, long offset) {
         if (offset == 0) return;
         move(terrain, "LastUpdate", offset);
-        shiftList(terrain, "entities", offset, false);
-        shiftList(terrain, "block_entities", offset, true);
+        shiftList(terrain, "entities", offset, false, null);
+        shiftList(terrain, "block_entities", offset, true, null);
         if (!terrain.contains(ChunkState.KEY, Tag.TAG_COMPOUND)) return;
         var state = terrain.getCompound(ChunkState.KEY);
         if (state.contains("entities", Tag.TAG_COMPOUND)) {
@@ -40,13 +40,31 @@ public final class ChunkTimestamps {
         };
     }
 
-    private static void shiftList(CompoundTag terrain, String key, long offset, boolean blocks) {
+    /**
+     * 候选必须在下一次感测体演算时可选。中心时钟采样和冻结时刻可能不同，
+     * 故在线交接已经发生的候选至迟属于接管前一刻。真正的传播剩余时间 event_delay 不变。
+     */
+    static void alignLiveVibrations(CompoundTag terrain, long lastCompletedTick) {
+        shiftList(terrain, "block_entities", 0, true, lastCompletedTick);
+    }
+
+    private static boolean pendingVibration(String id, CompoundTag block) {
+        if (!id.equals("minecraft:sculk_sensor") && !id.equals("minecraft:calibrated_sculk_sensor")
+                && !id.equals("minecraft:sculk_shrieker")) return false;
+        var selector = block.getCompound("listener").getCompound("selector");
+        return selector.contains("event", Tag.TAG_COMPOUND) && selector.contains("tick", Tag.TAG_LONG);
+    }
+
+    private static void shiftList(CompoundTag terrain, String key, long offset, boolean blocks, Long ceiling) {
         if (!(terrain.get(key) instanceof ListTag list)) return;
         ListTag shifted = null;
         for (int index = 0; index < list.size(); index++) {
             if (!(list.get(index) instanceof CompoundTag original)) continue;
             String id = original.getString("id");
-            if (blocks && !id.equals("minecraft:command_block") && !id.equals("minecraft:trial_spawner")) continue;
+            boolean vibration = blocks && pendingVibration(id, original);
+            if (ceiling != null && (!vibration
+                    || original.getCompound("listener").getCompound("selector").getLong("tick") <= ceiling)) continue;
+            if (blocks && !vibration && !id.equals("minecraft:command_block") && !id.equals("minecraft:trial_spawner")) continue;
             if (!blocks && !needsEntityShift(original)) continue;
             // ProtoChunk 仍可能持有列表及其元素。只复制被改动的条目，避免复制整列箱子内容。
             if (shifted == null) {
@@ -55,6 +73,11 @@ public final class ChunkTimestamps {
             }
             var copy = original.copy();
             if (!blocks) entity(copy, offset);
+            else if (vibration) {
+                var selector = copy.getCompound("listener").getCompound("selector");
+                if (ceiling == null) move(selector, "tick", offset);
+                else selector.putLong("tick", ceiling);
+            }
             else if (id.equals("minecraft:command_block")) move(copy, "LastExecution", offset);
             else {
                 if (copy.getLong("cooldown_ends_at") != 0) move(copy, "cooldown_ends_at", offset);

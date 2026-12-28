@@ -42,10 +42,20 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
     private enum Scene {
-        NORMAL, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE;
+        NORMAL, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
+        MATERIAL_CONTROL, MATERIAL_SOURCE, MATERIAL_TARGET, MATERIAL_COLD, END_HOT, END_COLD, END_REOPEN;
 
         boolean redstone() {
-            return this == REDSTONE || this == REDSTONE_RECEIVE || this == REDSTONE_LIVE;
+            return this == REDSTONE || this == REDSTONE_RECEIVE || this == REDSTONE_LIVE || this == TURN
+                    || machine() || endMachine();
+        }
+
+        boolean endMachine() {
+            return this == END_HOT || this == END_COLD || this == END_REOPEN;
+        }
+
+        boolean machine() {
+            return this == MATERIAL_CONTROL || this == MATERIAL_SOURCE || this == MATERIAL_TARGET || this == MATERIAL_COLD;
         }
     }
 
@@ -92,6 +102,25 @@ class SplitMonitorProcessSmokeTest {
         // 26.11.9现场：两人先在(32,34)，主端传送至原点附近，副端留在原位置；
         // 两方渲染范围已经分开，但旧规划器会把半径24的生成依赖矩形当作玩家需求。
         runProbe(true, true, new Scenario(10, 10, 32, 34, 0, -1, true, 35, true));
+    }
+
+    @Test
+    void fallingSandAndFastItemsWaitForEndPermissionWithoutMissingThePortal() throws Exception {
+        for (var scene : java.util.List.of(Scene.END_HOT, Scene.END_COLD, Scene.END_REOPEN))
+            runProbe(true, false, new Scenario(2, 2, 0, 0, 0, 0, false, 80, false, scene));
+    }
+
+    @Test
+    void machineEntitiesKeepTickOrderAndCrossNetherPortalOnTheSameTick() throws Exception {
+        var stored = new java.util.concurrent.ConcurrentHashMap<ChunkKey, byte[]>();
+        for (var scene : java.util.List.of(Scene.MATERIAL_CONTROL, Scene.MATERIAL_SOURCE, Scene.MATERIAL_TARGET, Scene.MATERIAL_COLD))
+            runProbe(true, false, new Scenario(2, 2, 0, 0, 0, 0, false, 100, false, scene),
+                    scene == Scene.MATERIAL_SOURCE ? stored : new java.util.concurrent.ConcurrentHashMap<>(stored));
+    }
+
+    @Test
+    void transferWaitsForNeighborChainAndEveryDimensionInTheTick() throws Exception {
+        runProbe(true, false, new Scenario(2, 2, 0, 0, 0, 0, false, 90, false, Scene.TURN));
     }
 
     @Test
@@ -155,6 +184,7 @@ class SplitMonitorProcessSmokeTest {
         var boundaryClaimHeld = new java.util.concurrent.atomic.AtomicBoolean();
         var heldClaim = new java.util.concurrent.atomic.AtomicReference<CompletableFuture<ControlMessage>>();
         var heldReply = new java.util.concurrent.atomic.AtomicReference<ControlMessage>();
+        var entityEdgeHeld = new java.util.concurrent.atomic.AtomicBoolean();
         var prematurePreparation = new java.util.concurrent.atomic.AtomicInteger();
         var prepareAt = new java.util.concurrent.atomic.AtomicLong();
         // 按实际控制请求计数。恢复源组和重启离组进程分别统计，防止截取脚下区块
@@ -201,6 +231,16 @@ class SplitMonitorProcessSmokeTest {
                         type = MessageType.CHUNK_CLAIM_RESPONSE;
                         response.addProperty("granted", result.granted());
                         response.addProperty("hasServerData", chunkData.containsKey(key));
+                        if (scenario.scene() == Scene.MATERIAL_COLD && key.dimension().equals("minecraft:the_nether")
+                                && key.x() == 0 && key.z() == 0 && boundaryClaimHeld.compareAndSet(false, true)) {
+                            var answer = message.reply(type, response, null);
+                            return CompletableFuture.supplyAsync(() -> answer, CompletableFuture.delayedExecutor(2, TimeUnit.SECONDS));
+                        }
+                        if (scenario.scene().endMachine() && scenario.scene() != Scene.END_HOT && key.dimension().equals("minecraft:the_end")
+                                && key.x() == 6 && key.z() == 0 && boundaryClaimHeld.compareAndSet(false, true)) {
+                            var answer = message.reply(type, response, null);
+                            return CompletableFuture.supplyAsync(() -> answer, CompletableFuture.delayedExecutor(2, TimeUnit.SECONDS));
+                        }
                         if (!result.granted()) {
                             response.addProperty("blockingGroup", result.blockingGroup().toString());
                             response.addProperty("blockingChunk", result.blockingChunk().asString());
@@ -223,6 +263,12 @@ class SplitMonitorProcessSmokeTest {
                         binary = chunkData.get(key(message)); response.addProperty("exists", binary != null);
                         loadCounts[phaseIndex.get()][1]++;
                         if (binary != null) loadCounts[phaseIndex.get()][2] += binary.length;
+                        if (scenario.scene() == Scene.MATERIAL_COLD && key(message).dimension().equals("minecraft:overworld")
+                                && key(message).x() == 3 && key(message).z() == 0 && entityEdgeHeld.compareAndSet(false, true)) {
+                            // 东侧矿车的实体演算还需要两层 FULL 邻列，西侧不能趁这个窗口提前吸走两份物品。
+                            var answer = message.reply(type, response, binary);
+                            return CompletableFuture.supplyAsync(() -> answer, CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS));
+                        }
                         if (scenario.scene() == Scene.REDSTONE_LIVE && key(message).x() == -30 && key(message).z() == 0
                                 && boundaryClaimHeld.compareAndSet(false, true)) {
                             // 右列提升到 BLOCK_TICKING 所需的东邻 FULL 晚到四秒，超过原版火把计数窗口。
@@ -356,6 +402,20 @@ class SplitMonitorProcessSmokeTest {
                 String result = Files.readString(report);
                 Files.writeString(root.resolve("redstone-result.txt"), result);
                 assertTrue(result.startsWith("OK "), result);
+                if (scenario.scene() == Scene.TURN) return;
+                if (scenario.scene().endMachine()) {
+                    if (scenario.scene() != Scene.END_HOT) assertTrue(boundaryClaimHeld.get(), "没有延迟末地中心列");
+                    if (scenario.scene() == Scene.END_REOPEN) assertTrue(loadCounts[0][1] > 0, "没有重新读回正在进门的实体");
+                    return;
+                }
+                if (scenario.scene().machine()) {
+                    if (scenario.scene() == Scene.MATERIAL_TARGET) assertTrue(loadCounts[0][1] >= 2);
+                    if (scenario.scene() == Scene.MATERIAL_COLD) {
+                        assertTrue(boundaryClaimHeld.get(), "未发生冷下界授权");
+                        assertTrue(entityEdgeHeld.get(), "未实际延迟矿车演算依赖");
+                    }
+                    return;
+                }
                 assertTrue(loadCounts[0][1] >= (warmDeparture ? 2 : 4), "必须实际回读释放到中心的跨列机器");
                 if (scenario.scene() == Scene.REDSTONE_LIVE) assertTrue(boundaryClaimHeld.get(), "没有施加邻列延时");
                 if (warmDeparture) verifyLastPlayerExit(context.clientId(), scenario.scene() == Scene.REDSTONE_LIVE);
@@ -662,9 +722,12 @@ class SplitMonitorProcessSmokeTest {
     private static void createProbe(Path root, Path jar, boolean realChunks, Scenario scenario) throws Exception {
         if (scenario.scene().redstone()) {
             // 红石探针单独运行，不借用玩家移动、预热或分离计时来猜测机器处于哪个阶段。
-            String entry = RedstoneProbe.class.getName();
+            Class<?> probe = scenario.scene() == Scene.TURN ? TurnBoundaryProbe.class
+                    : scenario.scene().endMachine() ? EndMachineProbe.class
+                    : scenario.scene().machine() ? MachineEntityProbe.class : RedstoneProbe.class;
+            String entry = probe.getName();
             String path = entry.replace('.', '/') + ".class";
-            try (var bytes = RedstoneProbe.class.getResourceAsStream("/" + path);
+            try (var bytes = probe.getResourceAsStream("/" + path);
                  var output = new JarOutputStream(Files.newOutputStream(jar))) {
                 output.putNextEntry(new JarEntry("fabric.mod.json"));
                 output.write("""

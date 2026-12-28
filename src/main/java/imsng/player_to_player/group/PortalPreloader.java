@@ -11,6 +11,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
@@ -97,8 +98,9 @@ public final class PortalPreloader {
     }
 
     /**
-     * 在任何移除实体、发送换维包、写平台的动作之前决定能否放行。原版末地门每次碰撞
-     * 都会重试，无须保存实体引用，也不会在玩家已经离开门、换组后补做一次旧传送。
+     * 在任何移除实体、发送换维包、写平台的动作之前决定能否放行。末地门仍由原版碰撞判定；
+     * 快速穿过门面的物品和落沙只由 EndPortalTransit 在原实体上暂存已确认的接触。
+     * 下界门在到达等待时长后由 NetherPortalGate 异步准备搜索区域，首次接触只做只读探测。
      * 末地平台横跨 Z=0，不能仅检查出生点所在的一列。出末地时玩家走通关重生分支，
      * 非玩家直接用主世界出生点查高度图。下界门和模组维度仍由原版选择实际出口。
      */
@@ -113,6 +115,15 @@ public final class PortalPreloader {
                     : RespawnGate.prepare(target, target.getSharedSpawnPos());
         }
         return true;
+    }
+
+    /**
+     * 原版在此时已经执行实际穿门。暂留的源实体只保管这一次未获授权的传送，
+     * 不应在额外等待的几刻中又被漏斗、玩家或另一叠物品消费。
+     */
+    public static boolean inTransit(ItemEntity item) {
+        return ((EndPortalTransit.Pending) item).player_to_player$contact() != null
+                || ((NetherPortalGate.WaitingItem) item).player_to_player$waitingForExit();
     }
 
     /** 使用原版求得的目标位置，保留下界门和模组提供的实际出口探测。 */

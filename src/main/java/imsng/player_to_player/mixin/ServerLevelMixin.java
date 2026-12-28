@@ -5,6 +5,8 @@ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import imsng.player_to_player.config.GlobalConfig;
 import imsng.player_to_player.core.NodeContext;
 import imsng.player_to_player.group.ChunkTickets;
+import imsng.player_to_player.group.EndPortalTransit;
+import imsng.player_to_player.group.NetherPortalGate;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.RedstoneActivation;
 import imsng.player_to_player.world.SpawnChunkPolicy;
@@ -14,6 +16,7 @@ import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.entity.EntityTickList;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -76,6 +79,29 @@ public abstract class ServerLevelMixin implements RedstoneActivation.Owner {
 
     @Unique private final RedstoneActivation player_to_player$machines = new RedstoneActivation();
     @Unique private boolean player_to_player$dispatching;
+
+    /** 原版仍决定该实体是否有演算资格，未获准的物料不会额外走一遍运动。 */
+    @Inject(method = "tickNonPassenger", at = @At("HEAD"), cancellable = true)
+    private void player_to_player$resumeEndPortal(Entity entity, CallbackInfo ci) {
+        var level = (ServerLevel) (Object) this;
+        if (EndPortalTransit.resume(level, entity)) {
+            ci.cancel();
+            return;
+        }
+        if (NetherPortalGate.material(entity)) {
+            boolean held = NetherPortalGate.waiting(entity, level);
+            if (entity instanceof NetherPortalGate.WaitingItem item) item.player_to_player$waitingForExit(held);
+            if (held) ci.cancel();
+        }
+    }
+
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
+    private void player_to_player$activateEntities(EntityTickList list, java.util.function.Consumer<Entity> tick,
+            com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        original.call(list, player_to_player$machines.beforeEntities(list, tick));
+    }
 
     @Override public RedstoneActivation player_to_player$redstone() {
         return player_to_player$machines;
@@ -180,6 +206,7 @@ public abstract class ServerLevelMixin implements RedstoneActivation.Owner {
         // 完全一致 —— 保留区块服务与实体装载，玩家画面不断连，只是世界静止。
         if (ctx.isClient() && GroupRuntime.isManagedLevel(self)
                 && !GroupRuntime.canSimulate()) {
+            if (GroupRuntime.isTickFrozen()) player_to_player$machines.freezeEntities(self);
             ChunkTickets.holdPortalsForMaintenance(self);
             self.getChunkSource().tick(hasTimeLeft, false);
             this.entityManager.tick();

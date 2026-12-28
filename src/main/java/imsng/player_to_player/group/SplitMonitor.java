@@ -129,6 +129,8 @@ public final class SplitMonitor {
 
     private static final class SplitOperation {
         final UUID splitId = UUID.randomUUID();
+        // 分离也使用完整维度轮次屏障，和预同步事务各自持有冻结，避免迟来的回滚解除停服隔离。
+        final String freezeId = "split/" + splitId;
         final MinecraftServer server;
         final ControlConnection connection;
         final ChunkClaimClient claims;
@@ -828,7 +830,7 @@ public final class SplitMonitor {
         if (operation.ownsTickFreeze && !GroupRuntime.isExitDraining()) {
             // 先标记原因，再由统一解冻点记录完整时长。回滚、停服与成功交接不能混合统计。
             GroupRuntime.markFreezeStage(committed ? "split_commit" : "split_rollback");
-            GroupRuntime.setTickFrozen(false);
+            GroupRuntime.resumeTransfer(operation.freezeId);
         }
         activeSplit = null;
         if (operation.sourceReloadConfirmed && resetCandidates && !GroupRuntime.isExitDraining()) {
@@ -904,8 +906,11 @@ public final class SplitMonitor {
                 && server.getPlayerList().getPlayers().stream().anyMatch(player -> !stableForSplit(player))) {
             return "准备期间有玩家死亡、坠入虚空或正在返回主世界";
         }
-        if ((GroupRuntime.isTickFrozen() && (operation == null || !operation.ownsTickFreeze))
-                || GroupRuntime.isExitDraining()) return "原组正在冻结或退出排空，不能并发分离";
+        if (operation != null && operation.ownsTickFreeze) {
+            if (!GroupRuntime.ownsTransferFreeze(server, operation.freezeId)) return "分离已经失去冻结权限";
+        } else if (GroupRuntime.isTickFrozen() || GroupRuntime.exitPending()) {
+            return "原组正在冻结或退出排空，不能并发分离";
+        }
         MetadataSnapshot metadata = MetadataClient.snapshot();
         if (metadata == null || !MetadataClient.isSimulationReady()) return "世界元数据尚未确认，不能迁移模拟权";
         if (operation != null && (!operation.metadataWorldId.equals(metadata.worldId())
@@ -960,13 +965,25 @@ public final class SplitMonitor {
      */
     private static void flushMetadataTail(SplitOperation operation, boolean finalPass) {
         if (operation.metadataFlushPending || activeSplit != operation) return;
+        CompletableFuture<Void> boundary = CompletableFuture.completedFuture(null);
         if (!operation.ownsTickFreeze) {
-            if (GroupRuntime.isTickFrozen()) { operation.cancelRequested = true; return; }
-            operation.ownsTickFreeze = true;
-            GroupRuntime.setTickFrozen(true);
+            // prepare 的网络应答可能在同步读区块的嵌套轮询里返回。即便已回到主线程，
+            // 也必须等剩余的计划刻、方块事件和其他维度结束，才能采集分离尾部。
+            try {
+                boundary = GroupRuntime.requestTransferFreeze(operation.server, operation.freezeId)
+                        .orTimeout(10, java.util.concurrent.TimeUnit.SECONDS);
+                operation.ownsTickFreeze = true;
+            } catch (IllegalStateException busy) {
+                operation.cancelRequested = true;
+                return;
+            }
         }
         operation.metadataFlushPending = true;
-        imsng.player_to_player.runtime.WorkerBootstrap.flushWorldDocuments(operation.server)
+        boundary.thenCompose(ignored -> {
+                    if (activeSplit != operation || !GroupRuntime.ownsTransferFreeze(operation.server, operation.freezeId))
+                        throw new IllegalStateException("尾部采集前分离冻结已失效");
+                    return imsng.player_to_player.runtime.WorkerBootstrap.flushWorldDocuments(operation.server);
+                })
                 .thenCompose(ignored -> MetadataEvents.flushTransferState(operation.server))
                 .thenCompose(durable -> MetadataClient.synchronize(operation.server, operation.connection).thenApply(applied -> {
                     if (!MetadataTransferFence.of(durable).coveredBy(applied))

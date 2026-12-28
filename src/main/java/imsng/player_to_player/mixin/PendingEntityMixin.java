@@ -23,7 +23,10 @@ public abstract class PendingEntityMixin {
             return entities;
         long key = chunk.getPos().toLong();
         return entities.filter(entity -> {
-            if (cache.player_to_player$accepts(key, entity.getUUID())) return true;
+            if (cache.player_to_player$accepts(key, entity.getUUID())) {
+                imsng.player_to_player.group.RedstoneEntities.accepted(entity, key);
+                return true;
+            }
             // 解码器同时还原双向骑乘关系和扁平列表。仅过滤列表会使保留的载具下次
             // 存盘时再次带上被拒乘客。这里只拆掉待加载副本的引用，绝不操作已入世实例。
             entity.removeVehicle();

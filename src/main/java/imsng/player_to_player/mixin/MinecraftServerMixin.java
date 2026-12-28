@@ -56,6 +56,20 @@ public abstract class MinecraftServerMixin {
     private static final Logger player_to_player$LOGGER =
             LoggerFactory.getLogger("player_to_player/mixin");
 
+    /** 一轮维度演算只有一个入口和一个出口。下界、末地与主世界共用同一次冻结裁决。 */
+    @Inject(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;getAllLevels()Ljava/lang/Iterable;"))
+    private void player_to_player$beginLevels(java.util.function.BooleanSupplier budget, CallbackInfo ci) {
+        GroupRuntime.beginLevelTurn((MinecraftServer) (Object) this);
+    }
+
+    /** 原版此处已完成所有维度的实体、方块实体和邻居回调，尚未处理新一轮玩家连接。 */
+    @Inject(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;getConnection()Lnet/minecraft/server/network/ServerConnectionListener;"))
+    private void player_to_player$endLevels(java.util.function.BooleanSupplier budget, CallbackInfo ci) {
+        GroupRuntime.endLevelTurn((MinecraftServer) (Object) this);
+    }
+
     /**
      * 未进入同步区块等待时由正常服务器轮询推进迁移控制任务；每次最多执行一项，
      * 原版任务队列保持独立，区块等待入口也不会因此重入游戏指令。

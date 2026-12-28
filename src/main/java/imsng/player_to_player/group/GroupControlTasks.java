@@ -35,6 +35,8 @@ public final class GroupControlTasks {
 
     /** 仅在服务器主线程的安全轮询点执行至多一项专用任务，未接管的世界直接放行。 */
     public static boolean poll(MinecraftServer server) {
+        // 区块等待可能嵌套在红石更新中。冻结请求留到安全点，控制队列仍照常推进。
+        GroupRuntime.tryFreezeAtBoundary(server);
         GroupControlTaskQueue queue = QUEUES.get(server);
         if (queue == null) {
             return false;

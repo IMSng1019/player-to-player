@@ -7,6 +7,34 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChunkTimestampsTest {
+    @Test void onlyPendingVanillaVibrationSelectionUsesAnAbsoluteClock() {
+        for (String id : new String[]{"minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor",
+                "minecraft:sculk_shrieker", "mod:sculk_sensor"}) {
+            var block = entry(id);
+            var selector = new CompoundTag();
+            selector.putLong("tick", 75003);
+            selector.put("event", new CompoundTag());
+            var listener = new CompoundTag();
+            listener.put("selector", selector);
+            listener.putInt("event_delay", 5);
+            block.put("listener", listener);
+            var withoutEvent = block.copy();
+            withoutEvent.getCompound("listener").getCompound("selector").remove("event");
+            var terrain = new CompoundTag();
+            terrain.put("block_entities", list(block, withoutEvent));
+            var before = terrain.copy();
+            ChunkTimestamps.shift(terrain, -75000);
+            var saved = terrain.getList("block_entities", 10);
+            assertEquals(id.startsWith("minecraft:") ? 3 : 75003,
+                    saved.getCompound(0).getCompound("listener").getCompound("selector").getLong("tick"));
+            assertEquals(5, saved.getCompound(0).getCompound("listener").getInt("event_delay"));
+            assertEquals(75003, saved.getCompound(1).getCompound("listener").getCompound("selector").getLong("tick"));
+            assertEquals(75003, selector.getLong("tick"), "不能修改原版延迟回调仍持有的候选对象");
+            ChunkTimestamps.shift(terrain, 75000);
+            assertEquals(before, terrain);
+        }
+    }
+
     private static CompoundTag entry(String id) {
         var tag = new CompoundTag();
         tag.putString("id", id);

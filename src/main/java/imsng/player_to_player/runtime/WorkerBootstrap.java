@@ -434,12 +434,16 @@ public final class WorkerBootstrap {
         MinecraftServer server = GroupRuntime.server();
         if (server == null) return CompletableFuture.failedFuture(new IllegalStateException("计算世界尚未启动"));
         if (stopFuture != null && !stopFuture.isCompletedExceptionally()) return stopFuture;
-        stopping = true;
-        GroupRuntime.setTickFrozen(true);
         // 本地退出、已退休进程、退出专用重连都不再拥有普通文件的实时写入权。
-        CompletableFuture<?> flush = retired ? CompletableFuture.completedFuture(null)
-                : (exitConnection == null ? flushWorldDocuments(server) : CompletableFuture.completedFuture(null))
-                        .thenCompose(ignored -> MetadataEvents.flushTransferState(server, exitConnection));
+        // 正常退出先等完整世界轮次，之后即使区块线程在轮询控制任务，也不会读到半次更新。
+        var frozen = GroupRuntime.requestStopFreeze(server).orTimeout(10, TimeUnit.SECONDS);
+        stopping = true;
+        CompletableFuture<?> flush = frozen.thenCompose(ignored -> {
+            if (retired) return CompletableFuture.completedFuture(null);
+            return (exitConnection == null ? flushWorldDocuments(server) : CompletableFuture.<Void>completedFuture(null))
+                    .thenCompose(done -> MetadataEvents.flushTransferState(server, exitConnection))
+                    .thenApply(done -> (Void) null);
+        });
         stopFuture = flush.thenApply(ignored -> {
             GroupRuntime.markFreezeStage("halt_request");
             // halt(false)只请求停止，真正的save/最终bundle仍由原版生命周期完成。
@@ -488,13 +492,13 @@ public final class WorkerBootstrap {
                 } else {
                     if (boundary) {
                         // 先让接管端跨过主线程屏障，再读取首帧回 ACK。让出端见到 ACK 才能拍冻结尾部。
-                        CompletableFuture.runAsync(() -> {
-                            synchronized (WorkerBootstrap.class) {
-                                if (stopping || presyncStream != stream || !stream.isOpen())
-                                    throw new IllegalStateException("边界同步已取消");
-                                GroupRuntime.freezeTransfer(server, id);
-                            }
-                        }, GroupControlTasks.executor(server)).get(10, TimeUnit.SECONDS);
+                        CompletableFuture<Void> freeze;
+                        synchronized (WorkerBootstrap.class) {
+                            if (stopping || presyncStream != stream || !stream.isOpen())
+                                throw new IllegalStateException("边界同步已取消");
+                            freeze = GroupRuntime.requestTransferFreeze(server, id);
+                        }
+                        freeze.get(10, TimeUnit.SECONDS);
                     }
                     local.run();
                     proof = new PresyncSender.Proof(local.tailDigest(), 0);

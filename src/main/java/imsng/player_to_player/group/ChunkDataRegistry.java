@@ -78,9 +78,32 @@ public final class ChunkDataRegistry {
             if (name.length() > 256 || id == null || !id.toString().equals(name)
                     || !(values.get(name) instanceof CompoundTag row)
                     || !row.contains("version", Tag.TAG_INT) || row.getInt("version") < 1
-                    || !row.contains("data", Tag.TAG_COMPOUND))
+                    || !row.contains("data", Tag.TAG_COMPOUND)
+                    || (row.contains("timed") && (!row.contains("timed", Tag.TAG_BYTE) || row.getByte("timed") != 1)))
                 throw new IllegalArgumentException("区块适配器数据格式错误 " + name);
         }
+    }
+
+    public static boolean awaitingActivation(ServerLevel level, ChunkPos pos, ChunkDataAdapter.Timed timer) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("只能在维度主线程查询接管状态");
+        return RedstoneActivation.of(level).waitingFor(pos.toLong(), timer);
+    }
+
+    /** 不认识的定时适配器也保留标记，中心和中间节点不需要装载对端的 Java 类。 */
+    static boolean hasTimers(CompoundTag state) {
+        if (!state.contains(KEY)) return false;
+        var values = state.getCompound(KEY);
+        for (var id : values.getAllKeys()) if (values.getCompound(id).getBoolean("timed")) return true;
+        return false;
+    }
+
+    List<ChunkDataAdapter.Timed> timers(CompoundTag state) {
+        var values = state.getCompound(KEY);
+        List<ChunkDataAdapter.Timed> timers = new ArrayList<>();
+        for (var binding : bindings())
+            if (binding.adapter() instanceof ChunkDataAdapter.Timed timed
+                    && values.getCompound(binding.id()).getBoolean("timed")) timers.add(timed);
+        return List.copyOf(timers);
     }
 
     private Map<Long, CompoundTag> columns(ServerLevel level) {
@@ -137,6 +160,7 @@ public final class ChunkDataRegistry {
             CompoundTag row = new CompoundTag();
             row.putInt("version", binding.version());
             row.put("data", payload.get().copy());
+            if (binding.adapter() instanceof ChunkDataAdapter.Timed) row.putBoolean("timed", true);
             values.put(binding.id(), row);
         }
         check(values);

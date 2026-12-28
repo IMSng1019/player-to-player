@@ -41,7 +41,7 @@ import java.util.function.Consumer;
  *       单块序列化不可中断，时间预算是软上限。玩家数据仅在冻结后传输；</li>
  *   <li><b>追赶</b>：SNAPSHOT_DONE / ACK_SNAPSHOT 握手后循环发送积累的增量，
  *       直至增量队列吃空（B 已接近同步）；</li>
- *   <li><b>切换尾部</b>：{@link GroupRuntime#setTickFrozen 冻结} A 的后续世界演算
+ *   <li><b>切换尾部</b>：{@link GroupRuntime#requestTransferFreeze 在完整维度轮次后冻结} A 的后续世界演算
  *       → 发送已有存盘增量 → 重新采集完整区块和玩家最终态 → 发送尾部
  *       → 等待中心收齐检查点 → TAIL_DONE / ACK_TAIL 握手。冻结持续到中心裁决，
  *       实际时长包括上行与持久化，300ms 是目标而非保证。</li>
@@ -217,10 +217,11 @@ public final class PresyncSender {
             // ---- 3. 切换尾部：冻结 → 历史增量 → 当前完整区块最终态 ----
             long freezeStart = System.nanoTime();
             timing.mark("freeze_begin");
-            // 冻结是实例校验后的 volatile 控制标志，可直接设置；不把置位排进可超时
-            // 队列，避免“等待已取消，迟到任务却又把世界冻结”的竞态。世界读取仍走主线程。
-            source.setFrozen(true);
+            // 只在发送线程等。即使主线程正通过 managedBlock 推进控制队列，也必须先让
+            // 原版完整结算本轮计划刻、方块事件、实体及下一个维度，才能读取交权尾部。
+            var boundaryReached = source.freeze();
             frozen = true;
+            boundaryReached.get(10, TimeUnit.SECONDS);
             if (!channel.isOpen()) throw new IOException("预同步已取消，撤销本轮冻结");
             // 玩家背包的游标、合成格和打开的工作台不是普通 playerdata 的一部分。
             // 在读取任何最终态之前用主线程验证，避免提交后丢失或重复物品。
@@ -270,7 +271,7 @@ public final class PresyncSender {
         } catch (Exception e) {
             timing.finish("failed");
             if (frozen) {
-                source.setFrozen(false); // 失败：A 解冻继续运行
+                source.resume(); // 同时撤销未到达边界的请求，不留下迟到冻结。
             }
             throw e;
         } finally {
@@ -476,7 +477,8 @@ public final class PresyncSender {
         Set<ChunkKey> claimedChunks();
         CompoundTag captureChunk(ChunkKey key);
         Map<String, CompoundTag> capturePlayers();
-        void setFrozen(boolean frozen);
+        CompletableFuture<Void> freeze();
+        void resume();
         default void validateFrozen() { }
         /** 同步阻止新上行，返回值只等待已在途的普通区块、玩家和逐刻提交完成。 */
         CompletableFuture<Void> pauseUploads();
@@ -491,12 +493,12 @@ public final class PresyncSender {
         }
         public Executor executor() { return GroupControlTasks.executor(server); }
         public CompletableFuture<Void> pauseUploads() {
-            return GroupRuntime.pauseUploadsForTransfer(server, claims);
+            return GroupRuntime.pauseUploadsForTransfer(server, claims, transferId);
         }
         public CompletableFuture<ControlMessage> requestCheckpoint(ControlMessage frame) {
             var conn = GroupRuntime.conn();
             boolean draft = "draft".equals(imsng.player_to_player.util.JsonUtil.getString(frame.json(), "kind", ""));
-            if (conn == null || !conn.isOpen() || (!GroupRuntime.isTickFrozen() && !(earlyCheckpoints() && draft))
+            if (conn == null || !conn.isOpen() || (!GroupRuntime.ownsTransferFreeze(server, transferId) && !(earlyCheckpoints() && draft))
                     || GroupRuntime.server() != server || GroupRuntime.claims() != claims)
                 return CompletableFuture.failedFuture(new IOException("合并检查点已失去原计算实例"));
             return conn.request(frame);
@@ -549,7 +551,7 @@ public final class PresyncSender {
 
         public void validateFrozen() {
             requireCurrent();
-            if (!GroupRuntime.isTickFrozen()) throw new IllegalStateException("预同步冻结已解除");
+            if (!GroupRuntime.ownsTransferFreeze(server, transferId)) throw new IllegalStateException("预同步冻结已解除");
             for (var player : server.getPlayerList().getPlayers()) {
                 // 任意模组菜单的临时槽语义未知。直接强制关闭可能让满背包中的物品落地，
                 // 因此保留菜单，等玩家完成交互再重新发起合并。
@@ -568,14 +570,14 @@ public final class PresyncSender {
             return players;
         }
 
-        public void setFrozen(boolean frozen) {
-            // 失败处理可能来自后台；旧事务不得修改下一实例的冻结状态。
-            if (GroupRuntime.server() == server && GroupRuntime.claims() == claims) {
-                if (frozen) GroupRuntime.freezeTransfer(server, transferId);
-                else GroupRuntime.resumeTransfer(transferId);
-            } else if (frozen) {
+        public CompletableFuture<Void> freeze() {
+            if (GroupRuntime.server() != server || GroupRuntime.claims() != claims)
                 throw new IllegalStateException("组实例已更换，不能冻结");
-            }
+            return GroupRuntime.requestTransferFreeze(server, transferId);
+        }
+
+        public void resume() {
+            if (GroupRuntime.server() == server && GroupRuntime.claims() == claims) GroupRuntime.resumeTransfer(transferId);
         }
     }
 }

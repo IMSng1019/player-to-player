@@ -242,6 +242,72 @@ class ChunkStateTest {
     }
 
     @Test
+    void entityClocksAndPortalContactBelongToTheSerializedMachine() {
+        var cart = entity();
+        var item = entity();
+        item.putString("id", "minecraft:item");
+        var data = terrain(ChunkState.mergeEntities(pos, list(cart, item), null), null);
+        var timing = new CompoundTag();
+        timing.putUUID("origin", UUID.randomUUID());
+        timing.putLong("tick", 35);
+        // 旧 v15 只接受带原版时序表的 live 标记。纯机器实体列使用独立的可选标记。
+        timing.putBoolean("extraLive", true);
+        var first = new CompoundTag();
+        first.putUUID("uuid", cart.getUUID("UUID"));
+        first.putInt("rank", 21);
+        first.putInt("ticks", 39);
+        var second = first.copy();
+        second.putUUID("uuid", item.getUUID("UUID"));
+        second.putInt("rank", 20);
+        second.putLong("portal", new BlockPos(-17, 64, 31).asLong());
+        second.putInt("wait", 0);
+        second.putByte("groundPhase", (byte) 3);
+        timing.put("actors", list(first, second));
+        data.getCompound(ChunkState.KEY).put("timing", timing);
+        assertDoesNotThrow(() -> ChunkState.validate(pos, data));
+        timing.putBoolean("live", true);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        timing.remove("live");
+        second.putByte("groundPhase", (byte) 4);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putInt("groundPhase", 0);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.remove("groundPhase");
+        assertDoesNotThrow(() -> ChunkState.validate(pos, data));
+        second.putBoolean("heldExit", true);
+        assertDoesNotThrow(() -> ChunkState.validate(pos, data));
+        second.putByte("heldExit", (byte) 2);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putBoolean("heldExit", true);
+        second.remove("portal");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putLong("portal", new BlockPos(-17, 64, 31).asLong());
+        second.remove("heldExit");
+        second.putLong("endDoor", BlockPos.ZERO.asLong());
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.remove("endDoor");
+        second.putLong("portal", BlockPos.ZERO.asLong());
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putLong("portal", new BlockPos(-17, 64, 31).asLong());
+        second.putInt("wait", -1);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putInt("wait", 0);
+        first.putInt("rank", 20);
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        first.putInt("rank", 21);
+        first.putUUID("uuid", UUID.randomUUID());
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        first.putUUID("uuid", item.getUUID("UUID"));
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        first.putUUID("uuid", cart.getUUID("UUID"));
+        second.remove("ticks");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+        second.putInt("ticks", 39);
+        timing.remove("extraLive");
+        assertThrows(IllegalArgumentException.class, () -> ChunkState.validate(pos, data));
+    }
+
+    @Test
     void poiAndBlockEventsAreBoundToTheSignedChunkCoordinates() {
         var record = new CompoundTag();
         record.putIntArray("pos", new int[]{-17, -1, 16});

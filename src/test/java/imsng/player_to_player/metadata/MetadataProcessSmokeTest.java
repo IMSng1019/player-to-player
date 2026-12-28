@@ -13,6 +13,8 @@ import net.minecraft.nbt.NbtIo;
 import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.tools.ToolProvider;
 import java.io.*;
@@ -40,6 +42,45 @@ import static org.junit.jupiter.api.Assertions.*;
 class MetadataProcessSmokeTest {
     private final Path root = Path.of("build", "metadata-smoke", Long.toString(System.currentTimeMillis())).toAbsolutePath();
     private RuntimeLaunchCommand.DevelopmentSpec development;
+    private Class<?> machineProbe;
+    private String portalRoute;
+    private int portalStacks;
+
+    @Test void liveMergeKeepsHostAndIncomingRedstoneClocksDistinct() throws Exception {
+        machineProbe = MergeClockProbe.class;
+        runTwoGroups(true, false);
+    }
+
+    @ParameterizedTest(name = "跨组下界门同时接收 {0} 个掉落物实体")
+    @ValueSource(ints = {1, 64})
+    void portalItemTriggersARealMergeWithTheOtherGroupsNetherExit(int stacks) throws Exception {
+        runPortal("nether", stacks);
+    }
+
+    @ParameterizedTest(name = "下界返回主世界同时接收 {0} 个掉落物实体")
+    @ValueSource(ints = {1, 64})
+    void returningPortalItemsUseTheOverworldSearchArea(int stacks) throws Exception {
+        runPortal("reverse", stacks);
+    }
+
+    @ParameterizedTest(name = "跨组末地门同时接收落沙和 {0} 个掉落物实体")
+    @ValueSource(ints = {1, 64})
+    void sandAndItemsDriveAnEndReceiverThroughARealGroupMerge(int stacks) throws Exception {
+        runPortal("end", stacks);
+    }
+
+    @ParameterizedTest(name = "末地门触地分支、源端漏斗和目标端同时接收 {0} 个掉落物实体")
+    @ValueSource(ints = {1, 64})
+    void landingSandAndSourceComparatorSurviveARealGroupMerge(int stacks) throws Exception {
+        runPortal("landing", stacks);
+    }
+
+    private void runPortal(String route, int stacks) throws Exception {
+        machineProbe = PortalBridgeProbe.class;
+        portalRoute = route;
+        portalStacks = stacks;
+        runTwoGroups(true, false);
+    }
 
     /**
      * 用原版 chunks.dat 发起无人接管。观察模组只在原版已加载且允许实体 tick 后投放
@@ -138,8 +179,18 @@ class MetadataProcessSmokeTest {
                 report.addProperty("portalRemaining", remaining);
                 var entities = state.getCompound("entities").getList("Entities", 10);
                 UUID item = UUID.fromString(report.get("itemId").getAsString());
-                assertTrue(entities.stream().map(CompoundTag.class::cast).anyMatch(entity ->
-                        entity.getUUID("UUID").equals(item) && entity.getShort("Age") >= 15));
+                var stored = entities.stream().map(CompoundTag.class::cast)
+                        .filter(entity -> entity.getUUID("UUID").equals(item)).findFirst().orElseThrow();
+                assertTrue(stored.getShort("Age") >= 15);
+                // 这件物品由无人接管探针全新生成且从未合堆。真实存档年龄与内存实体刻数
+                // 应当来自同一完整刻，不能在撤掉活动票据之后才查找实体顺序和运动相位。
+                var actor = state.getCompound("timing").getList("actors", 10).stream().map(CompoundTag.class::cast)
+                        .filter(row -> row.getUUID("uuid").equals(item)).findFirst().orElseThrow();
+                assertEquals(stored.getShort("Age"), actor.getInt("ticks"));
+                assertTrue(actor.contains("groundPhase", net.minecraft.nbt.Tag.TAG_BYTE)
+                        && actor.getByte("groundPhase") >= 0 && actor.getByte("groundPhase") < 4);
+                report.addProperty("returnedItemTicks", actor.getInt("ticks"));
+                report.addProperty("groundPhase", actor.getByte("groundPhase"));
                 report.addProperty("result", "passed");
                 Files.writeString(root.resolve("idle-result.json"), report.toString(), StandardCharsets.UTF_8);
             }
@@ -746,10 +797,24 @@ class MetadataProcessSmokeTest {
     }
 
     /**
-     * 用两个真实的计算 JVM 与中心服完成一次零区块交接。父端只代替图形客户端转发
+     * 用两个真实的计算 JVM 与中心服完成零区块回退、重号计划刻或跨组传送门交接。父端只代替图形客户端转发
      * 控制报文和本地双向字节流，组表、申请冲突、元数据屏障及存档发布都走生产路径。
      */
     private void verifyBoundaryTransfer(WorkerNode source, WorkerNode target) throws Exception {
+        boolean machines = machineProbe != null;
+        boolean portal = machineProbe == PortalBridgeProbe.class;
+        if (machines) {
+            for (var node : List.of(target, source)) {
+                String role = node == source ? "source" : "host";
+                if (portal) role += "-" + portalRoute + "-" + portalStacks;
+                // 探针每刻轮询。不能让另一进程读到只创建了空文件、尚未写完角色的中间状态。
+                var arm = Files.writeString(node.working.resolve("machine-arm.tmp"), role);
+                Files.move(arm, node.working.resolve("machine-arm"), StandardCopyOption.ATOMIC_MOVE);
+                waitUntil("机器与两个计算进程准备完毕", Duration.ofSeconds(75), () ->
+                        Files.exists(node.working.resolve("machine-ready")) || Files.exists(node.working.resolve("machine-result")));
+                assertTrue(Files.exists(node.working.resolve("machine-ready")), "机器初始化失败 " + node.working);
+            }
+        }
         Files.createFile(source.working.resolve("dead-player"));
         waitUntil("注入等待重生的末地玩家", Duration.ofSeconds(10),
                 () -> Files.exists(source.working.resolve("dead-ready")));
@@ -759,15 +824,31 @@ class MetadataProcessSmokeTest {
         claim.addProperty("dimension", "minecraft:overworld");
         claim.addProperty("x", 0); claim.addProperty("z", 0);
         claim.addProperty("groupId", target.id.toString());
-        assertTrue(target.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
+        if (!portal) assertTrue(target.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
                 .get(10, TimeUnit.SECONDS).json().get("granted").getAsBoolean());
         claim.addProperty("groupId", source.id.toString());
-        for (int attempt = 0; attempt < 2; attempt++) {
-            assertFalse(source.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
-                    .get(10, TimeUnit.SECONDS).json().get("granted").getAsBoolean());
-            JsonObject request = new JsonObject();
+        for (int attempt = 0; attempt < (machines ? 1 : 2); attempt++) {
+            JsonObject request;
+            if (portal) {
+                // 不注入任何区块冲突。必须由进门物品在源端排队、实际被拒，再转发相同的两格证据。
+                var trigger = source.mergeTrigger.get(15, TimeUnit.SECONDS);
+                var contact = imsng.player_to_player.registry.MergeContact.fromRequest(trigger);
+                String expected = switch (portalRoute) {
+                    case "nether" -> "minecraft:the_nether";
+                    case "reverse" -> "minecraft:overworld";
+                    case "end", "landing" -> "minecraft:the_end";
+                    default -> throw new IllegalStateException("未知的传送门探针场景");
+                };
+                assertEquals(expected, contact.requested().dimension());
+                assertEquals(target.id.toString(), trigger.get("blockingGroup").getAsString());
+                request = contact.toJson();
+            } else {
+                assertFalse(source.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, claim))
+                        .get(10, TimeUnit.SECONDS).json().get("granted").getAsBoolean());
+                request = new JsonObject();
+                request.addProperty("blockingChunk", "minecraft:overworld;0;0");
+            }
             request.addProperty("targetGroupId", target.id.toString());
-            request.addProperty("blockingChunk", "minecraft:overworld;0;0");
             // 角色分配会推进任期。等待两个真实 worker 的首轮安全报告，保留生产安全门禁。
             ControlMessage reply;
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
@@ -813,7 +894,7 @@ class MetadataProcessSmokeTest {
                 var start = node.nextMergeEvent(MessageType.MERGE_START, id);
                 assertEquals(attempt == 1, JsonUtil.getBoolean(start, "boundarySync", false));
             }
-            if (attempt == 0) {
+            if (attempt == 0 && !machines) {
                 // 模拟追赶中途通道中断。中心必须先撤销，又在重新确认占用时下发全新事务。
                 source.progress(id, "failed", null);
                 source.nextMergeEvent(MessageType.MERGE_ABORT, id);
@@ -826,21 +907,26 @@ class MetadataProcessSmokeTest {
                 source.stream = a; target.stream = b;
                 JsonObject args = new JsonObject();
                 args.addProperty("streamId", id);
-                args.addProperty("boundarySync", true);
+                args.addProperty("boundarySync", !machines);
                 args.add("sourceMembers", plan.get("sourceMembers"));
                 var receiving = target.rpc.request("presync_receive", args.deepCopy());
                 var sent = source.rpc.request("presync_send", args.deepCopy()).get(20, TimeUnit.SECONDS).json();
                 var received = receiving.get(10, TimeUnit.SECONDS).json();
-                assertEquals(0, sent.get("checkpointChunks").getAsInt());
+                if (machines) assertTrue(sent.get("checkpointChunks").getAsInt() >= 2);
+                else assertEquals(0, sent.get("checkpointChunks").getAsInt());
                 assertEquals(sent.get("tailDigest"), received.get("tailDigest"));
-                waitUntil("两端都在等待中心裁决", Duration.ofSeconds(4), () -> source.frozen() && target.frozen());
+                waitUntil("交权方冻结，边界回退时接收端也冻结", Duration.ofSeconds(4),
+                        () -> source.frozen() && (machines || target.frozen()));
                 target.progress(id, "caught_up", received);
                 source.progress(id, "switched", sent);
                 var commit = target.nextMergeEvent(MessageType.MERGE_COMMIT, id);
                 var sourceCommit = source.nextMergeEvent(MessageType.MERGE_COMMIT, id);
                 assertTrue(JsonUtil.getBoolean(sourceCommit, "detachedLogin", false));
                 assertFalse(JsonUtil.getBoolean(commit, "detachedLogin", false));
-                assertTrue(commit.getAsJsonArray("inheritedChunks").isEmpty());
+                assertEquals(!machines, commit.getAsJsonArray("inheritedChunks").isEmpty());
+                var retired = new JsonObject();
+                retired.addProperty("groupId", source.id.toString());
+                source.rpc.request("retire", retired).get(10, TimeUnit.SECONDS);
                 commit.addProperty("streamId", id);
                 target.rpc.request("presync_commit", commit).get(10, TimeUnit.SECONDS);
                 waitUntil("接管端恢复演算", Duration.ofSeconds(5), () -> !target.frozen());
@@ -851,6 +937,16 @@ class MetadataProcessSmokeTest {
                 assertEquals("minecraft:the_end", player.getString("Dimension"));
                 assertEquals(0, player.getFloat("Health"));
                 source.progress(id, "redirected", null);
+                if (machines) {
+                    Files.createFile(target.working.resolve("machine-adopt"));
+                    var output = target.working.resolve("machine-result");
+                    waitUntil("核对接管后的真实机器结果", Duration.ofSeconds(55), () -> Files.isRegularFile(output));
+                    var result = Files.readString(output);
+                    var early = source.working.resolve("machine-result");
+                    if (Files.isRegularFile(early)) fail(Files.readString(early));
+                    Files.writeString(root.resolve("machine-result.txt"), result);
+                    assertTrue(result.startsWith("OK "), result);
+                }
             }
         }
     }
@@ -872,6 +968,7 @@ class MetadataProcessSmokeTest {
         final AtomicInteger catchupSnapshotFallbacks = new AtomicInteger();
         final AtomicBoolean dropNextPatch = new AtomicBoolean();
         final WorkerRpc rpc;
+        final CompletableFuture<JsonObject> mergeTrigger = new CompletableFuture<>();
         final BlockingQueue<ControlMessage> mergeEvents = new LinkedBlockingQueue<>();
         volatile int observedMonsters = -1;
 
@@ -949,7 +1046,9 @@ class MetadataProcessSmokeTest {
                 if (op.equals("remote_send")) { var request = WorkerEnvelope.unwrap(message); trace("worker_send", request); remote.send(request); }
                 return CompletableFuture.completedFuture(WorkerRpc.ok());
             }, (connection, message) -> {
-                if ("ready".equals(JsonUtil.getString(message.json(), "op", ""))) started.complete(null);
+                String op = JsonUtil.getString(message.json(), "op", "");
+                if ("ready".equals(op)) started.complete(null);
+                if ("merge_trigger".equals(op)) mergeTrigger.complete(message.json().deepCopy());
             });
         }
 
@@ -1438,11 +1537,19 @@ class MetadataProcessSmokeTest {
             jar.putNextEntry(new JarEntry("fabric.mod.json"));
             jar.write("""
                     {"schemaVersion":1,"id":"metadata_smoke_observer","version":"1.0.0","environment":"server",
-                    "entrypoints":{"main":["metadatafixture.MetadataObserver"]},"depends":{"fabricloader":">=0.15.0"}}
-                    """.getBytes(StandardCharsets.UTF_8));
+                    "entrypoints":{"main":["metadatafixture.MetadataObserver"%s]},"depends":{"fabricloader":">=0.15.0"}}
+                    """.formatted(machineProbe != null ? ",\"" + machineProbe.getName() + "\"" : "").getBytes(StandardCharsets.UTF_8));
             jar.closeEntry();
             jar.putNextEntry(new JarEntry("metadatafixture/MetadataObserver.class"));
             jar.write(Files.readAllBytes(classes.resolve("metadatafixture/MetadataObserver.class"))); jar.closeEntry();
+            if (machineProbe != null) {
+                String path = machineProbe.getName().replace('.', '/') + ".class";
+                jar.putNextEntry(new JarEntry(path));
+                try (var data = machineProbe.getResourceAsStream("/" + path)) {
+                    Objects.requireNonNull(data).transferTo(jar);
+                }
+                jar.closeEntry();
+            }
         }
         return jarPath;
     }
