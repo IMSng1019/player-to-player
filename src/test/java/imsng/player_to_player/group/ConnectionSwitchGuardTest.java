@@ -53,6 +53,25 @@ class ConnectionSwitchGuardTest {
         assertFalse(guard.isGroupGame(next));
     }
 
+    @Test void eachLiveGroupConnectionCanAnnounceArrivalOnce() {
+        var guard = new ConnectionSwitchGuard();
+        var first = new String("same");
+        var next = new String("same");
+        assertFalse(guard.claimTerrainNotice(first));
+        guard.bindGroupGame(first);
+        assertFalse(guard.claimTerrainNotice(next));
+        assertTrue(guard.claimTerrainNotice(first));
+        assertFalse(guard.claimTerrainNotice(first));
+        assertTrue(guard.isGroupGame(first));
+        guard.bindGroupGame(next);
+        guard.consumeDisconnect(first);
+        assertFalse(guard.claimTerrainNotice(first));
+        assertTrue(guard.claimTerrainNotice(next));
+        guard.consumeDisconnect(next);
+        assertFalse(guard.claimTerrainNotice(next));
+        assertFalse(guard.claimTerrainNotice(null));
+    }
+
     @Test void nettyDisconnectMustNotEndTheRenderThreadSwitch() {
         var guard = new ConnectionSwitchGuard();
         Object oldConnection = new Object();

@@ -3,6 +3,8 @@ package imsng.player_to_player.client.group;
 import imsng.player_to_player.client.session.SwitchTelemetry;
 import imsng.player_to_player.group.ConnectionSwitchGuard;
 
+import imsng.player_to_player.netproto.TerrainReadyPacket;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
@@ -63,6 +65,25 @@ public final class WorldSwitcher {
 
     public static boolean isGroupGame(Connection game) {
         return SWITCHING.isGroupGame(game);
+    }
+
+    /**
+     * 每条真实游戏隧道只报告一次原版加载页已经关闭且落点已实际收到。不要依赖合并遥测，
+     * 分离、正常换主和断主接替也会新建游戏连接。旧端缺少频道时仍沿用原版保护时长。
+     */
+    public static void reportTerrainReady(Minecraft client) {
+        var handler = client.getConnection();
+        if (handler == null || !SWITCHING.needsTerrainNotice(handler.getConnection())) return;
+        var player = client.player;
+        if (player == null || player.connection != handler || client.level == null || client.screen != null
+                || !player.isAlive() || !handler.getConnection().isConnected() || !hasPlayerChunk(player)
+                || !ClientPlayNetworking.canSend(TerrainReadyPacket.ID)
+                || !SWITCHING.claimTerrainNotice(handler.getConnection())) return;
+        try {
+            ClientPlayNetworking.send(TerrainReadyPacket.INSTANCE);
+        } catch (RuntimeException closing) {
+            LOGGER.debug("组服地形回执未送达，保留原版登录保护", closing);
+        }
     }
 
     /** 退出拦截器查询同步作用域；不能与异步断连事件共用一次性布尔值。 */

@@ -180,6 +180,15 @@ public final class WorkerBootstrap {
                     FabricLoader.getInstance().getGameDir(), manifest, loaded.mods(), "server");
             if (!problems.isEmpty()) throw new IOException("实际服务端模组不匹配: " + String.join("; ", problems));
             GroupServerHooks.register();
+            // 只有计算进程需要这个空回执。Fabric 类型化处理器在游戏线程回调，绑定当前玩家实例，
+            // 不能通过迟到的旧连接修改同 UUID 的新实体。普通单人或中心登录不声明此频道。
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.registerGlobalReceiver(
+                    imsng.player_to_player.netproto.TerrainReadyPacket.TYPE, (packet, player, sender) -> {
+                        var server = player.server;
+                        if (GroupRuntime.isManagedServer(server) && server.isSameThread()
+                                && server.getPlayerList().getPlayer(player.getUUID()) == player)
+                            imsng.player_to_player.group.PlayerCooldowns.terrainReady(player);
+                    });
             // 采集本进程真实世界的 Tick 均值。父进程只做传输和渲染，无法代替计算服测量。
             net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
                 if (server.getTickCount() % 40 != 0 || !GroupRuntime.isManagedServer(server)

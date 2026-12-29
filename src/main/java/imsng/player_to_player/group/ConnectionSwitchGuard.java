@@ -12,15 +12,29 @@ import java.util.Set;
  */
 public final class ConnectionSwitchGuard {
     // 只跟踪已经完成游戏 JOIN 的那条隧道。物理服预检、普通服务器和单机不参与组世界移动判断。
-    private final java.util.concurrent.atomic.AtomicReference<Object> groupGame =
+    private record Game(Object connection, boolean terrainReported) { }
+    private final java.util.concurrent.atomic.AtomicReference<Game> groupGame =
             new java.util.concurrent.atomic.AtomicReference<>();
 
     public void bindGroupGame(Object game) {
-        groupGame.set(game);
+        groupGame.set(game == null ? null : new Game(game, false));
     }
 
     public boolean isGroupGame(Object game) {
-        return game != null && groupGame.get() == game;
+        Game current = groupGame.get();
+        return current != null && current.connection() == game;
+    }
+
+    public boolean needsTerrainNotice(Object game) {
+        Game current = groupGame.get();
+        return current != null && !current.terrainReported() && current.connection() == game;
+    }
+
+    /** 连接身份和发送状态一起替换。旧游戏断线、迟到的渲染回调都不能消费新连接的回执。 */
+    public boolean claimTerrainNotice(Object game) {
+        Game current = groupGame.get();
+        return current != null && !current.terrainReported() && current.connection() == game
+                && groupGame.compareAndSet(current, new Game(game, true));
     }
 
     // ServerData 对外显示玩家实际选择的服务器。内部端口只和本次创建的对象绑定，
@@ -83,7 +97,8 @@ public final class ConnectionSwitchGuard {
     public boolean consumeDisconnect(Object connection) {
         if (connection == null) return false;
         // 旧连接的断开可从 Netty 线程迟到，新连接已经开始预测时不能再撤销它。
-        groupGame.compareAndSet(connection, null);
+        groupGame.updateAndGet(current ->
+                current != null && current.connection() == connection ? null : current);
         synchronized (pendingDisconnects) { return pendingDisconnects.remove(connection); }
     }
 

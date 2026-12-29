@@ -28,8 +28,11 @@ public final class PlayerCooldowns {
 
     public interface Holder {
         PlayerCooldowns player_to_player$cooldowns();
+        int player_to_player$spawnTicks();
+        void player_to_player$limitSpawnTicks(int maximum);
     }
 
+    private final PlayerProtection protection = new PlayerProtection();
     private UUID session;
     private CompoundTag pending;
     private boolean sizeReported;
@@ -50,6 +53,7 @@ public final class PlayerCooldowns {
         var saved = state.pending;
         state.pending = null;
         if (saved == null || !player.isAlive() || player.wonGame) return;
+        state.protection.restore(player, saved, state.session);
         var live = player.getCooldowns();
         for (var entry : forSession(saved, state.session)) {
             var item = BuiltInRegistries.ITEM.getOptional(entry.item()).orElse(null);
@@ -71,6 +75,14 @@ public final class PlayerCooldowns {
         }
     }
 
+    /** 游戏隧道与成员表独立。回执先到也只做标记，由后到的一方完成一次核对。 */
+    public static void terrainReady(ServerPlayer player) {
+        if (player.connection == null || !player.isAlive() || player.wonGame) return;
+        var state = ((Holder) player).player_to_player$cooldowns();
+        state.protection.arrived();
+        state.protection.reconcile(player);
+    }
+
     /** 附加信息绝不创建新冷却，也不改变到期时间。校正时必须仍然是同一长度的原版新条目。 */
     public static boolean restoreProgress(ItemCooldowns live, CooldownProgressPacket entry) {
         var item = BuiltInRegistries.ITEM.getOptional(entry.item()).orElse(null);
@@ -83,18 +95,29 @@ public final class PlayerCooldowns {
     }
 
     public void save(ServerPlayer player, CompoundTag destination) {
-        if (session == null || !player.isAlive() || player.wonGame
-                || !(player.getCooldowns() instanceof ItemCooldownsAccess access)) return;
+        if (session == null || !player.isAlive() || player.wonGame) return;
+        var data = new CompoundTag();
+        protection.save(player, data);
+        var items = new CompoundTag();
+        if (player.getCooldowns() instanceof ItemCooldownsAccess access) saveItems(access, items);
+        // 即使没有冷却中的物品，也要记住原先的登录保护已经到期。
+        if (items.isEmpty() && data.isEmpty()) return;
+        data.putInt("version", 1);
+        data.putUUID("session", session);
+        data.put("items", items);
+        destination.put(KEY, data);
+    }
+
+    private void saveItems(ItemCooldownsAccess access, CompoundTag items) {
         var active = access.player_to_player$cooldowns();
         if (active.isEmpty()) return;
         if (active.size() > LIMIT) {
             // 对整包物品同时设冷却的模组，宁可沿用原版重登行为，也不能让附加功能阻断背包存盘。
-            if (!sizeReported) LOGGER.warn("活跃物品冷却超过 {} 条，本次只保存常规玩家状态", LIMIT);
+            if (!sizeReported) LOGGER.warn("活跃物品冷却超过 {} 条，本次不保存物品冷却表", LIMIT);
             sizeReported = true;
             return;
         }
         int now = access.player_to_player$clock();
-        var items = new CompoundTag();
         active.forEach((item, value) -> {
             if (!(value instanceof ItemCooldownEntryAccess raw)) return;
             long remaining = (long) raw.player_to_player$end() - now;
@@ -104,12 +127,6 @@ public final class PlayerCooldowns {
             if (id != null && id.toString().length() <= 512)
                 items.putIntArray(id.toString(), new int[]{(int) total, (int) remaining});
         });
-        if (items.isEmpty()) return;
-        var data = new CompoundTag();
-        data.putInt("version", 1);
-        data.putUUID("session", session);
-        data.put("items", items);
-        destination.put(KEY, data);
     }
 
     static List<CooldownProgressPacket> forSession(CompoundTag saved, UUID current) {
@@ -122,13 +139,14 @@ public final class PlayerCooldowns {
         try {
             decode(player.getCompound(KEY));
         } catch (RuntimeException invalid) {
-            throw new IOException("玩家物品冷却记录无效", invalid);
+            throw new IOException("玩家在线冷却记录无效", invalid);
         }
     }
 
     private static List<CooldownProgressPacket> decode(CompoundTag saved) {
         if (!saved.hasUUID("session") || !saved.contains("version", Tag.TAG_INT) || saved.getInt("version") != 1
                 || !saved.contains("items", Tag.TAG_COMPOUND)) throw new IllegalArgumentException("冷却记录格式错误");
+        PlayerProtection.validate(saved);
         var items = saved.getCompound("items");
         if (items.size() > LIMIT) throw new IllegalArgumentException("活跃物品冷却过多");
         var result = new ArrayList<CooldownProgressPacket>(items.size());

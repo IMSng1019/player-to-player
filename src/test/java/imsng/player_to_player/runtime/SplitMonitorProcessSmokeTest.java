@@ -610,6 +610,10 @@ class SplitMonitorProcessSmokeTest {
                         Thread.sleep(20);
                     assertTrue(collisions.isEmpty(), "分离后新组马上与源组占用相撞: " + collisions.stream().limit(12).toList());
                     assertTrue(Files.isRegularFile(followerReady), "离组新worker应从FULL存档独立加载，不能持续等待原组");
+                    var followerOutput = new String(Files.readAllBytes(followerFolder.resolve("runtime/worker-console.log")),
+                            java.nio.charset.Charset.forName(System.getProperty("native.encoding", "UTF-8")));
+                    assertTrue(followerOutput.contains("SPLIT_PROBE_PROTECTION_OK"), "须验证加载保护及连续受击差额");
+                    request.addProperty("damageProtectionChecked", true);
                     // 这份纯原版已生成存档在 FULL 之外仅需要一圈光照邻区。按真实申请
                     // 而非最终占用断言，避免出现申请整圈后又释放、表面数字不变的回退。
                     int side = 2 * (scenario.viewDistance() + 3) + 1;
@@ -787,6 +791,7 @@ class SplitMonitorProcessSmokeTest {
                     /* RESPAWN_PROBE */
                     /* INVENTORY_PROBE */
                     /* MINECART_PROBE */
+                    /* COMBAT_PROBE */
                     private static final boolean REAL_CHUNKS = %s, MOVE_HOST = %s;
                     private static final int INITIAL_X = %d, INITIAL_Z = %d, DESTINATION_X = %d, DESTINATION_Z = %d;
                     private static final int CLIENT_VIEW = %d;
@@ -1170,6 +1175,8 @@ class SplitMonitorProcessSmokeTest {
                         var item = net.minecraft.world.item.Items.SHIELD;
                         if (!followerOnly) {
                             imsng.player_to_player.group.PlayerCooldowns.joined(player);
+                            // 无图形客户端的源组探针直接模拟首登保护到期。
+                            ((imsng.player_to_player.group.PlayerCooldowns.Holder) player).player_to_player$limitSpawnTicks(0);
                             timers.addCooldown(item, 2400);
                             for (int i = 0; i < 65; i++) timers.tick();
                             return;
@@ -1186,6 +1193,7 @@ class SplitMonitorProcessSmokeTest {
                         if (!timers.isOnCooldown(item)) throw new IllegalStateException("物品提前一刻可用");
                         timers.tick();
                         if (timers.isOnCooldown(item)) throw new IllegalStateException("物品冷却被延长或重复应用");
+                        verifyProtection(player, saved);
                     }
                     private void verifyUnloadedBoundary() {
                         // 此场景只登记了两个玩家脚下的区块，未向原版挂任何玩家加载票据。
@@ -1430,6 +1438,7 @@ class SplitMonitorProcessSmokeTest {
                         .replace("/* DIRECTION_PROBE */", DirectionProbe.SOURCE)
                         .replace("/* RESPAWN_PROBE */", RespawnProbe.SOURCE)
                         .replace("/* INVENTORY_PROBE */", InventoryProbe.SOURCE)
+                        .replace("/* COMBAT_PROBE */", CombatProbe.SOURCE)
                         .replace("/* MINECART_PROBE */", MinecartBoundaryProbe.SOURCE), StandardCharsets.UTF_8);
         RuntimeLaunchCommand.DevelopmentSpec development = JsonUtil.readFile(
                 Path.of(System.getProperty("p2p.worker.developmentSpec")), RuntimeLaunchCommand.DevelopmentSpec.class);

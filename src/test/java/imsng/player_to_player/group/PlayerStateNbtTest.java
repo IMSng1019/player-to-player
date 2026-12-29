@@ -34,6 +34,28 @@ class PlayerStateNbtTest {
     }
 
     @Test
+    void loginProtectionHasAnOptionalBoundedIntegerAndDoesNotNeedAnItem() throws Exception {
+        var player = validPlayer(0.5, 64.0, -0.5);
+        var timers = new CompoundTag();
+        timers.putUUID("session", java.util.UUID.randomUUID());
+        timers.putInt("version", 1);
+        timers.put("items", new CompoundTag());
+        player.put(PlayerCooldowns.KEY, timers);
+        // 只有物品表的旧记录可以继续读取，零刻是已经过期的合法状态，不能与缺项混淆。
+        assertEquals(player, PlayerStateNbt.decodeValidated(gzip(player)));
+        for (int value : new int[]{0, 1, 59, 60}) {
+            timers.putInt("spawnProtection", value);
+            assertEquals(player, PlayerStateNbt.decodeValidated(gzip(player)));
+        }
+        for (int value : new int[]{-1, 61, Integer.MAX_VALUE}) {
+            timers.putInt("spawnProtection", value);
+            assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+        }
+        timers.putLong("spawnProtection", 20L);
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+    }
+
+    @Test
     void decodesValidPhysicalServerPlayerState() throws Exception {
         CompoundTag decoded = PlayerStateNbt.decodeValidated(
                 gzip(validPlayer(-92.0, 119.0, 8.0)));

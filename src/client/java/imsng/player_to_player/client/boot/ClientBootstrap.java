@@ -146,7 +146,8 @@ public final class ClientBootstrap {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
                 WorldSession.onLeave(client, handler.getConnection()));
 
-        // 组服务端由独立 worker 的 READY 发布；客户端 tick 仅更新切换界面遥测。
+        // 组服就绪、游戏登录和首列地形到达是三个不同的时刻。加载完成的回执独立于界面计时。
+        ClientTickEvents.END_CLIENT_TICK.register(imsng.player_to_player.client.group.WorldSwitcher::reportTerrainReady);
         ClientTickEvents.END_CLIENT_TICK.register(SwitchTelemetry::tick);
         SessionMessageDisplay.register();
         imsng.player_to_player.client.monitor.MonitorCommand.register();

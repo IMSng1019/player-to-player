@@ -24,6 +24,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -56,8 +57,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(ServerPlayer.class)
 public abstract class ServerPlayerMixin implements RespawnGate.Request, InventoryEscrow.Holder, PlayerCooldowns.Holder {
-    @Unique private final PlayerCooldowns player_to_player$itemCooldowns = new PlayerCooldowns();
-    @Override public PlayerCooldowns player_to_player$cooldowns() { return player_to_player$itemCooldowns; }
+    @Shadow private int spawnInvulnerableTime;
+    @Unique private final PlayerCooldowns player_to_player$timers = new PlayerCooldowns();
+    @Override public PlayerCooldowns player_to_player$cooldowns() { return player_to_player$timers; }
+    @Override public int player_to_player$spawnTicks() { return spawnInvulnerableTime; }
+
+    /** 只允许缩短当前保护。回执重复、计时到期或迟到都不能获得额外的免伤时间。 */
+    @Override public void player_to_player$limitSpawnTicks(int maximum) {
+        if (maximum >= 0 && maximum < spawnInvulnerableTime) spawnInvulnerableTime = maximum;
+    }
 
     @Unique private final InventoryEscrow player_to_player$pendingItems = new InventoryEscrow();
     @Unique private long player_to_player$nextInventoryReturn;
@@ -123,7 +131,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
         ServerPlayer player = (ServerPlayer) (Object) this;
         if (!GroupRuntime.isManagedServer(player.server)) return;
         player_to_player$pendingItems.load(tag);
-        player_to_player$itemCooldowns.load(tag);
+        player_to_player$timers.load(tag);
         var presence = PlayerStateNbt.presence(tag);
         boolean returning = presence == PlayerStateNbt.Presence.RETURNING_FROM_END && player.getHealth() > 0;
         boolean dead = player.getHealth() <= 0 && (presence == PlayerStateNbt.Presence.DEAD
@@ -139,7 +147,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
             imsng.player_to_player.group.PlayerProgress.capture((ServerPlayer) (Object) this, player);
             player_to_player$pendingItems.save(player);
-            player_to_player$itemCooldowns.save((ServerPlayer) (Object) this, player);
+            player_to_player$timers.save((ServerPlayer) (Object) this, player);
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
             if (player_to_player$respawnRequested) player.putBoolean(PlayerStateNbt.RESPAWN_REQUESTED, true);
             if (((ServerPlayer) (Object) this).wonGame) player.putBoolean(PlayerStateNbt.END_RETURN, true);
