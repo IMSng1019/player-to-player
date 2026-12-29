@@ -40,13 +40,18 @@ public final class SecondaryJoiner {
     public static void activate(Minecraft minecraft, ControlConnection conn, UUID primary,
                                 PreparedTunnel prepared, java.util.function.BooleanSupplier beforeSwitch,
                                 Runnable disconnected) throws Exception {
-        activateTracked(minecraft, conn, primary, prepared, beforeSwitch, port -> disconnected.run());
+        activateTracked(minecraft, conn, primary, prepared, beforeSwitch, (port, leftGroup) -> disconnected.run());
     }
 
-    /** 返回本次实际监听的端口，跨组合并以此关联后续原版 JOIN。 */
+    @FunctionalInterface
+    interface Switching {
+        void connecting(int port, boolean oldGroupClosed);
+    }
+
+    /** 返回实际监听端口及旧组游戏连接是否已关闭。新服的 JOIN 和地形到达仍需另外确认。 */
     static void activateTracked(Minecraft minecraft, ControlConnection conn, UUID primary,
                                 PreparedTunnel prepared, java.util.function.BooleanSupplier beforeSwitch,
-                                java.util.function.IntConsumer connecting) throws Exception {
+                                Switching switching) throws Exception {
         if (!WorldSession.isCurrentConnection(conn)) {
             prepared.close();
             throw new IllegalStateException("世界会话已过期");
@@ -62,8 +67,14 @@ public final class SecondaryJoiner {
                     prepared.close();
                     return;
                 }
+                // 在渲染线程捕获切换前的真实组服连接。若已无旧世界、连接身份不匹配，
+                // 或原版尚未完成关闭，保守等待最终落地，绝不凭新隧道的监听口通知旧主停服。
+                var old = minecraft.getConnection();
+                boolean oldGroup = minecraft.level != null && old != null
+                        && WorldSwitcher.isGroupGame(old.getConnection());
                 WorldSwitcher.switchToTunnel(minecraft, port);
-                connecting.accept(port);
+                switching.connecting(port, oldGroup && minecraft.getConnection() != old
+                        && !old.getConnection().isConnected());
             } catch (RuntimeException failure) {
                 prepared.close();
                 SwitchTelemetry.finish("switch_failed");

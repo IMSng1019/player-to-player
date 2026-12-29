@@ -55,6 +55,7 @@ java -cp .\mods\player_to_player-1.2.0-beta.2.jar imsng.player_to_player.tools.T
 - `direct_backup_ready` 只代表这一端已经登记备用路径。偶发丢包可以通过中转重传并沿原路返回 ACK，整条连接仍走直连。确认 UDP 失效后才计入 `direct_fallback`。首次走中转后升级的连接使用 `upgrade_direct` 与 `upgrade_fallback`，两类事件应分开统计。若此时中转重启，观察 `upgrade_relay_ready`。初次探测未成功时关注 `upgrade_unconfirmed`，已经验证过的端口失效后关注 `upgrade_expired`。见[独立中转实验](verification/2026-12-27-live-relay.md#已升级路径的二次中断与恢复)。
 - 每份日志只输入一次，不混用同一内容的转存文件。每个文件独立匹配起止点。若一次交接恰跨轮转边界，请在本机核对原始时间线。缺少收尾的退休记录单列为 `incomplete_retirement`。无样本的耗时项不输出。
 - `merge_tail_ms` 从预同步冻结开始算到尾部确认，以同一预同步 ID 的两条毫秒记录相减。`merge_authority_retired_ms` 截止旧主交还写权。`merge_freeze_ms` 只统计含 `authority_retired` 且有 `freeze.total_ms` 的完整旧服冻结，含原版停服。`under_300` 统计严格小于 300 毫秒的样本。
+- 旧主收到合并提交后到获准停服的间隔记作 `merge_source_wait_ms`，来自旧主游戏端的 `source_drained`。中心的 `merge_source_released` 统计停服许可次数，首次超时后发出的许可在原始日志里标为 `forced=true`。中心的 `merge_all_arrived_ms` 从合并计划开始，截止旧主及仍在线的迁移副端都已确认。未完整结束的等待另计 `merge_drain_incomplete`。两项时间均与其他指标重叠。对照见[多人组交权记录](verification/2026-12-29-three.md)。
 - 采集过程提供完整分项时，`merge_frozen_validation_ms` 是冻结后进入主线程核验的时间，`merge_frozen_columns_ms` 包含旧增量和最终区块采集、压缩及暂存。普通上行回执与采集重叠，`merge_upload_wait_ms` 只计采集结束后的剩余等待。`merge_final_stage_ms` 包含玩家最终数据与检查点尾部，`merge_peer_ack_ms` 为随后等待对端确认的耗时。
 - 分离冻结从原主的 `runtime/worker-console.log` 读取。只有同一份日志中 `freeze_stage phase=split_commit` 后的完整 `freeze.total_ms` 才进入 `split_freeze_ms`。回滚和正常停服不计入。汇总合并与分离时，加入两台计算服日志和实际发生角色切换的客户端日志，中心日志只传一次。
 - `relay_sealed` 只统计明确带有 `sealed=true` 的首次中转就绪事件。它的单位是各端的事件数，不能直接当成独立会话数。

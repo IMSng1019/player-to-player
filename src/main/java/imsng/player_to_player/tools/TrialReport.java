@@ -28,7 +28,7 @@ public final class TrialReport {
             "direct_backup_ready", "direct_fallback", "direct_restored", "play_bound",
             "upgrade_relay_ready", "upgrade_unconfirmed", "upgrade_expired",
             "worker_prewarm_hit", "worker_prewarm_fallback", "worker_prewarm_failed",
-            "merge_committed", "merge_withdrawn", "merge_aborted", "merge_drain_incomplete",
+            "merge_committed", "merge_withdrawn", "merge_aborted", "merge_drain_incomplete", "merge_source_released",
             "split_committed", "split_cancelled", "split_resume_timeout", "recovery_prepare",
             "recovery_committed", "recovery_unavailable", "tick_commit_failed", "tick_rejected",
             "shadow_activated", "orphan_saved", "orphan_capture_failed", "exit_committed", "exit_cleaned");
@@ -191,6 +191,9 @@ public final class TrialReport {
                     long elapsed = number(data, "total_ms");
                     if ("playable".equals(phase) && WORKFLOWS.contains(name))
                         sample(name + "_playable_ms", elapsed);
+                    // 旧主从收到 COMMIT 到允许收尾的间隔。它与全体成员落地、旧服完整冻结单独计量。
+                    if ("merge".equals(name) && "source_drained".equals(phase))
+                        sample("merge_source_wait_ms", number(data, "phase_ms"));
                     if (!"presync".equals(name)) return;
                     if ("freeze_begin".equals(phase)) {
                         transfer = field(data, "id");
@@ -257,6 +260,7 @@ public final class TrialReport {
                 case "retired_environment_done" -> sample("retired_environment_ms", number(data, "elapsed_ms"));
                 case "retired_cleanup_done" -> sample("retired_cleanup_ms", number(data, "elapsed_ms"));
                 case "merge_committed" -> sample("merge_center_ms", number(data, "total_ms"));
+                case "merge_drained" -> sample("merge_all_arrived_ms", number(data, "total_ms"));
                 case "merge_commit_cost" -> {
                     for (String phase : List.of("seal", "wait", "validate", "checkpoint", "ownership", "send"))
                         sample("merge_" + phase + "_ms", number(data, phase + "_ms"));

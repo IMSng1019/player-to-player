@@ -14,6 +14,22 @@ import static org.junit.jupiter.api.Assertions.*;
 class TrialReportTest {
     @TempDir Path root;
 
+    @Test void distinguishSourceWaitFromAllArrivalsAndPlayable() throws Exception {
+        String report = TrialReport.summarize(Files.writeString(root.resolve("client.log"), """
+                [main/INFO]: [P2P-DIAG] event=timing workflow=merge id=test phase=source_drained phase_ms=1115 total_ms=1445
+                [main/INFO]: [P2P-DIAG] event=timing workflow=split id=test phase=source_drained phase_ms=954 total_ms=988
+                [main/INFO]: [P2P-DIAG] event=timing workflow=merge id=test phase=playable phase_ms=299 total_ms=2343
+                [main/INFO]: [P2P-DIAG] event=merge_source_released tx=test waiting_followers=1 total_ms=437
+                [main/INFO]: [P2P-DIAG] event=merge_drained tx=test total_ms=2346
+                [main/INFO]: [P2P-DIAG] event=merge_drained tx=test total_ms=invalid
+                """));
+        assertTrue(report.contains("merge_source_wait_ms n=1 p50=1115"), report);
+        assertTrue(report.contains("merge_playable_ms n=1 p50=2343"), report);
+        assertTrue(report.contains("merge_all_arrived_ms n=1 p50=2346"), report);
+        assertTrue(report.contains("merge_source_released=1"), report);
+        assertFalse(report.contains("tx=test"));
+    }
+
     @Test void breakDownOnlyCompleteOrderedRetirementsAndKeepCacheWorkSeparate() throws Exception {
         String report = TrialReport.summarize(Files.writeString(root.resolve("worker.log"), """
                 [main/INFO]: [P2P-DIAG] event=worker_cache_reclaimed elapsed_ms=683

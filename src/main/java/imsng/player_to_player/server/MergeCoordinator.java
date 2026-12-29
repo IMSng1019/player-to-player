@@ -98,7 +98,7 @@ public final class MergeCoordinator {
         final Set<UUID> preparingMembers;
         /** 预同步 ACK 属于实际准备接管的进程，同 UUID 的新连接不能沿用旧进度。 */
         final Map<UUID, ControlConnection> participants = new HashMap<>();
-        final Set<UUID> awaitingRedirects;
+        final MergeRedirects redirects;
         final MergeReadiness readiness;
         final MergeDecision plan;
         MergeContact initialContact;
@@ -116,7 +116,6 @@ public final class MergeCoordinator {
         /** 计划生成时固定的元数据屏障；不得拿字段ACK替代区块尾部/隧道准备ACK。 */
         final long metadataVersion = imsng.player_to_player.metadata.MetadataService.version();
         final long metadataTerm = imsng.player_to_player.metadata.MetadataService.term();
-        boolean drainSent;
         long landingDeadline;
         volatile State state = State.PLANNED;
         volatile ScheduledFuture<?> timeoutTask;
@@ -130,8 +129,7 @@ public final class MergeCoordinator {
             this.checkpoint = new MergeCheckpointBuffer(mergeId, oldPrimary, movingMembers);
             this.preparingMembers = new HashSet<>(movingMembers);
             this.preparingMembers.add(newPrimary); // B 的接收器同样必须先完成挂接
-            this.awaitingRedirects = new HashSet<>(movingMembers);
-            this.awaitingRedirects.remove(oldPrimary);
+            this.redirects = new MergeRedirects(oldPrimary, movingMembers);
             this.readiness = new MergeReadiness(oldPrimary, newPrimary, preparingMembers);
         }
 
@@ -561,20 +559,16 @@ public final class MergeCoordinator {
         if ("contact_checked".equals(phase)
                 && (session.state != State.RECHECKING || !session.awaitingContacts.remove(reporter))) return;
         if (session.state == State.COMMITTED) {
-            if ("redirected".equals(phase) && session.participants.get(reporter) == conn
-                    && JsonUtil.getBoolean(msg.json(), "success", false)) {
-                if (reporter.equals(session.oldPrimary) && session.drainSent) {
-                    cancelTimeout(session);
-                    sessions.remove(session.mergeId);
-                    LOGGER.info("[P2P-DIAG] event=merge_drained tx={} group={} total_ms={}",
-                            mergeId, session.newPrimary, session.elapsedMillis());
-                } else {
-                    session.awaitingRedirects.remove(reporter);
-                    finishRedirects(session, false, "source_offline");
-                }
+            // 成员只能用原计划绑定的控制连接确认。旧世界已断开允许旧主收尾，
+            // 新世界已落地才算该成员完成合并。两者都不能取消已提交的写权转移。
+            if (session.participants.get(reporter) == conn
+                    && session.redirects.report(reporter, phase, JsonUtil.getBoolean(msg.json(), "success", false))) {
+                finishRedirects(session, false, "source_offline");
             }
             return; // 提交后的迟到失败绝不能解冻旧写者
         }
+        // 游戏切换不可能早于耐久提交，忽略不合时序的回执，包括伪造的失败回执。
+        if ("source_left".equals(phase) || "redirected".equals(phase)) return;
         if (!session.participantsCurrent()) {
             abort(session, "预同步期间成员离线或控制会话已被替换");
             return;
@@ -802,6 +796,9 @@ public final class MergeCoordinator {
                 JsonObject message = commit.deepCopy();
                 // 仅告知本人是否需要等待脚下地形。主端仍按已验证的玩家 NBT 决定如何恢复。
                 if (detached.contains(member)) message.addProperty("detachedLogin", true);
+                // 只向原组副端请求提前确认。既有成员、两位主端以及接入旧版中心的客户端不发送。
+                if (session.preparingMembers.contains(member) && !member.equals(session.oldPrimary)
+                        && !member.equals(session.newPrimary)) message.addProperty("reportDeparture", true);
                 if (member.equals(session.newPrimary)) {
                     message.add("inheritedChunks", inheritedChunks);
                     message.add("inheritedClaims", inheritedClaims);
@@ -817,14 +814,13 @@ public final class MergeCoordinator {
         LOGGER.info("[P2P-DIAG] event=merge_committed tx={} group={} members={} chunks={} "
                         + "claims_only={} waiting_followers={} total_ms={} 合并已提交 累计={}",
                 session.mergeId, merged.groupId(), merged.members().size(),
-                inheritedChunks.size(), inheritedClaims.size(), session.awaitingRedirects.size(),
+                inheritedChunks.size(), inheritedClaims.size(), session.redirects.pendingFollowers(),
                 session.elapsedMillis(), contactStats());
         // 合并后其他组也需要更新 Tab 中的分组和主客户端标识。
         permissions.pushAll();
         finishRedirects(session, false, "source_offline");
     }
 
-    /** 先让副客户端主动断开旧连接，再允许 A 关服，避免旧隧道先断导致控制会话被拆。 */
     /** 取消任务时旧回调可能已在等协调器锁，必须在锁内二次核验阶段。 */
     private synchronized void expireSession(MergeSession session, boolean landing) {
         if (sessions.get(session.mergeId) != session || (session.state == State.COMMITTED) != landing) return;
@@ -840,29 +836,39 @@ public final class MergeCoordinator {
                 () -> expireSession(session, true), REDIRECT_FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
+    /** 副端全部离开后可以关旧服。继续保留合并记录，防第三组计划覆盖尚未落地的 active。 */
     private void finishRedirects(MergeSession session, boolean forced, String logCause) {
-        // 超时和停服都强制收尾；单独传递原因，以免日志影响是否等待剩余成员的判断。
-        if (session.state != State.COMMITTED || (!forced && !session.awaitingRedirects.isEmpty())) return;
-        JsonObject drained = new JsonObject();
-        drained.addProperty("mergeId", session.mergeId.toString());
+        if (session.state != State.COMMITTED) return;
         ControlConnection source = HelloHandler.connectionOf(session.oldPrimary);
-        if (source != session.participants.get(session.oldPrimary)) source = null;
-        if (!session.drainSent && source != null && source.isOpen()) {
-            session.drainSent = true;
-            // 原主须等待副端先离开旧组，其登录预算从收到允许排空时重新计算。
-            cancelTimeout(session);
-            armLandingTimeout(session);
-            forced = false;
-            source.send(ControlMessage.of(MessageType.MERGE_DRAINED, drained));
-        }
-        // A 自身也完成原版断开前，组仍被本事务占用，防第三组计划覆盖客户端的 active。
-        if (forced || source == null || !source.isOpen()) {
-            cancelTimeout(session);
-            sessions.remove(session.mergeId);
-            LOGGER.warn("[P2P-DIAG] event=merge_drain_incomplete tx={} group={} cause={} "
-                            + "waiting_followers={} drain_sent={} total_ms={} 合并已提交，结束排空等待",
-                    session.mergeId, session.newPrimary, logCause, session.awaitingRedirects.size(),
-                    session.drainSent, session.elapsedMillis());
+        boolean sourceOnline = source != null && source == session.participants.get(session.oldPrimary)
+                && source.isOpen();
+        var redirects = session.redirects;
+        switch (redirects.next(sourceOnline, forced)) {
+            case WAIT -> { }
+            case RELEASE_SOURCE -> {
+                // 旧主停服和副端登录并行，原主仍有完整的登录时限。取消后的超时回调会再检查截止点。
+                cancelTimeout(session);
+                armLandingTimeout(session);
+                JsonObject drained = new JsonObject();
+                drained.addProperty("mergeId", session.mergeId.toString());
+                source.send(ControlMessage.of(MessageType.MERGE_DRAINED, drained));
+                LOGGER.info("[P2P-DIAG] event=merge_source_released tx={} waiting_followers={} forced={} total_ms={}",
+                        session.mergeId, redirects.pendingFollowers(), forced, session.elapsedMillis());
+            }
+            case COMPLETE -> {
+                cancelTimeout(session);
+                sessions.remove(session.mergeId);
+                LOGGER.info("[P2P-DIAG] event=merge_drained tx={} group={} total_ms={}",
+                        session.mergeId, session.newPrimary, session.elapsedMillis());
+            }
+            case INCOMPLETE -> {
+                cancelTimeout(session);
+                sessions.remove(session.mergeId);
+                LOGGER.warn("[P2P-DIAG] event=merge_drain_incomplete tx={} group={} cause={} "
+                                + "waiting_followers={} drain_sent={} total_ms={} 合并已提交，结束排空等待",
+                        session.mergeId, session.newPrimary, logCause, redirects.pendingFollowers(),
+                        redirects.released(), session.elapsedMillis());
+            }
         }
     }
 
@@ -945,7 +951,7 @@ public final class MergeCoordinator {
         for (MergeSession session : sessions.values()) {
             if (session.involves(clientId)) {
                 if (session.state == State.COMMITTED) {
-                    session.awaitingRedirects.remove(clientId);
+                    session.redirects.discardFollower(clientId);
                     finishRedirects(session, false, "source_offline");
                 } else abort(session, "当事方掉线: " + clientId, false, cause + " peer=" + clientId);
             }

@@ -51,6 +51,7 @@ public final class MergeClient {
         volatile boolean commitReceived;
         volatile boolean boundarySync;
         volatile boolean detachedLogin;
+        volatile boolean reportDeparture;
         volatile PresyncSender.Proof proof;
 
         ActiveMerge(UUID id, UUID target, UUID source, UUID self, JsonArray sourceMembers) {
@@ -336,6 +337,8 @@ public final class MergeClient {
         UUID group = uuid(msg.json(), "groupId"), primary = uuid(msg.json(), "primaryClientId");
         if (!merge.target.equals(group) || !merge.target.equals(primary)) return;
         merge.detachedLogin = JsonUtil.getBoolean(msg.json(), "detachedLogin", false);
+        merge.reportDeparture = !merge.yielding && !merge.receiving
+                && JsonUtil.getBoolean(msg.json(), "reportDeparture", false);
         merge.commitReceived = true;
         SwitchTelemetry.mark("ownership_committed");
         if (merge.yielding) {
@@ -398,9 +401,15 @@ public final class MergeClient {
 
     private static void redirect(ControlConnection conn, ActiveMerge merge) throws Exception {
         SecondaryJoiner.activateTracked(Minecraft.getInstance(), conn, merge.target, merge.tunnel,
-                () -> active == merge && !merge.aborted.get(), port -> {
+                () -> active == merge && !merge.aborted.get(), (port, oldGroupClosed) -> {
                     merge.redirectConnection = conn;
                     merge.landing.listen(port);
+                    // 只为确实离开原组的副端提前报告。重试隧道不代表刚刚关闭了原组连接。
+                    // 该通知只准许旧主开始停服，不能消费 landing 或提前结束本次事务。
+                    if (oldGroupClosed && merge.reportDeparture && !merge.retried && active == merge
+                            && merge.commitReceived && !merge.aborted.get()) {
+                        progress(conn, merge, "source_left", true);
+                    }
                 });
     }
 
