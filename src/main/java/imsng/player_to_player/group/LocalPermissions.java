@@ -54,7 +54,8 @@ public final class LocalPermissions {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/permission");
 
     /** 一名成员的下发档（名字用于本地玩家列表按名兜底匹配）。 */
-    record Member(String name, int level) {
+    record Member(String name, int level, UUID playSession) {
+        Member(String name, int level) { this(name, level, null); }
     }
 
     /** 权威名单和玩家实例的应用记录分别管理，不能由宿主启动一起清空。 */
@@ -121,7 +122,8 @@ public final class LocalPermissions {
                 continue;
             }
             int level = Math.max(0, Math.min(4, JsonUtil.getInt(row, "level", 0)));
-            next.put(playerId, new Member(JsonUtil.getString(row, "name", "?"), level));
+            next.put(playerId, new Member(JsonUtil.getString(row, "name", "?"), level,
+                    parseUuid(JsonUtil.getString(row, "playSession", ""))));
         }
         return next;
     }
@@ -142,6 +144,10 @@ public final class LocalPermissions {
     /** 分离/玩家上行使用物理服名单中的规范身份，避免把离线派生UUID提交给服务端。 */
     public static UUID canonicalMemberId(UUID playerId, String playerName) {
         return STATE.memberIdFor(GroupRuntime.activeGroupId(), playerId, playerName);
+    }
+
+    static UUID playSession(UUID player) {
+        return STATE.sessionFor(GroupRuntime.activeGroupId(), player);
     }
 
     /** 任意线程：把当前名单落到该集成服务端（不为本组/未接管时静默跳过）。 */
@@ -229,6 +235,9 @@ public final class LocalPermissions {
                     player.getGameProfile().getName(), GroupRuntime.activeGroupId());
             return;
         }
+        // JOIN 与权限推送都经过这里。即使 OP 等级没有变化，也要让早于首份名单到达的玩家
+        // 完成一次在线状态恢复。冷却另行匹配档案 UUID 和登录编号，不使用权限的同名兜底。
+        PlayerCooldowns.joined(player);
         PlayerList playerList = server.getPlayerList();
         GameProfile profile = player.getGameProfile();
         ServerOpListEntry existing = playerList.getOps().get(profile);

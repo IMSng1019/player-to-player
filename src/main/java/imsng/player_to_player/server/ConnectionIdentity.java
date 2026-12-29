@@ -36,8 +36,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ConnectionIdentity {
 
-    /** 一次 HELLO 的声明：玩家名 + 协议能力位。 */
-    private record Declaration(String playerName, boolean commandRouting, boolean directChat) {
+    /** playSession 标识连续登录期间的临时游戏状态，不是认证凭证，不复用登录配对或退出令牌。 */
+    private record Declaration(String playerName, boolean commandRouting, boolean directChat, UUID playSession) {
     }
 
     /** clientId → HELLO 声明（断连即清）。 */
@@ -56,9 +56,11 @@ public final class ConnectionIdentity {
     }
 
     static void declare(UUID clientId, String playerName, boolean commandRouting, boolean directChat) {
-        if (clientId == null) {
-            return;
-        }
+        declare(clientId, playerName, commandRouting, directChat, UUID.randomUUID());
+    }
+
+    static void declare(UUID clientId, String playerName, boolean commandRouting, boolean directChat, UUID playSession) {
+        if (clientId == null) return;
         if (playerName == null || playerName.isBlank()) {
             if (!commandRouting) {
                 DECLARATIONS.remove(clientId);
@@ -66,7 +68,12 @@ public final class ConnectionIdentity {
             }
             playerName = "?";
         }
-        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting, directChat));
+        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting, directChat, playSession));
+    }
+
+    static UUID playSession(UUID player) {
+        var declaration = DECLARATIONS.get(player);
+        return declaration == null ? null : declaration.playSession();
     }
 
     /** 只有目标组全员支持单人投递时才跳过旧的组服广播，否则同组会有人收两次或收不到。 */

@@ -78,7 +78,11 @@ public final class GroupServerHooks {
         ServerLifecycleEvents.SERVER_STOPPING.register(GroupRuntime::captureExitStopping);
 
         ServerPlayerEvents.AFTER_RESPAWN.register((previous, current, alive) -> {
-            if (GroupRuntime.isManagedServer(current.server)) SplitMonitor.onRespawn(previous);
+            if (GroupRuntime.isManagedServer(current.server)) {
+                SplitMonitor.onRespawn(previous);
+                // 原版重生会生成新对象，重新绑定登录编号，不复制死亡前的冷却表。
+                PlayerCooldowns.joined(current);
+            }
         });
 
         // 玩家加入被接管的组世界（房主本地进入 / 副客户端经隧道进入）：① 按服务端下发的

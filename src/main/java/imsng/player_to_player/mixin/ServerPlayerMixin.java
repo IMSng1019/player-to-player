@@ -7,6 +7,7 @@ import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.InventoryEscrow;
 import imsng.player_to_player.group.PortalPreloader;
 import imsng.player_to_player.group.PlayerStateNbt;
+import imsng.player_to_player.group.PlayerCooldowns;
 import imsng.player_to_player.group.RespawnGate;
 import imsng.player_to_player.group.ChunkTimestamps;
 import imsng.player_to_player.metadata.MetadataClient;
@@ -54,7 +55,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * 再由 {@code GroupServerHooks} 的 JOIN 回调结束。
  */
 @Mixin(ServerPlayer.class)
-public abstract class ServerPlayerMixin implements RespawnGate.Request, InventoryEscrow.Holder {
+public abstract class ServerPlayerMixin implements RespawnGate.Request, InventoryEscrow.Holder, PlayerCooldowns.Holder {
+    @Unique private final PlayerCooldowns player_to_player$itemCooldowns = new PlayerCooldowns();
+    @Override public PlayerCooldowns player_to_player$cooldowns() { return player_to_player$itemCooldowns; }
+
     @Unique private final InventoryEscrow player_to_player$pendingItems = new InventoryEscrow();
     @Unique private long player_to_player$nextInventoryReturn;
 
@@ -119,6 +123,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
         ServerPlayer player = (ServerPlayer) (Object) this;
         if (!GroupRuntime.isManagedServer(player.server)) return;
         player_to_player$pendingItems.load(tag);
+        player_to_player$itemCooldowns.load(tag);
         var presence = PlayerStateNbt.presence(tag);
         boolean returning = presence == PlayerStateNbt.Presence.RETURNING_FROM_END && player.getHealth() > 0;
         boolean dead = player.getHealth() <= 0 && (presence == PlayerStateNbt.Presence.DEAD
@@ -134,6 +139,7 @@ public abstract class ServerPlayerMixin implements RespawnGate.Request, Inventor
         if (GroupRuntime.isManagedLevel(((ServerPlayer) (Object) this).serverLevel())) {
             imsng.player_to_player.group.PlayerProgress.capture((ServerPlayer) (Object) this, player);
             player_to_player$pendingItems.save(player);
+            player_to_player$itemCooldowns.save((ServerPlayer) (Object) this, player);
             ChunkTimestamps.shiftVehicle(player, MetadataClient.centerTimeOffset());
             if (player_to_player$respawnRequested) player.putBoolean(PlayerStateNbt.RESPAWN_REQUESTED, true);
             if (((ServerPlayer) (Object) this).wonGame) player.putBoolean(PlayerStateNbt.END_RETURN, true);

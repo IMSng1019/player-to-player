@@ -83,6 +83,9 @@ public final class PermissionRelay {
             row.addProperty("uuid", member.playerId().toString());
             row.addProperty("name", member.playerName());
             row.addProperty("level", member.level());
+            // 仅放进本组成员表，跨组玩家目录仍只有显示信息。
+            UUID playSession = ConnectionIdentity.playSession(member.playerId());
+            if (playSession != null) row.addProperty("playSession", playSession.toString());
             row.add("properties", PlayerProfileWire.properties(profileOf(member.playerId(), member.playerName())));
             array.add(row);
         }

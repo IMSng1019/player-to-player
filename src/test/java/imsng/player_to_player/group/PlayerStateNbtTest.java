@@ -15,6 +15,25 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class PlayerStateNbtTest {
 
     @Test
+    void malformedOnlineCooldownsAreRejectedBeforeProfilePublication() throws Exception {
+        var player = validPlayer(0.5, 64.0, -0.5);
+        var state = new CompoundTag();
+        state.putUUID("session", java.util.UUID.randomUUID());
+        state.putInt("version", 1);
+        var items = new CompoundTag();
+        state.put("items", items);
+        player.put("player_to_player:cooldowns", state);
+        for (int[] invalid : new int[][]{{100}, {100, -1}, {100, 0}, {100, 101}, {0, 1}}) {
+            items.putIntArray("minecraft:shield", invalid);
+            assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+        }
+        items.putIntArray("minecraft:shield", new int[]{100, 52});
+        assertEquals(player, PlayerStateNbt.decodeValidated(gzip(player)));
+        items.putIntArray("not valid", new int[]{20, 2});
+        assertThrows(IOException.class, () -> PlayerStateNbt.decodeValidated(gzip(player)));
+    }
+
+    @Test
     void decodesValidPhysicalServerPlayerState() throws Exception {
         CompoundTag decoded = PlayerStateNbt.decodeValidated(
                 gzip(validPlayer(-92.0, 119.0, 8.0)));

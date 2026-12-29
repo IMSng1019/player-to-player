@@ -42,6 +42,25 @@ class HelloSessionGuardTest {
     private final PlayerTable players = new PlayerTable();
 
     @Test
+    void repeatedHelloKeepsTheLoginMarkerButReplacingTheControlConnectionRotatesIt() {
+        var sessions = handler();
+        var first = new FakeConnection();
+        sessions.handle(first, hello());
+        UUID login = ConnectionIdentity.playSession(CLIENT);
+        assertTrue(login != null);
+        sessions.handle(first, hello());
+        assertEquals(login, ConnectionIdentity.playSession(CLIENT));
+        var next = new FakeConnection();
+        sessions.handle(next, hello());
+        UUID replacement = ConnectionIdentity.playSession(CLIENT);
+        assertTrue(replacement != null && !login.equals(replacement));
+        HelloHandler.unregister(CLIENT, first);
+        assertEquals(replacement, ConnectionIdentity.playSession(CLIENT));
+        HelloHandler.unregister(CLIENT, next);
+        assertNull(ConnectionIdentity.playSession(CLIENT));
+    }
+
+    @Test
     void incompatibleWritersCannotJoinOrReplaceACurrentSession() {
         var sessions = handler();
         var active = new FakeConnection();

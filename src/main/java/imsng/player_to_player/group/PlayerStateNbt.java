@@ -82,6 +82,7 @@ public final class PlayerStateNbt {
         }
         validate(tag);
         PlayerProgress.validate(tag);
+        PlayerCooldowns.validate(tag);
         return tag;
     }
 

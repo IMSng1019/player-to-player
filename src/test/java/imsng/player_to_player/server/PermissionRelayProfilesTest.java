@@ -23,6 +23,29 @@ class PermissionRelayProfilesTest {
         assertEquals(1, main.size(), "上轮已取快照，下一轮变化必须重新调度");
     }
 
+    @Test void continuityMarkerFollowsTheLoginAcrossHostsButNotANewSession() throws Exception {
+        UUID player = UUID.randomUUID();
+        var build = PermissionRelay.class.getDeclaredMethod("buildMemberArray", List.class);
+        build.setAccessible(true);
+        var members = List.of(new PermissionRelay.MemberPermission(player, "Alice", 2));
+        try {
+            ConnectionIdentity.declare(player, "Alice", true);
+            var first = ((JsonArray) build.invoke(null, members)).get(0).getAsJsonObject();
+            assertTrue(first.has("playSession"), "本次控制登录必须有独立的游戏会话编号");
+            var again = ((JsonArray) build.invoke(null, members)).get(0).getAsJsonObject();
+            UUID marker = UUID.fromString(first.get("playSession").getAsString());
+            assertNotEquals(player, marker);
+            assertEquals(first, again);
+            ConnectionIdentity.forget(player);
+            assertFalse(((JsonArray) build.invoke(null, members)).get(0).getAsJsonObject().has("playSession"));
+            ConnectionIdentity.declare(player, "Alice", true);
+            var next = ((JsonArray) build.invoke(null, members)).get(0).getAsJsonObject();
+            assertNotEquals(first.get("playSession"), next.get("playSession"));
+        } finally {
+            ConnectionIdentity.forget(player);
+        }
+    }
+
     @Test void permissionFramePreservesAuthenticatedPropertiesUntilControlSessionEnds() throws Exception {
         UUID playerId = UUID.randomUUID();
         GameProfile authenticated = new GameProfile(playerId, "Alice");

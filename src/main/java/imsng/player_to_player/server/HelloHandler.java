@@ -172,9 +172,14 @@ public final class HelloHandler implements MessageHandler {
             // 身份声明与实际发布同临界区：客户端约定 clientId == 玩家档案 UUID，
             // 故这里既建立玩家表的第一行，也建立"本连接代表谁"的自洽判据
             //（ConnectionIdentity 的成员校验、PermissionRelay 的名单下发都用它）。
+            // 同一控制连接的重发沿用原编号，真正重登才换代。合并、分离和正常接任只换
+            // 游戏隧道，不会重新发起物理服登录。退出恢复连接不代表玩家重新进入游戏。
+            UUID playSession = ONLINE.get(clientId) == connection ? ConnectionIdentity.playSession(clientId) : null;
+            if (exiting || !"client".equals(mode)) playSession = null;
+            else if (playSession == null) playSession = UUID.randomUUID();
             ConnectionIdentity.declare(clientId, playerName,
                     JsonUtil.getInt(json, "commandRouting", 0) >= 1,
-                    JsonUtil.getBoolean(json, "directChat", false));
+                    JsonUtil.getBoolean(json, "directChat", false), playSession);
             // 玩家表只登记玩家客户端：proxy_server 的连接也走 HELLO（名字固定为
             // proxy_server），登记进去会让 /list 把中转端算成在线玩家、
             // 并让 /tp proxy_server 把玩家传到建行默认坐标 (0,0,0)

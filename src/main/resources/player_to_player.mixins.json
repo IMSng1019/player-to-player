@@ -30,6 +30,8 @@
 		"EndPortalBlockMixin",
 		"PortalMaterialMixin",
 		"ItemMotionMixin",
+		"ItemCooldownsAccess",
+		"ItemCooldownEntryAccess",
 		"PortalHopperMixin",
 		"EntityPortalAccess",
 		"EntityTickListAccess",

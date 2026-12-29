@@ -1122,7 +1122,10 @@ class SplitMonitorProcessSmokeTest {
                                 for (var profile : profiles) {
                                     var row = new com.google.gson.JsonObject();
                                     row.addProperty("uuid", profile.getId().toString()); row.addProperty("name", profile.getName());
-                                    row.addProperty("level", 0); members.add(row);
+                                    row.addProperty("level", 0);
+                                    // 两个测试进程代表同一次控制登录。固定编号只由本地夹具下发。
+                                    row.addProperty("playSession", "72566909-c3e0-4022-b05a-cbafdfc83c69");
+                                    members.add(row);
                                     boolean initial = REAL_CHUNKS || profile.getId().equals(context.clientId());
                                     int chunkX = initial ? INITIAL_X : DESTINATION_X, chunkZ = initial ? INITIAL_Z : DESTINATION_Z;
                                     var saved = followerOnly ? savedPlayer(working.resolve("split-probe-follower.json")) : null;
@@ -1149,12 +1152,40 @@ class SplitMonitorProcessSmokeTest {
                                 }
                                 if (followerOnly) moved = true;
                                 permissions.add("members", members);
+                                // 模拟游戏连接先于本机 IPC 成员名单进入 JOIN。此时不能消费待恢复的冷却。
+                                if (MOVE_HOST && followerOnly) imsng.player_to_player.group.PlayerCooldowns.joined(host);
                                 imsng.player_to_player.group.LocalPermissions.updateFromJson(permissions);
+                                if (MOVE_HOST) verifyCooldowns(working);
                                 created = System.currentTimeMillis();
                                 createdTick = server.getTickCount();
                                 System.out.println("SPLIT_PROBE_READY players=" + server.getPlayerList().getPlayers().size());
                             } catch (Exception error) { throw new IllegalStateException(error); }
                         });
+                    }
+                    // 嵌入式连接不会经过原版网络 JOIN，显式进入与真实 JOIN 相同的冷却恢复入口。
+                    // 检查原版物品管理器的剩余比例和到期边界，不能只检查 NBT 标签是否存在。
+                    private void verifyCooldowns(java.nio.file.Path working) throws Exception {
+                        var player = followerOnly ? host : departing;
+                        var timers = player.getCooldowns();
+                        var item = net.minecraft.world.item.Items.SHIELD;
+                        if (!followerOnly) {
+                            imsng.player_to_player.group.PlayerCooldowns.joined(player);
+                            timers.addCooldown(item, 2400);
+                            for (int i = 0; i < 65; i++) timers.tick();
+                            return;
+                        }
+                        var saved = savedPlayer(working.resolve("split-probe-follower.json"));
+                        var span = saved.getCompound("player_to_player:cooldowns")
+                                .getCompound("items").getIntArray("minecraft:shield");
+                        if (span.length != 2 || span[0] != 2400 || span[1] <= 0 || span[1] > 2335)
+                            throw new IllegalStateException("分离检查点缺少真实的部分冷却");
+                        if (timers.getCooldownPercent(item, 0) != (float) span[1] / span[0])
+                            throw new IllegalStateException("冷却显示比例发生跳变");
+                        for (int i = 1; i < span[1]; ++i) timers.tick();
+                        imsng.player_to_player.group.PlayerCooldowns.joined(player);
+                        if (!timers.isOnCooldown(item)) throw new IllegalStateException("物品提前一刻可用");
+                        timers.tick();
+                        if (timers.isOnCooldown(item)) throw new IllegalStateException("物品冷却被延长或重复应用");
                     }
                     private void verifyUnloadedBoundary() {
                         // 此场景只登记了两个玩家脚下的区块，未向原版挂任何玩家加载票据。

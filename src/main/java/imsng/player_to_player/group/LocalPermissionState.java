@@ -20,6 +20,13 @@ final class LocalPermissionState {
         members = Map.copyOf(table);
     }
 
+    /** 冷却属于具体的档案和本次登录，不允许离线同名回退。缺少会话字段的旧中心保持原版读档。 */
+    synchronized UUID sessionFor(UUID group, UUID playerId) {
+        if (groupId == null || !groupId.equals(group) || playerId == null) return null;
+        var member = members.get(playerId);
+        return member == null ? null : member.playSession();
+    }
+
     synchronized Integer levelFor(UUID group, UUID playerId, String playerName) {
         if (groupId == null || !groupId.equals(group)) {
             return null;

@@ -2,6 +2,7 @@ package imsng.player_to_player.client.boot;
 
 import imsng.player_to_player.client.group.GroupHost;
 import imsng.player_to_player.client.net.PortSyncClient;
+import imsng.player_to_player.client.net.CooldownProgressClient;
 import imsng.player_to_player.client.session.WorldSession;
 import imsng.player_to_player.client.session.ClientExitCoordinator;
 import imsng.player_to_player.client.session.SwitchTelemetry;
@@ -132,6 +133,7 @@ public final class ClientBootstrap {
         //    会在建控制连接前短暂等待本通道的数据。
         // ---------------------------------------------------------------
         PortSyncClient.register();
+        CooldownProgressClient.register();
         imsng.player_to_player.client.env.EnvironmentPreflightClient.register();
 
         // ---------------------------------------------------------------

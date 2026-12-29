@@ -16,6 +16,26 @@ class LocalPermissionStateTest {
     private final UUID playerId = UUID.randomUUID();
 
     @Test
+    void cooldownSessionIsBoundToTheExactMemberAndGroupOnly() {
+        UUID login = UUID.randomUUID();
+        var rows = new com.google.gson.JsonArray();
+        var member = new com.google.gson.JsonObject();
+        member.addProperty("uuid", playerId.toString());
+        member.addProperty("name", "Alice");
+        member.addProperty("playSession", login.toString());
+        rows.add(member);
+        state.replace(group, LocalPermissions.parseMembers(rows));
+        assertEquals(login, state.sessionFor(group, playerId));
+        assertNull(state.sessionFor(UUID.randomUUID(), playerId));
+        assertNull(state.sessionFor(group, UUID.randomUUID()));
+        state.resetRuntime();
+        assertEquals(login, state.sessionFor(group, playerId));
+        member.remove("playSession");
+        state.replace(group, LocalPermissions.parseMembers(rows));
+        assertNull(state.sessionFor(group, playerId));
+    }
+
+    @Test
     void earlyAuthoritySurvivesHostRestartButApplicationDoesNot() {
         Object player = new Object();
         state.replace(group, Map.of(playerId, new LocalPermissions.Member("Alice", 4)));
