@@ -60,7 +60,9 @@ final class TickHandlers {
         final TickCommitter commit;
         volatile Progress head;
         TickCommitter.Ticket ticket;
-        UUID frame;
+        // 同一连接在 IO 队列中串行重组，但断连和计算进程换代由网络线程发起。
+        volatile ExitPayloadAssembler.Key frame;
+        volatile boolean retired;
         int nextPart;
         Stream(long generation, TickCommitter commit) { this.generation = generation; this.commit = commit; }
     }
@@ -81,7 +83,15 @@ final class TickHandlers {
                 exits::writeRealtimeIfAllowed);
     }
 
-    void disconnected(ControlConnection connection) { streams.remove(connection); }
+    void disconnected(ControlConnection connection) { retire(streams.remove(connection)); }
+
+    /** 已失效的流不可能再收齐分片。不要一直占用全服重组配额等待超时。 */
+    private void retire(Stream stream) {
+        if (stream == null) return;
+        stream.retired = true;
+        var frame = stream.frame;
+        if (frame != null) incoming.discard(frame);
+    }
 
     private void receive(ControlConnection connection, ControlMessage request) {
         UUID owner = connection.peerId();
@@ -103,7 +113,9 @@ final class TickHandlers {
         Stream stream = streams.compute(connection, (key, current) -> {
             if (current != null && generation <= current.generation) return current;
             if (index != 0 || seq != 1) return current;
-            return new Stream(generation, open.apply(owner));
+            var replacement = new Stream(generation, open.apply(owner));
+            retire(current);
+            return replacement;
         });
         if (stream == null || generation != stream.generation || !stream.commit.current()) {
             connection.send(error(request, "stale_worker"));
@@ -118,17 +130,26 @@ final class TickHandlers {
             reply.addProperty("sha256", sha);
             try {
                 boolean accepted = write.test(connection, () -> {
-                    if (streams.get(connection) != stream || !stream.commit.current()) return false;
+                    if (streams.get(connection) != stream || stream.retired || !stream.commit.current()) return false;
+                    var assembly = new ExitPayloadAssembler.Key(id, "tick", stream.token);
                     if (index == 0) {
                         // 同一帧超时重发也不能刷新旧授权。另一帧开始时才捕获新票。
-                        if (!id.equals(stream.frame)) stream.ticket = admission;
+                        if (!assembly.equals(stream.frame)) {
+                            if (stream.frame != null) incoming.discard(stream.frame);
+                            stream.ticket = admission;
+                            stream.frame = assembly;
+                        }
                         stream.nextPart = 0;
-                        stream.frame = id;
                     }
-                    if (!id.equals(stream.frame) || stream.nextPart != index || stream.ticket == null) return false;
-                    var assembly = new ExitPayloadAssembler.Key(id, "tick", stream.token);
+                    if (!assembly.equals(stream.frame) || stream.nextPart != index || stream.ticket == null) return false;
                     int count = ExitPayloadProtocol.fragmentCount(total);
                     var result = incoming.offer(assembly, index, count, total, sha, request.binary());
+                    // 若断连正好发生在前面的检查与 offer 之间，首次清理可能早于这次登记。
+                    // 按旧流独有的 token 再撤销一次，绝不会误删新计算进程重发的同号事务。
+                    if (stream.retired) {
+                        incoming.discard(assembly);
+                        return false;
+                    }
                     if (!result.accepted() || result.complete() != (index + 1 == count)) return false;
                     stream.nextPart++;
                     reply.addProperty("committed", result.complete());

@@ -131,6 +131,19 @@ final class ExitPayloadAssembler {
         }
     }
 
+    /** 发送方已经换代或断开时，立即归还该对象的条数与字节配额。完成后再取消也安全。 */
+    synchronized void discard(Key key) {
+        remove(key);
+    }
+
+    /** 同一退出清单可能同时暂存不同玩家和不同区块。只在事务已经终结后成批撤销。 */
+    synchronized void discardTransaction(UUID shutdownId) {
+        // 先固定待删除的键，复用单项删除的字节记账，不能误删其他可重连续传的清单。
+        for (var key : active.keySet().stream().filter(k -> k.shutdownId().equals(shutdownId)).toList()) {
+            remove(key);
+        }
+    }
+
     private void remove(Key key) {
         Assembly removed = active.remove(key);
         if (removed != null) {

@@ -434,6 +434,14 @@ public final class ExitTransactionLedger {
         }
     }
 
+    /** 已提交或已放弃的清单只可查询终态，迟到的分片不能再占用新的重组预算。 */
+    ExitManifest pendingManifest(UUID peerId, UUID shutdownId) {
+        synchronized (lock) {
+            RuntimeTransaction transaction = authorizedPending(peerId, shutdownId);
+            return transaction != null ? transaction.manifest : null;
+        }
+    }
+
     public Set<ExitManifest> pendingManifests() {
         synchronized (lock) {
             Set<ExitManifest> result = new HashSet<>();

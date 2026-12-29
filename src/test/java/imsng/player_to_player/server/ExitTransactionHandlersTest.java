@@ -3,12 +3,14 @@ package imsng.player_to_player.server;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.group.ExitManifest;
+import imsng.player_to_player.group.ExitPayloadProtocol;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.HandlerRegistry;
 import imsng.player_to_player.netproto.MessageHandler;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.util.Sha256;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -24,7 +26,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -42,6 +46,130 @@ class ExitTransactionHandlersTest {
             new ChunkKey("minecraft:overworld", -7, 0);
     private static final ChunkKey CLEAN =
             new ChunkKey("minecraft:overworld", -6, 0);
+
+    @Test
+    void abandonedExitsReturnFragmentBudgetImmediately() throws Exception {
+        var ledger = new ExitTransactionLedger(new InMemoryPersistence());
+        var handlers = new ExitTransactionHandlers(ledger, (peer, requested) -> requested, ignored -> { },
+                (player, data) -> true, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        var registry = new FakeRegistry();
+        handlers.register(registry);
+        var connection = new FakeConnection(CLIENT_ID);
+        for (int i = 0; i < 6; i++) {
+            UUID shutdown = UUID.randomUUID();
+            var manifest = new ExitManifest(shutdown, CLIENT_ID, CLIENT_ID, Set.of(CLIENT_ID), Set.of(CHUNK));
+            assertTrue(ledger.begin(CLIENT_ID, manifest).accepted());
+            // 每次只发一片就丢失旧进程。正常重进已明确放弃旧事务，不应继续占用重组预算。
+            registry.handle(connection, firstExitFragment(shutdown, (i & 1) == 0));
+            assertTrue(connection.last().json().get("accepted").getAsBoolean(), "第 " + (i + 1) + " 次退出");
+            assertFalse(connection.last().json().get("written").getAsBoolean());
+            assertEquals(1, handlers.abandonPendingForRejoin(CLIENT_ID));
+        }
+    }
+
+    @Test
+    void lateFragmentsCannotReopenATerminalExit() throws Exception {
+        var ledger = new ExitTransactionLedger(new InMemoryPersistence());
+        var handlers = new ExitTransactionHandlers(ledger, (peer, requested) -> requested, ignored -> { },
+                (player, data) -> true, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        var registry = new FakeRegistry();
+        handlers.register(registry);
+        var connection = new FakeConnection(CLIENT_ID);
+        assertTrue(ledger.begin(CLIENT_ID, manifest()).accepted());
+        assertEquals(1, handlers.abandonPendingForRejoin(CLIENT_ID));
+        for (boolean player : List.of(true, false)) {
+            registry.handle(connection, firstExitFragment(SHUTDOWN_ID, player));
+            assertFalse(connection.last().json().get("accepted").getAsBoolean());
+            assertFalse(connection.last().json().get("written").getAsBoolean());
+        }
+    }
+
+    @Test
+    void cancellingOneExitKeepsAnotherClientsFragmentsAvailableForReconnect() throws Exception {
+        var ledger = new ExitTransactionLedger(new InMemoryPersistence());
+        var saved = new AtomicReference<byte[]>();
+        var handlers = new ExitTransactionHandlers(ledger, (peer, requested) -> requested, ignored -> { },
+                (player, data) -> { saved.set(data); return true; }, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        var registry = new FakeRegistry();
+        handlers.register(registry);
+        UUID other = UUID.randomUUID();
+        UUID transaction = UUID.randomUUID();
+        assertTrue(ledger.begin(CLIENT_ID, manifest()).accepted());
+        assertTrue(ledger.begin(other, new ExitManifest(transaction, other, other, Set.of(other), Set.of())).accepted());
+        registry.handle(new FakeConnection(CLIENT_ID), firstExitFragment(SHUTDOWN_ID, false));
+
+        // 另一组恰好跨过单片上限。第一片和尾片通过两条同身份连接送达，中间清理前一组。
+        byte[] bytes = new byte[ExitPayloadProtocol.FRAGMENT_BYTES + 1];
+        bytes[0] = 12;
+        bytes[bytes.length - 1] = 34;
+        var header = new JsonObject();
+        header.addProperty("shutdownId", transaction.toString());
+        header.addProperty("playerUuid", other.toString());
+        header.addProperty("fragmentCount", 2);
+        header.addProperty("totalBytes", bytes.length);
+        header.addProperty("sha256", Sha256.hex(bytes));
+        header.addProperty("fragmentIndex", 0);
+        var original = new FakeConnection(other);
+        registry.handle(original, ControlMessage.of(MessageType.EXIT_PLAYER_DATA, header,
+                ExitPayloadProtocol.fragment(bytes, 0)));
+        assertTrue(original.last().json().get("accepted").getAsBoolean());
+        assertFalse(original.last().json().get("written").getAsBoolean());
+        assertEquals(1, handlers.abandonPendingForRejoin(CLIENT_ID));
+
+        var replacement = new FakeConnection(other);
+        header.addProperty("fragmentIndex", 1);
+        registry.handle(replacement, ControlMessage.of(MessageType.EXIT_PLAYER_DATA, header,
+                ExitPayloadProtocol.fragment(bytes, 1)));
+        assertTrue(replacement.last().json().get("written").getAsBoolean());
+        var commit = commitJson(Set.of());
+        commit.addProperty("shutdownId", transaction.toString());
+        registry.handle(replacement, ControlMessage.of(MessageType.EXIT_COMMIT, commit));
+        assertTrue(replacement.last().json().get("committed").getAsBoolean());
+        assertArrayEquals(bytes, saved.get());
+        header.addProperty("fragmentIndex", 0);
+        registry.handle(replacement, ControlMessage.of(MessageType.EXIT_PLAYER_DATA, header,
+                ExitPayloadProtocol.fragment(bytes, 0)));
+        assertFalse(replacement.last().json().get("accepted").getAsBoolean());
+    }
+
+    private static ControlMessage firstExitFragment(UUID shutdown, boolean player) {
+        var json = new JsonObject();
+        json.addProperty("shutdownId", shutdown.toString());
+        if (player) {
+            json.addProperty("playerUuid", CLIENT_ID.toString());
+        } else {
+            json.addProperty("dimension", CHUNK.dimension());
+            json.addProperty("x", CHUNK.x());
+            json.addProperty("z", CHUNK.z());
+        }
+        int total = 64 << 20;
+        json.addProperty("totalBytes", total);
+        json.addProperty("fragmentIndex", 0);
+        json.addProperty("fragmentCount", ExitPayloadProtocol.fragmentCount(total));
+        json.addProperty("sha256", "0".repeat(64));
+        return ControlMessage.of(player ? MessageType.EXIT_PLAYER_DATA : MessageType.EXIT_CHUNK_DATA,
+                json, new byte[ExitPayloadProtocol.FRAGMENT_BYTES]);
+    }
+
+    @Test
+    void overflowedPositionCannotCompleteAnotherColumnsExitUpload() throws Exception {
+        var ledger = new ExitTransactionLedger(new InMemoryPersistence());
+        var handlers = new ExitTransactionHandlers(ledger, (peer, requested) -> requested, ignored -> { },
+                (player, data) -> true, new NoopChunkSink(), ignored -> { }, Runnable::run);
+        var registry = new FakeRegistry();
+        handlers.register(registry);
+        var connection = new FakeConnection(CLIENT_ID);
+        registry.handle(connection, ControlMessage.of(MessageType.EXIT_BEGIN, manifest().toJson()));
+        assertTrue(connection.last().json().get("accepted").getAsBoolean());
+        var chunk = idJson();
+        chunk.addProperty("dimension", CHUNK.dimension());
+        chunk.addProperty("x", CHUNK.x());
+        chunk.addProperty("z", (1L << 32) + CHUNK.z());
+        registry.handle(connection, ControlMessage.of(MessageType.EXIT_CHUNK_DATA, chunk, new byte[]{1, 2}));
+        assertFalse(connection.last().json().get("accepted").getAsBoolean());
+        assertFalse(connection.last().json().get("written").getAsBoolean());
+        sendChunk(registry, connection, new byte[]{3, 4});
+    }
 
     @Test
     void exitStatusDistinguishesAbandonedTransactionsOnlyForTheirOwner() throws Exception {

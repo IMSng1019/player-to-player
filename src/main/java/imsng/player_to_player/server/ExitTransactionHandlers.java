@@ -515,7 +515,7 @@ public final class ExitTransactionHandlers {
                 UUID peerId = connection.peerId();
                 UUID shutdownId = parseUuid(message.json(), "shutdownId");
                 UUID playerId = parseUuid(message.json(), "playerUuid");
-                ExitManifest manifest = ledger.manifest(peerId, shutdownId);
+                ExitManifest manifest = ledger.pendingManifest(peerId, shutdownId);
                 if (manifest != null && manifest.playerIds().contains(playerId)) {
                     ExitPayloadAssembler.Result assembled = assemble(
                             new ExitPayloadAssembler.Key(
@@ -552,10 +552,11 @@ public final class ExitTransactionHandlers {
                 try {
                 UUID peerId = connection.peerId();
                 UUID shutdownId = parseUuid(message.json(), "shutdownId");
-                ChunkKey key = parseChunk(message.json());
+                ChunkKey key = ChunkKey.fromControlJson(message.json());
+                if (key == null) throw new IllegalArgumentException("退出区块坐标缺失或非法");
                 boolean preserve = JsonUtil.getBoolean(
                         message.json(), "preserveExisting", false);
-                ExitManifest manifest = ledger.manifest(peerId, shutdownId);
+                ExitManifest manifest = ledger.pendingManifest(peerId, shutdownId);
                 if (manifest != null && manifest.chunks().contains(key)) {
                     if (preserve) {
                         result[1] = ledger.receiveChunk(
@@ -819,6 +820,8 @@ public final class ExitTransactionHandlers {
 
     /** 调用方已经取得 shutdownId 专属屏障。 */
     private void ensureCleanupCompleteOnce(ExitManifest manifest) {
+        // 已耐久提交或明确放弃之后，这些半包不再有用途。普通断线仍保留分片供退出专线续传。
+        payloadAssembler.discardTransaction(manifest.shutdownId());
         if (ledger.isCleanupComplete(manifest.clientId(), manifest.shutdownId())) {
             cleanup.completed(manifest);
             discardCompletedBestEffort(manifest);
@@ -894,15 +897,6 @@ public final class ExitTransactionHandlers {
 
     private static UUID parseUuid(JsonObject json, String name) {
         return UUID.fromString(JsonUtil.getString(json, name, ""));
-    }
-
-    private static ChunkKey parseChunk(JsonObject json) {
-        String dimension = JsonUtil.getString(json, "dimension", "");
-        if (dimension.isBlank() || !json.has("x") || !json.has("z")) {
-            throw new IllegalArgumentException("退出区块坐标缺失");
-        }
-        return new ChunkKey(dimension, json.get("x").getAsInt(),
-                json.get("z").getAsInt());
     }
 
     private static Set<ChunkKey> parseWrittenChunks(JsonObject json) {
