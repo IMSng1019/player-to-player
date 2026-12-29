@@ -3,6 +3,7 @@ package imsng.player_to_player.server;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.core.NodeContext;
+import imsng.player_to_player.env.EnvironmentSnapshotManager;
 import imsng.player_to_player.group.ChunkDelta;
 import imsng.player_to_player.group.ChunkDeltaBatch;
 import imsng.player_to_player.group.ChunkState;
@@ -69,6 +70,9 @@ public final class IdleSimulation {
     private final DurableChunkJournal journal;
     private final ChunkDataHandlers data;
     private final IdleTicketIndex index;
+    private final EnvironmentSnapshotManager environments;
+    private final boolean simulateWhenEmpty;
+    private boolean reportedMismatch;
     private final Map<String, ServerLevel> levels = new HashMap<>();
     private final List<ChunkTickets.Lease> leases = new ArrayList<>();
     private final Map<ChunkKey, CompoundTag> pending = new HashMap<>();
@@ -84,7 +88,8 @@ public final class IdleSimulation {
     private int retry;
 
     private IdleSimulation(MinecraftServer server, ChunkRegistry registry, PlayerTable players,
-                           GroupTable groups, DurableChunkJournal journal, ChunkDataHandlers data) {
+                           GroupTable groups, DurableChunkJournal journal, ChunkDataHandlers data,
+                           EnvironmentSnapshotManager environments) {
         this.server = server;
         this.registry = registry;
         this.players = players;
@@ -92,6 +97,8 @@ public final class IdleSimulation {
         this.journal = journal;
         this.data = data;
         this.index = new IdleTicketIndex(server, journal);
+        this.environments = environments;
+        this.simulateWhenEmpty = NodeContext.get().config().simulateWhenEmpty;
         // 与 ServerLevelMixin 的挂起条件一致。只有实际初始化了中心接管服务的维度才绑定，
         // 原版服务端、代理和独立计算 JVM 都不会在加载模组时被全局拦截。
         var context = NodeContext.get();
@@ -110,8 +117,9 @@ public final class IdleSimulation {
     }
 
     static void start(MinecraftServer server, ControlServer control, ChunkRegistry registry, PlayerTable players,
-                      GroupTable groups, DurableChunkJournal journal, ChunkDataHandlers data) {
-        var idle = new IdleSimulation(server, registry, players, groups, journal, data);
+                      GroupTable groups, DurableChunkJournal journal, ChunkDataHandlers data,
+                      EnvironmentSnapshotManager environments) {
+        var idle = new IdleSimulation(server, registry, players, groups, journal, data, environments);
         current = idle;
         control.on(MessageType.IDLE_TICKETS, (conn, msg) -> server.execute(() -> idle.reply(conn, msg)));
     }
@@ -284,10 +292,26 @@ public final class IdleSimulation {
         return true;
     }
 
+    /**
+     * 此处只读发布线程计算好的结果，不在世界线程扫描 JAR。开服时首份环境清单可能尚未生成，
+     * 此时必须等候。即使禁止中心演算，也继续刷新票据索引并在玩家回来后正常下发。
+     */
+    private boolean canSimulate() {
+        if (!simulateWhenEmpty) return false;
+        var snapshot = environments.current();
+        if (snapshot == null) return false;
+        boolean compatible = snapshot.canSimulateAtCenter();
+        if (!compatible && !reportedMismatch) {
+            LOGGER.warn("[idle-paused] 中心与计算服的模组清单不一致，保留票据等待玩家返回。详见 environment-report.json");
+        }
+        reportedMismatch = !compatible;
+        return compatible;
+    }
+
     private void begin() {
-        if (index.active().isEmpty() || !empty() || !unloaded() || !registry.beginIdleSimulation()) return;
+        if (index.active().isEmpty() || !empty() || !canSimulate() || !unloaded() || !registry.beginIdleSimulation()) return;
         // 组表与区块表有不同的锁，取得独占权后复核。最后一个退出批次可能恰好在两次检查间落盘。
-        if (!empty() || !index.refresh() || index.active().isEmpty()) {
+        if (!empty() || !canSimulate() || !index.refresh() || index.active().isEmpty()) {
             registry.endIdleSimulation();
             return;
         }
@@ -435,7 +459,8 @@ public final class IdleSimulation {
         }
         if (phase == Phase.RUNNING) {
             ticks++;
-            if (!empty() || registry.idleRequestedStop()
+            // 在线发布改变了计算服清单时先完成当前整刻，再按原有交回流程写盘和撤票。
+            if (!empty() || registry.idleRequestedStop() || !canSimulate()
                     || levels.values().stream().allMatch(level -> ChunkTickets.activePositions(level).isEmpty())) {
                 freeze();
             } else if (ticks % 6000 == 0) {

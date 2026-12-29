@@ -36,6 +36,7 @@ public final class PackPlan {
     private final Map<Target, Map<String, Pin>> pins = new EnumMap<>(Target.class);
     private final List<String> errors = new ArrayList<>();
     private final List<String> warnings = new ArrayList<>();
+    private final boolean canSimulateAtCenter;
 
     public static PackPlan inspect(Path root, PackRules rules, EnvironmentPathPolicy policy,
                                    Set<String> enabledPacks) throws IOException {
@@ -122,12 +123,23 @@ public final class PackPlan {
             });
             pins.put(target, Map.copyOf(expected));
         }
+        // 无人时让中心打开完整世界，相当于把同一存档交给另一套服务端。逐个比较实际解析到的
+        // 模组 ID、版本和内容，包括内嵌依赖。仅渲染或中转端使用的模块两边都为空，不影响演算。
+        boolean compared = validate.contains(SERVER) && validate.contains(PRIMARY_CLIENT);
+        var different = new ArrayList<String>();
         for (var entry : versions.entrySet()) {
-            if (new HashSet<>(entry.getValue().values()).size() <= 1) continue;
+            var roles = entry.getValue();
+            if (compared && !Objects.equals(roles.get(SERVER), roles.get(PRIMARY_CLIENT)))
+                different.add(entry.getKey());
+            if (new HashSet<>(roles.values()).size() <= 1) continue;
             String reason = entry.getKey() + " 跨端版本或内容不同 " + entry.getValue();
             if (rules.lockstepMods().contains(entry.getKey())) errors.add(reason);
             else warnings.add(reason);
         }
+        canSimulateAtCenter = compared && different.isEmpty();
+        if (!different.isEmpty())
+            warnings.add("中心与计算服的模组不同，暂停无人接管，在线计算和票据交还不受影响。请核对 "
+                    + String.join("、", different));
         if (validate.contains(PRIMARY_CLIENT)) {
             for (String id : rules.lockstepMods()) {
                 if (!versions.containsKey(id)) errors.add("指定同版校验的模组不存在 " + id);
@@ -287,6 +299,9 @@ public final class PackPlan {
         }
         return null;
     }
+
+    /** 仅表示解析出的服务端模组一致。外部服务、自建配置和脚本的语义仍需服主验证。 */
+    public boolean canSimulateAtCenter() { return canSimulateAtCenter; }
 
     public Map<String, Artifact> artifacts() { return Collections.unmodifiableMap(artifacts); }
     public Map<String, Pin> pins(Target role) { return pins.getOrDefault(role, Map.of()); }

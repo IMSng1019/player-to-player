@@ -44,6 +44,11 @@ public final class EnvironmentSnapshot {
         this.lastAccessMillis = new AtomicLong(Math.max(createdAtMillis, lastAccessMillis));
     }
 
+    /** 只有本机完成分端分析的中心快照能证明这两个角色可使用同一套世界逻辑。 */
+    public boolean canSimulateAtCenter() {
+        return plan != null && plan.canSimulateAtCenter();
+    }
+
     public String snapshotId() {
         return snapshotId;
     }

@@ -471,7 +471,7 @@ public final class P2PServerService {
                 }
             });
         });
-        IdleSimulation.start(server, control, registry, players, groups, durableJournal, chunkData);
+        IdleSimulation.start(server, control, registry, players, groups, durableJournal, chunkData, snapshots);
         control.start();
 
         // f. 兼任中转：未指定外部中转地址且配置允许时，在本进程再起一个中转端口

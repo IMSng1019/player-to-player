@@ -76,6 +76,23 @@ public class PackPlanTest {
         return PackPlan.inspect(root, PackRules.parse(rules), EnvironmentPathPolicy.create(List.of()), Set.of());
     }
 
+    @Test void reportExplainsWhichResolvedModulesBlockUnattendedWorldTicks() throws Exception {
+        mod(root, "shared", "common_mod", "*", "");
+        mod(root, "client-hud", "view_only", "client", "");
+        mod(root, "proxy_server-proxy", "relay_only", "server", "");
+        assertTrue(plan("{}").canSimulateAtCenter());
+        assertFalse(plan("{}").warnings().toString().contains("无人接管"));
+        mod(root, "server-host", "center_admin", "server", "");
+        Files.write(root.resolve("mods/server_client-tech.jar"), jar("tech", "1.0", "server", "",
+                jar("extra_machines", "2.0", "server", "", null)));
+        var split = plan("{}");
+        split.requireValid();
+        assertFalse(split.canSimulateAtCenter());
+        String hint = split.warnings().stream().filter(row -> row.contains("无人接管")).findFirst().orElse("");
+        for (String expected : List.of("center_admin", "tech", "extra_machines")) assertTrue(hint.contains(expected), hint);
+        for (String excluded : List.of("view_only", "relay_only", "common_mod")) assertFalse(hint.contains(excluded), hint);
+    }
+
     @Test void metadataAndExplicitRulesNeverSilentlyWidenAPrefix() throws Exception {
         mod(root, "map", "map_ui", "client", "");
         mod(root, "logic", "logic", "server", "");

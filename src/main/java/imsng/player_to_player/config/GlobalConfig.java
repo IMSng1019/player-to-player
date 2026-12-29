@@ -219,6 +219,12 @@ public final class GlobalConfig {
     /** 是否禁用出生点常加载区块（规范：装载了该模组的服务器不加载出生点常加载区块）。 */
     public boolean disableSpawnChunks = true;
 
+    /**
+     * 所有玩家离线后是否允许中心接管仍有效的强加载和传送门区块。即使允许，也必须先确认
+     * 中心与计算服的模组清单一致。依赖外部数据服务、脚本或机器私有配置时可主动关闭。
+     */
+    public boolean simulateWhenEmpty = true;
+
     /** 中心服活动区块日志封段门槛（MiB）。0 关闭后续封段，已经封存的段仍须保留。 */
     public int chunkJournalSegmentMiB = 64;
 

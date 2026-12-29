@@ -88,12 +88,31 @@ class MetadataProcessSmokeTest {
      */
     @Test
     void centerTicksForcedChunkWithoutPlayersAndReturnsItOnRoleRequest() throws Exception {
+        checkIdleSimulation(false, true);
+    }
+
+    @Test
+    void mismatchedComputeModsKeepForcedTicketsWithoutGeneratingOrSimulatingAtTheCenter() throws Exception {
+        checkIdleSimulation(true, true);
+    }
+
+    @Test
+    void explicitlyPausedCenterStillAssignsTheSavedForcedChunkToTheReturningPlayer() throws Exception {
+        checkIdleSimulation(false, false);
+    }
+
+    private void checkIdleSimulation(boolean differentMods, boolean enabled) throws Exception {
         Files.createDirectories(root);
         development = JsonUtil.readFile(Path.of(System.getProperty("p2p.worker.developmentSpec")),
                 RuntimeLaunchCommand.DevelopmentSpec.class);
         Path fixture = createObserverFixture();
         Path centerRoot = root.resolve("idle-center");
         Files.createDirectories(centerRoot.resolve("mods"));
+        if (differentMods) {
+            // 用无入口的元数据样本区分计算服与中心的角色清单。观察游戏的探针仍由两端共用。
+            imsng.player_to_player.env.pack.PackPlanTest.mod(centerRoot,
+                    "server_client-machines", "worker_machines", "server", "");
+        }
         Files.copy(fixture, centerRoot.resolve("mods/metadata-observer.jar"));
         Files.writeString(centerRoot.resolve("eula.txt"), "eula=true\n");
         Files.writeString(centerRoot.resolve("server.properties"), "server-ip=127.0.0.1\nserver-port=0"
@@ -104,6 +123,7 @@ class MetadataProcessSmokeTest {
         config.controlPort = 0;
         config.serverActsAsRelay = false;
         config.geekbenchLookupEnabled = false;
+        config.simulateWhenEmpty = enabled;
         config.nonEnvironmentPaths.addAll(List.of("metadata-smoke-status.json", "metadata-smoke-status.tmp",
                 "metadata-idle-probe", "console.log"));
         config.save(centerRoot.resolve("player-to-player/config.json"));
@@ -121,6 +141,34 @@ class MetadataProcessSmokeTest {
         Path status = centerRoot.resolve("metadata-smoke-status.json");
         Process center = launchCenter(centerRoot);
         try {
+            if (differentMods || !enabled) {
+                waitUntil("中心服完成清单检查与空服观测", Duration.ofSeconds(90), () -> {
+                    if (!center.isAlive()) throw new IllegalStateException("中心提前退出 " + center.exitValue());
+                    return observed(centerRoot, "sample") >= 24;
+                });
+                var initial = JsonUtil.readFile(status, JsonObject.class);
+                assertTrue(initial.get("forced").getAsBoolean());
+                assertEquals(0, initial.get("itemTicks").getAsInt(), "中心无权接管时不得演算未知机器");
+                assertFalse(tail(log).contains("[idle-start]"), "中心不得在首份角色清单就绪前接管");
+                int port = boundControlPort(centerRoot);
+                try (WorkerNode joining = new WorkerNode("returning", port, preflight(port), fixture)) {
+                    joining.reconnect();
+                    var query = new JsonObject();
+                    query.addProperty("groupId", joining.id.toString());
+                    query.addProperty("dimension", "minecraft:overworld");
+                    query.addProperty("x", 57);
+                    query.addProperty("z", -43);
+                    var reply = joining.remote.request(ControlMessage.of(MessageType.IDLE_TICKETS, query))
+                            .get(15, TimeUnit.SECONDS);
+                    assertFalse(reply.json().get("retry").getAsBoolean());
+                    assertEquals("minecraft:overworld;57;-43", reply.json().getAsJsonArray("forced").get(0).getAsString());
+                    var claim = joining.remote.request(ControlMessage.of(MessageType.CHUNK_CLAIM_REQUEST, query))
+                            .get(15, TimeUnit.SECONDS);
+                    assertTrue(claim.json().get("granted").getAsBoolean());
+                    assertFalse(claim.json().get("hasServerData").getAsBoolean(), "不能用中心的地形生成器先创建此列");
+                }
+                return;
+            }
             waitUntil("中心服接管无人区块并推进原版掉落物", Duration.ofSeconds(150), () -> {
                 if (!center.isAlive()) throw new IllegalStateException("中心提前退出 " + center.exitValue());
                 try {
