@@ -946,11 +946,15 @@ class SplitMonitorProcessSmokeTest {
                     private long lastDiagnostics;
                     private com.google.gson.JsonObject coverageBeforeTick;
                     private int previousClaims = -1, stableClaimTicks, createdTick;
+                    private net.fabricmc.fabric.api.attachment.v1.AttachmentType<Integer> progress;
                     private net.minecraft.server.level.ServerPlayer host;
                     private net.minecraft.server.level.ServerPlayer departing;
                     private final java.util.List<net.minecraft.server.level.ServerPlayer> probePlayers = new java.util.ArrayList<>();
                     private final java.util.List<io.netty.channel.embedded.EmbeddedChannel> probeChannels = new java.util.ArrayList<>();
                     public void onInitialize() {
+                        progress = net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry.createPersistent(
+                                new net.minecraft.resources.ResourceLocation("independent_mod", "experience"),
+                                com.mojang.serialization.Codec.INT);
                         if (MOVE_HOST) imsng.player_to_player.api.ChunkDataAdapter.register(
                                 new net.minecraft.resources.ResourceLocation("p2p_split_probe", "machine"), 3, this);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(server -> {
@@ -1193,6 +1197,7 @@ class SplitMonitorProcessSmokeTest {
                         else {
                             player.setPos(chunkX * 16.0 + 8, 100, chunkZ * 16.0 + 8);
                             player.getInventory().setItem(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, diamonds));
+                            ((net.fabricmc.fabric.api.attachment.v1.AttachmentTarget) player).setAttached(progress, diamonds * 10 + 7);
                         }
                         server.getPlayerList().getPlayers().add(player); probePlayers.add(player);
                         if (REAL_CHUNKS) server.overworld().addNewPlayer(player);
@@ -1210,6 +1215,8 @@ class SplitMonitorProcessSmokeTest {
                         var item = player.getInventory().getItem(0);
                         if (!item.is(net.minecraft.world.item.Items.DIAMOND) || item.getCount() != diamonds)
                             throw new IllegalStateException("重建玩家背包哨兵未恢复");
+                        int experience = ((net.fabricmc.fabric.api.attachment.v1.AttachmentTarget) player).getAttachedOrElse(progress, -1);
+                        if (experience != diamonds * 10 + 7) throw new IllegalStateException("重建玩家持久附件丢失 " + experience);
                     }
                     private com.google.gson.JsonObject ordinaryFullCoverage(net.minecraft.server.MinecraftServer server) {
                         var result = new com.google.gson.JsonObject();

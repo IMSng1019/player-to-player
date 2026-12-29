@@ -1,5 +1,6 @@
 package imsng.player_to_player.runtime;
 
+import com.mojang.serialization.Codec;
 import imsng.player_to_player.api.ChunkDataAdapter;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.RedstoneActivation;
@@ -8,6 +9,9 @@ import imsng.player_to_player.metadata.MetadataClient;
 import imsng.player_to_player.mixin.LevelStateAccess;
 import imsng.player_to_player.registry.ChunkKey;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentTarget;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
@@ -60,6 +64,8 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
         return new UUID(83759, n);
     }
 
+    // 这些值只经过 Fabric 标准存档入口。下方金织适配器只存 delay，不能帮测试回填附件。
+    private AttachmentType<Integer> attachment;
     private int remaining;
     private int resumes;
     private long due;
@@ -89,6 +95,7 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
 
     @Override public void onInitialize() {
         ChunkDataAdapter.register(new ResourceLocation("p2p_machine", "pulse"), 1, this);
+        attachment = AttachmentRegistry.createPersistent(new ResourceLocation("independent_mod", "charge"), Codec.INT);
         cold = FabricLoader.getInstance().isModLoaded("p2p_material_cold");
         receiver = cold || FabricLoader.getInstance().isModLoaded("p2p_material_target");
         sending = FabricLoader.getInstance().isModLoaded("p2p_material_source");
@@ -183,6 +190,9 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
                 level.getServer().getWorldData().overworldData().setGameTime(100019);
                 level.setBlockAndUpdate(SENSOR, Blocks.SCULK_SENSOR.defaultBlockState());
                 var sensor = (SculkSensorBlockEntity) level.getBlockEntity(SENSOR);
+                ((AttachmentTarget) level.getChunkAt(SENSOR)).setAttached(attachment, 801);
+                ((AttachmentTarget) sensor).setAttached(attachment, 802);
+                ((AttachmentTarget) level.getEntity(TRAVELER)).setAttached(attachment, 803);
                 sensor.getVibrationData().getSelectionStrategy().addCandidate(
                         new VibrationInfo(GameEvent.BLOCK_ACTIVATE, 3.0F, Vec3.atCenterOf(SENSOR.west(3)), null),
                         level.getGameTime());
@@ -257,6 +267,7 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
                 if (!(traveler instanceof ItemEntity moved) || !moved.getItem().is(Items.REDSTONE)
                         || !moved.isOnPortalCooldown() || level.getEntity(TRAVELER) != null)
                     failures.add("已进入传送门的掉落物未在第一刻跨维度");
+                verifyAttachment(traveler, 803, "下界物品");
                 if (receiver && !cold && failures.isEmpty()) {
                     // 用原版冻结固定卸载帧。实体 Age 会正常落盘，而普通重载应恢复原版的 tickCount=0。
                     var merged = a != null ? a : b;
@@ -292,6 +303,8 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
                 if (item == null || item.getAge() != ageAtUnload || item.tickCount != 0 || item.getItem().getCount() != 2)
                     failures.add("真正卸载时错误地保留在线实体状态或丢失物品");
                 if (resumes != 1) failures.add("普通重载不应再次触发模组接管回调");
+                verifyAttachment(level.getChunkAt(SENSOR), 801, "普通重载区块");
+                verifyAttachment(level.getBlockEntity(SENSOR), 802, "普通重载方块实体");
                 for (int i = 0; i < 4; ++i) {
                     var drop = level.getEntity(id(30 + i));
                     if (drop == null || drop.tickCount != 0
@@ -330,6 +343,7 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
                     return;
                 }
                 if (resumes != 1) failures.add("模组恢复回调重复执行");
+                verifyAttachment(moved, 803, "延迟下界物品");
                 verifyPulse(level, nether);
                 trace.add("waitingTicks=" + elapsed + " crossed=" + (moved != null) + " original=" + (still != null));
                 if (heldTicks < 8 || !(moved instanceof ItemEntity item) || !item.getItem().is(Items.REDSTONE)
@@ -367,7 +381,16 @@ public final class MachineEntityProbe implements ModInitializer, ChunkDataAdapte
             failures.add("熄灭下界门错误地取消了前一刻已经发生的接触");
     }
 
+    private void verifyAttachment(Object value, int expected, String location) {
+        int actual = value instanceof AttachmentTarget target ? target.getAttachedOrElse(attachment, -1) : -1;
+        trace.add("fabric=" + actual);
+        if (actual != expected) failures.add(location + "丢失持久附件，实际值 " + actual);
+    }
+
     private void inspect(ServerLevel level) {
+        verifyAttachment(level.getChunkAt(SENSOR), 801, "主世界区块");
+        verifyAttachment(level.getBlockEntity(SENSOR), 802, "感测体");
+        verifyAttachment(level.getEntity(TRAVELER), 803, "入口物品");
         if (level.getBlockState(BLINK).is(Blocks.NETHER_PORTAL) || level.getEntity(PULSE) == null)
             failures.add("脉冲下界门或进门的物品状态不正确");
         var before = (ItemEntity) level.getEntity(FIRST);

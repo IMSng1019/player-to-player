@@ -71,6 +71,14 @@ public final class MachineAdapter implements ModInitializer, ChunkDataAdapter {
 
 [MachineEntityProbe](../src/test/java/imsng/player_to_player/runtime/MachineEntityProbe.java) 同时验证倒计时、感测体和漏斗矿车。在线保留 3 刻的计时器在接管后的第一刻剩 2 刻，无论另一列是否延迟到达都只恢复一次。随后真正卸载并读回，回调次数仍为 1。
 
+## 标准 Fabric 附件对照
+
+2026 年 12 月 29 日，Java 17 与 1.20.4 Fabric API。使用两个不同的命名空间分别注册金织定时适配器和原生持久附件。定时适配器只写入自身的 `delay`，附件由 Fabric 的 `Codec.INT` 独立保存。在真实计算 JVM 中验证了以下路径，测试中心由协议夹具提供。
+
+- `MachineEntityProbe` 给区块、幽匿感测体、过门物品分别挂入 801、802、803。换一台计算进程读取后逐个核对，物品通过下界门、延迟出口授权后仍为 803。区块真正卸载再加载后，前两项也保持不变。
+- `SplitMonitorProcessSmokeTest.nearbySeparatedRenderAreasCommitWithTheObservedViewDistance` 还在重建的玩家对象上核对原生持久附件。两名玩家使用不同的值，附带对应玩家的背包和坐标断言。
+- 不落盘的临时附件不会因上述机制自动跨 JVM 迁移。对正在运行的维度热更新时，会保留该维度自己的临时值，见[世界附件](WORLD_DOCUMENTS.md#fabric-世界附件)。
+
 ## 本轮检查
 
 2026 年 12 月 26 日，Java 17。合成测试验证未注册状态透传、版本升级、显式清除、回调失败回滚、标签预算和非法标识。真实分离探针在旧计算 JVM 的内存中设置机器能量 2718，新进程通过版本 3 的适配器恢复相同数值，同时核对原有矿车、物品和工作站。测试工作服的中心端由协议夹具代替。该场景及相关检查共 18 项通过。
