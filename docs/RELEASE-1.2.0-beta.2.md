@@ -1,11 +1,22 @@
 # 金织 1.2.0-beta.2 联测说明
 
-> 当前世界文档修复构建保留 v15，跨组共享默认关闭。启用说明见[世界文档指南](WORLD_DOCUMENTS.md)，验证组合及边界见[修复验收](verification/2026-12-27-world-documents.md)。升级前请阅读[分端部署指南](ENVIRONMENT_ROLES.md)。
+> 当前兼容性修复构建沿用 v15。升级前请阅读[实际适用范围与风险](PROJECT_REVIEW.md)和[分端部署指南](ENVIRONMENT_ROLES.md)。请全员退出，正常关闭进程，备份世界和金织数据后再统一更新。
 
-| 世界文档修复构建 | 当前文件 |
+| 2026-12-29 兼容性修复构建 | 当前文件 |
 | --- | --- |
 | JAR | `player_to_player-1.2.0-beta.2.jar` |
-| SHA-256 | `ef1185c1276fde8f3db327b486cce89cc0f163604ee1d6cc8c44fb48360b674f` |
+| SHA-256 | `d8604e387b8b656005467c735da89d8cd4a6f4dcce95377566c757f6b7199be1` |
+
+- 中心可选 `singleComputeGroup`，默认关闭。[单组联测](verification/2026-12-29-single-group.md)说明换主和性能取舍。无人接管要求中心和计算角色的模组清单一致，可将 `simulateWhenEmpty` 设为 `false` 主动停用。
+- 中心在多人组异常断主后保留 1.2 秒的退出交接窗口，优先接受有效的最终写回。仅有握手不能获得写权。见[重连与接任实测](verification/2026-12-29-recovery.md)。
+- [玩家档案及在线冷却](DURABLE_TICKS.md)保护旧存档和普通重登语义。[世界文档](WORLD_DOCUMENTS.md)仍默认关闭跨组共享，新增标准世界附件热更新保护和只读世界标识核对。
+- `Protocol.VERSION` 保持 15，既有消息编号不变。退出重连 HELLO 增加 `exitOnly` 用途标识，握手应答增加可选的 `singleComputeGroup`，成员表增加可选的 `playSession`，玩家 NBT 按需附加 `player_to_player:cooldowns`。游戏内新增仅用于本人进度显示的 S2C 频道 `player_to_player:cooldown_progress` 和用于确认初始地形已到的 C2S 空回执 `player_to_player:terrain_ready`。
+- 客户端 Mixin 新增 `LocalPlayerTerrainMixin`，公共端新增 `ItemCooldownsAccess`、`ItemCooldownEntryAccess` 和 `LivingDamageAccess`。第二项允许调整冷却起点。既有 `ServerPlayerMixin` 还会接续原版登录保护。没有改变 `fabric.mod.json`。请复测修改玩家移动、原版冷却表、伤害判定、玩家存档与登录的模组。
+- [三人合并](verification/2026-12-29-three.md)中，已断开旧服的副端可以提前通知旧主停服。沿用原消息编号，`MERGE_COMMIT` 为迁移副端增加可选的 `reportDeparture`，`MERGE_PROGRESS` 增加 `source_left` 阶段。最终落地仍单独确认。旧端仅发 `redirected` 时继续等待最终确认。
+- [分离和换主的故障复测](verification/2026-12-29-handoff.md)覆盖原版退服时丢失角色通知、Windows 短暂占用安装日志及旧事务回滚。最终构建的[连续 20 轮记录](verification/2026-12-29-three.md#同一世界连续-20-轮)单列了交权、停服、登录和全员落地时间。
+- [同种子负载对照](verification/2026-12-29-cost.md)按每个 Java 进程测量了原版专用服、金织中心和计算服的 CPU 时间，另列了统一 JVM 参数下的对照。
+- [本次构建和复测命令](PROJECT_REVIEW.md#构建和联测证据)覆盖 1,517 项全量测试、正式启动器与 256 个合成模组、两段 10 分钟的回环压力测试。延长试验和正式启动器复测与原用例有重叠，单独记录。
+- 旧世界文档修复包的摘要为 `ef1185c1276fde8f3db327b486cce89cc0f163604ee1d6cc8c44fb48360b674f`，其验证见[早期记录](verification/2026-12-27-world-documents.md)。本次联测见[双端分组、合并与接任](verification/2026-12-29-multiplayer.md)、[原版移动对照](verification/2026-12-29-movement.md)、[生存模式与连续受击](verification/2026-12-29-combat.md)及[珍珠、下界门与冷启动](verification/2026-12-29-portal.md)。
 
 下文原有发行摘要与历史实测仅供早期同名构建对照。文件选择以实际校验值为准。
 
