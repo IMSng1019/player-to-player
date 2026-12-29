@@ -130,7 +130,7 @@ public final class SavedDataBarrier {
                             barrier.preserveDirty(live, id);
                         if (before == null) before = live;
                     }
-                    if (!view.reload(id, payload)) {
+                    if (!view.reload(barrier.server, id, payload)) {
                         LOGGER.warn("存档 {} 缺少可复用的读取工厂，已阻止旧内存写回，需重启后读取", file);
                         return;
                     }

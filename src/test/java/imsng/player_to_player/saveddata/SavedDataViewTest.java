@@ -39,7 +39,7 @@ class SavedDataViewTest implements SavedDataView {
         incoming.putInt("count", 12);
         incoming.putString("newerExtension", "keep");
         var before = cache.get("counter");
-        assertFalse(reload("counter", incoming));
+        assertFalse(reload(null, "counter", incoming));
         assertSame(before, cache.get("counter"));
     }
 
@@ -48,11 +48,11 @@ class SavedDataViewTest implements SavedDataView {
         var before = cache.get("counter");
         var value = new CompoundTag();
         value.putInt("count", 24);
-        assertTrue(reload("counter", value));
+        assertTrue(reload(null, "counter", value));
         value.putInt("count", 0);
         assertNotSame(before, cache.get("counter"));
         assertEquals(24, ((State)cache.get("counter")).count);
-        assertTrue(reload("counter", null));
+        assertTrue(reload(null, "counter", null));
         assertTrue(cache.containsKey("counter"));
         assertNull(cache.get("counter"));
     }
@@ -60,7 +60,7 @@ class SavedDataViewTest implements SavedDataView {
     @Test void noFactoryCannotReplaceAnExistingObject() {
         var state = new State();
         cache.put("opaque", state);
-        assertFalse(reload("opaque", new CompoundTag()));
+        assertFalse(reload(null, "opaque", new CompoundTag()));
         assertSame(state, cache.get("opaque"));
     }
 }

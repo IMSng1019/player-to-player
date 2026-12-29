@@ -25,6 +25,7 @@ final class SavedDataProbe {
             public final class MetadataObserver extends SavedData implements ModInitializer {
                 private static final ResourceLocation KEY = new ResourceLocation("audit", "value");
                 private static AttachmentType<Integer> attachment;
+                private static AttachmentType<Integer> transientValue;
                 private static final SavedData.Factory<MetadataObserver> FACTORY =
                     new SavedData.Factory<>(MetadataObserver::new, MetadataObserver::load, null);
                 private static MetadataObserver load(CompoundTag tag) {
@@ -66,6 +67,9 @@ final class SavedDataProbe {
                     if (nether == null) return;
                     if (!ready) {
                         ready = true;
+                        // 另一个模组只把运行中的对象挂在世界上。热更新持久附件不能抹掉这些引用。
+                        ((AttachmentTarget) over).setAttached(transientValue, 707);
+                        ((AttachmentTarget) nether).setAttached(transientValue, 808);
                         if (imsng.player_to_player.core.NodeContext.get().isServer()
                                 && !Files.exists(root.resolve("world/data/data.dat"))) {
                             update(over, 10);
@@ -131,6 +135,8 @@ final class SavedDataProbe {
                     status.addProperty("standalone", state(over, "standalone").progress);
                     status.addProperty("fabric", ((AttachmentTarget) over).getAttachedOrElse(attachment, -1));
                     status.addProperty("netherFabric", ((AttachmentTarget) nether).getAttachedOrElse(attachment, -1));
+                    status.addProperty("session", ((AttachmentTarget) over).getAttachedOrElse(transientValue, -1));
+                    status.addProperty("netherSession", ((AttachmentTarget) nether).getAttachedOrElse(transientValue, -1));
                     status.addProperty("mapId", allocated);
                     Path query = root.resolve("map.request");
                     if (Files.isRegularFile(query)) {
@@ -156,6 +162,7 @@ final class SavedDataProbe {
                 }
                 @Override public void onInitialize() {
                     attachment = AttachmentRegistry.createPersistent(KEY, Codec.INT);
+                    transientValue = AttachmentRegistry.create(new ResourceLocation("other", "session"));
                     ServerTickEvents.END_SERVER_TICK.register(server -> {
                         try { tick(server); }
                         catch (Exception error) { throw new IllegalStateException("audit", error); }

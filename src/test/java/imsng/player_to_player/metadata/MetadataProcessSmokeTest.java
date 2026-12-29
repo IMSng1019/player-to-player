@@ -566,6 +566,8 @@ class MetadataProcessSmokeTest {
         assertEquals(1, saved(world, "data/data.dat").getInt("side"));
         assertEquals(21, observed(center, "data"));
         assertEquals(21, observed(center, "fabric"));
+        assertEquals(707, observed(center, "session"), "中心热更新持久附件时丢失了其他模组的临时运行数据");
+        assertEquals(808, observed(center, "netherSession"), "下界临时附件必须按维度保留");
         if (sharedDocuments) {
             waitUntil("运行中的另一组已应用文档、计分板和命令存储", Duration.ofSeconds(20),
                     () -> observed(b.working, "data") == 21 && observed(b.working, "nether") == 121
@@ -573,6 +575,8 @@ class MetadataProcessSmokeTest {
                             && observed(b.working, "remoteCounter") == 21
                             && observed(b.working, "fabric") == 21 && observed(b.working, "score") == 21
                             && observed(b.working, "storage") == 21);
+            assertEquals(707, observed(b.working, "session"), "跟随组热更新不能清除临时附件");
+            assertEquals(808, observed(b.working, "netherSession"));
             // 同一份已确认的持久附件会被原版再次保存。镜像跟随者的相同字节不应抢写或报冲突。
             perform(b.working, 0);
             var followerNotices = new ArrayList<String>();

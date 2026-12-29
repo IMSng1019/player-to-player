@@ -299,7 +299,7 @@ public final class WorldDataClient {
                     LOGGER.warn("世界记录 {} 同时有本地改动，保留本地对象并等待文件冲突处理", path);
                     return;
                 }
-                if (!view.reload(id, update)) {
+                if (!view.reload(server, id, update)) {
                     LOGGER.warn("无法安全地在线重建 {}，下次打开存档时重新安装", path);
                     return;
                 }

@@ -1,6 +1,7 @@
 package imsng.player_to_player.saveddata;
 
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.storage.DimensionDataStorage;
 
@@ -22,7 +23,7 @@ public interface SavedDataView {
     }
 
     /** 未加载的文档清除负缓存，保持原版懒加载。已加载的文档交给读取该实例的工厂重建。 */
-    default boolean reload(String id, CompoundTag data) {
+    default boolean reload(MinecraftServer server, String id, CompoundTag data) {
         var values = player_to_player$values();
         var old = values.get(id);
         if (old == null) {
@@ -32,6 +33,8 @@ public interface SavedDataView {
         var factory = player_to_player$factories().get(id);
         // 某些模组仅 set 而没有调用 get，或维护外部单例。此处不能反射猜测其字段含义。
         if (factory == null) return false;
+        // 只处理 Fabric 自己占用的根键。它的读取工厂会直接修改 Level，不能用作验证用的临时实例。
+        if (id.equals("fabric_attachments")) return FabricWorldAttachments.reload(server, this, old, factory, data);
         if (data == null) {
             // 缓存 null 才是原版的“已查询且不存在”。直接 remove 会让未落盘的删除从本机旧档复活。
             values.put(id, null);
