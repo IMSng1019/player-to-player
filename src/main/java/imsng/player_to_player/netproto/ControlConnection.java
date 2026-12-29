@@ -17,7 +17,8 @@ public interface ControlConnection {
     void send(ControlMessage message);
 
     /**
-     * 请求-响应模式发送：自动在 JSON 中写入自增 {@code _rid}，
+     * 请求-响应模式发送：自动在本次出站的 JSON 副本中写入自增 {@code _rid}，
+     * 不改写调用方的消息。二进制附件由异步编码器直接读取，发送后应保持只读。
      * 返回的 future 在收到携带相同 _rid 的应答帧时完成；
      * 超过 {@link Protocol#REQUEST_TIMEOUT_MILLIS} 未应答则以 TimeoutException 异常完成。
      * <p>

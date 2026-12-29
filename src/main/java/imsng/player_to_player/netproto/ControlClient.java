@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -42,7 +43,6 @@ public final class ControlClient implements HandlerRegistry {
     /** 断连监听器（会话清理用）。 */
     private final List<Consumer<ControlConnection>> disconnectListeners = new CopyOnWriteArrayList<>();
 
-    private volatile EventLoopGroup group;
     private volatile NettyControlConnection connection;
 
     public ControlClient(String host, int port) {
@@ -103,12 +103,14 @@ public final class ControlClient implements HandlerRegistry {
                                     .addLast("connection", conn);
                         }
                     });
-            bootstrap.connect(host, port).syncUninterruptibly();
-            group = worker;
+            var channel = bootstrap.connect(host, port).syncUninterruptibly().channel();
+            // 每次拨号独占一个事件循环。对端先断开时，下一次 connect 会覆盖 connection，
+            // 旧线程不能指望下一次 close 才回收。只捕获本次的 worker，迟到回调不会关闭新连接。
+            channel.closeFuture().addListener(ignored -> worker.shutdownGracefully(0, 5, TimeUnit.SECONDS));
             connection = conn;
             return conn;
         } catch (Exception e) {
-            worker.shutdownGracefully();
+            worker.shutdownGracefully(0, 5, TimeUnit.SECONDS);
             throw new IOException("连接控制端口失败: " + host + ":" + port, e);
         }
     }
@@ -130,11 +132,6 @@ public final class ControlClient implements HandlerRegistry {
         connection = null;
         if (conn != null) {
             conn.close();
-        }
-        EventLoopGroup worker = group;
-        group = null;
-        if (worker != null) {
-            worker.shutdownGracefully();
         }
     }
 }

@@ -76,15 +76,23 @@ public final class ControlMessage {
     }
 
     /**
+     * 每次排队都需要独立的关联号和 JSON 快照。Netty 可能稍后才在事件循环里编码，
+     * 若直接写入调用方的消息，后一次重试或转发会把前一帧的编号也改掉。
+     * 区块等二进制附件按原约定只读共享，避免在并发上传时再复制整份 NBT。
+     */
+    ControlMessage withRid(long id) {
+        JsonObject header = json.deepCopy();
+        header.addProperty(Protocol.RID_FIELD, id);
+        return new ControlMessage(type, header, binary);
+    }
+
+    /**
      * 基于本消息构造应答：复制请求的 _rid 到应答 JSON，使发起方的
      * {@code ControlConnection.request()} future 得以完成。
      */
     public ControlMessage reply(MessageType replyType, JsonObject replyJson, byte[] replyBinary) {
-        JsonObject out = replyJson != null ? replyJson : new JsonObject();
-        if (hasRid()) {
-            out.addProperty(Protocol.RID_FIELD, rid());
-        }
-        return new ControlMessage(replyType, out, replyBinary);
+        ControlMessage response = new ControlMessage(replyType, replyJson, replyBinary);
+        return hasRid() ? response.withRid(rid()) : response;
     }
 
     @Override

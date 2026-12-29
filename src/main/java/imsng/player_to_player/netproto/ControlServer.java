@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -180,11 +181,14 @@ public final class ControlServer implements HandlerRegistry {
         EventLoopGroup worker = workerGroup;
         bossGroup = null;
         workerGroup = null;
+        // closeFuture 完成时连接已经从 ChannelGroup 摘除，channelInactive 和断连监听
+        // 仍可能在事件循环排队。先等接收线程退出，再排空所有工作线程，才能让调用方持久化。
+        // 入口已关闭，无需额外等待空闲期。此同步方法与 start 一样由生命周期线程调用。
         if (boss != null) {
-            boss.shutdownGracefully();
+            boss.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
         }
         if (worker != null) {
-            worker.shutdownGracefully();
+            worker.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
         }
         if (ch != null) {
             LOGGER.info("控制服务器已停止 (端口 {})", port);

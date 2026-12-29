@@ -188,7 +188,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     @Override
     public CompletableFuture<ControlMessage> request(ControlMessage message) {
         long rid = ridBase + ridCounter.incrementAndGet();
-        message.json().addProperty(Protocol.RID_FIELD, rid);
+        ControlMessage outbound = message.withRid(rid);
         CompletableFuture<ControlMessage> future = new CompletableFuture<>();
         synchronized (pending) {
             if (inactive || !isOpen()) {
@@ -198,7 +198,7 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
                     Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             pending.put(rid, new PendingRequest(message.type(), System.nanoTime(), future, timeout));
         }
-        send(message);
+        send(outbound);
         return future;
     }
 
