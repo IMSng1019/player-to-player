@@ -8,6 +8,28 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 复现 Fabric 在 Netty 线程发出断连事件、原版随后重复清理连接的实际时序。 */
 class ConnectionSwitchGuardTest {
+    @Test void onlyTheCurrentTunnelUsesTheClientChunkGate() {
+        var guard = new ConnectionSwitchGuard();
+        String first = new String("game");
+        String next = new String("game"); // 即使地址相同，也不能把不同连接当成同一次入服。
+        assertFalse(guard.isGroupGame(null));
+        assertFalse(guard.isGroupGame(first));
+        guard.bindGroupGame(first);
+        assertTrue(guard.isGroupGame(first));
+        assertFalse(guard.isGroupGame(next));
+        guard.run(first, () -> guard.bindGroupGame(next));
+        assertTrue(CompletableFuture.supplyAsync(() -> guard.consumeDisconnect(first)).join());
+        assertTrue(guard.isGroupGame(next));
+        assertFalse(guard.consumeDisconnect(next));
+        assertFalse(guard.isGroupGame(next));
+        guard.bindGroupGame(first);
+        guard.clear();
+        assertFalse(guard.isGroupGame(first));
+        guard.bindGroupGame(next);
+        guard.bindGroupGame(null);
+        assertFalse(guard.isGroupGame(next));
+    }
+
     @Test void nettyDisconnectMustNotEndTheRenderThreadSwitch() {
         var guard = new ConnectionSwitchGuard();
         Object oldConnection = new Object();

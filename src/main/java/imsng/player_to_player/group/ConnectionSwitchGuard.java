@@ -11,6 +11,18 @@ import java.util.Set;
  * 本类不引用客户端类型，便于在无图形环境中回归验证真实的跨线程事件顺序。
  */
 public final class ConnectionSwitchGuard {
+    // 只跟踪已经完成游戏 JOIN 的那条隧道。物理服预检、普通服务器和单机不参与组世界移动判断。
+    private final java.util.concurrent.atomic.AtomicReference<Object> groupGame =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    public void bindGroupGame(Object game) {
+        groupGame.set(game);
+    }
+
+    public boolean isGroupGame(Object game) {
+        return game != null && groupGame.get() == game;
+    }
+
     private final ThreadLocal<Integer> depth = ThreadLocal.withInitial(() -> 0);
     private final Set<Object> pendingDisconnects =
             Collections.newSetFromMap(new IdentityHashMap<>());
@@ -49,11 +61,14 @@ public final class ConnectionSwitchGuard {
     /** 只认具体旧连接，迟到事件不能误吞新世界的退出或连接失败。 */
     public boolean consumeDisconnect(Object connection) {
         if (connection == null) return false;
+        // 旧连接的断开可从 Netty 线程迟到，新连接已经开始预测时不能再撤销它。
+        groupGame.compareAndSet(connection, null);
         synchronized (pendingDisconnects) { return pendingDisconnects.remove(connection); }
     }
 
     /** 会话拆除后释放可能尚未收到回调的旧连接引用；正在执行的作用域由 finally 清理。 */
     public void clear() {
+        groupGame.set(null);
         synchronized (pendingDisconnects) { pendingDisconnects.clear(); }
     }
 }

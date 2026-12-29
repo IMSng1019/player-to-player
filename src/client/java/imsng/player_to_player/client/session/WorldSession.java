@@ -351,6 +351,7 @@ public final class WorldSession {
         // 注意主客户端自己的本地组世界也命中 isLocalServer —— 正确：它的会话
         // 早在加入物理服务端时就建立了，切换期间被切换旗标保住，无需重建。
         ServerData serverData = client.getCurrentServer();
+        WorldSwitcher.bindGroupGame(null);
         if (serverData == null || client.isLocalServer()) {
             if (WorkerProcess.isRunning()) {
                 clearPendingTransition();
@@ -364,6 +365,7 @@ public final class WorldSession {
         // 与物理服务端的会话仍然活跃，绝不能对隧道口再开一个会话
         int bridgePort = WorldSwitcher.matchingTunnelPort(rawAddress);
         if (bridgePort > 0) {
+            WorldSwitcher.bindGroupGame(game);
             MergeClient.joined(bridgePort);
             UUID transaction = pendingSplit;
             clearPendingTransition();

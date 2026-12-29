@@ -55,6 +55,15 @@ public final class WorldSwitcher {
         return SWITCHING.consumeDisconnect(connection);
     }
 
+    /** 只有真正接入本轮已登记桥的游戏连接才按远端区块到达情况控制预测。 */
+    public static void bindGroupGame(Connection game) {
+        SWITCHING.bindGroupGame(game);
+    }
+
+    public static boolean isGroupGame(Connection game) {
+        return SWITCHING.isGroupGame(game);
+    }
+
     /** 退出拦截器查询同步作用域；不能与异步断连事件共用一次性布尔值。 */
     public static boolean isSwitching() {
         return SWITCHING.isSwitching();
