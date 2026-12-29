@@ -1,8 +1,8 @@
 package imsng.player_to_player.runtime;
 
+import imsng.player_to_player.util.FileMoveRetry;
+
 import java.io.IOException;
-import java.io.InterruptedIOException;
-import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.CopyOption;
 import java.nio.file.FileAlreadyExistsException;
@@ -10,7 +10,6 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 运行目录安装、备份与回滚共用的移动边界。
@@ -20,9 +19,6 @@ import java.util.concurrent.TimeUnit;
  * 本方法由后台安装线程调用，不能放入Minecraft主线程或网络事件循环。
  */
 final class RuntimeDirectoryMove {
-    private static final long RETRY_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(2);
-    private static final long RETRY_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
-
     @FunctionalInterface interface MoveOperation {
         void move(Path from, Path to, CopyOption... options) throws IOException;
     }
@@ -36,33 +32,7 @@ final class RuntimeDirectoryMove {
     static void move(Path from, Path to, MoveOperation operation) throws IOException {
         // ATOMIC_MOVE是否允许替换已有目标取决于平台；安装边界始终要求目标尚不存在。
         if (Files.exists(to, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(to.toString());
-        boolean windows = System.getProperty("os.name", "").startsWith("Windows");
-        long deadline = System.nanoTime() + RETRY_WINDOW_NANOS;
-        AccessDeniedException previous = null;
-        while (true) {
-            if (previous != null) {
-                long remaining = deadline - System.nanoTime();
-                if (!windows || remaining <= 0 || !unchangedPaths(from, to)) throw previous;
-                try {
-                    TimeUnit.NANOSECONDS.sleep(Math.min(RETRY_DELAY_NANOS, remaining));
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    InterruptedIOException failure = new InterruptedIOException("等待运行目录解除短暂占用时被中断");
-                    failure.initCause(interrupted);
-                    failure.addSuppressed(previous);
-                    throw failure;
-                }
-                // 等待期间源可能已被移走、目标也可能被其他操作创建。必须再次核对，
-                // 不能把初次失败时的路径状态当成下一次移动的授权。
-                if (System.nanoTime() >= deadline || !unchangedPaths(from, to)) throw previous;
-            }
-            try {
-                moveOnce(from, to, operation);
-                return;
-            } catch (AccessDeniedException denied) {
-                previous = denied;
-            }
-        }
+        FileMoveRetry.run(() -> moveOnce(from, to, operation), () -> unchangedPaths(from, to));
     }
 
     private static boolean unchangedPaths(Path from, Path to) {

@@ -1,5 +1,6 @@
 package imsng.player_to_player.env;
 
+import imsng.player_to_player.util.FileMoveRetry;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ManagedPath;
 import imsng.player_to_player.util.Sha256;
@@ -187,16 +188,17 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
             // 复验可能读取大文件；在真正写意图日志/移动旧目录之前再次确认会话归属。
             requireCurrent(stillCurrent);
             // 意图日志先强制落盘，随后每一步移动都可依据“备份/暂存是否还存在”恢复。
-            writeJournal(journalFile, new Journal(transactionId, "PREPARED", entries));
+            Journal prepared = new Journal(transactionId, "PREPARED", entries);
+            writeJournal(journalFile, prepared, null, stillCurrent);
             try {
                 for (int index = 0; index < directories.size(); index++) {
                     Directory directory = directories.get(index);
                     if (entries.get(index).hadOriginal()) directoryMove.move(directory.target, directory.backup);
                     directoryMove.move(directory.staging, directory.target);
                 }
-                writeJournal(journalFile, new Journal(transactionId, "COMMITTED", entries));
-            } catch (IOException failure) {
-                try { recover(targets); }
+                writeJournal(journalFile, new Journal(transactionId, "COMMITTED", entries), prepared, stillCurrent);
+            } catch (IOException | java.util.concurrent.CancellationException failure) {
+                try { recover(targets, prepared); }
                 catch (IOException rollbackFailure) {
                     // 回滚未完成时保留日志和所有尚在的备份，下次启动可以继续恢复。
                     failure.addSuppressed(new IOException("环境回滚未完成，恢复记录: " + journalFile, rollbackFailure));
@@ -204,7 +206,7 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
                 throw failure;
             }
             // 发布成功后清理失败不反转结果；COMMITTED 日志会让下次同步继续清理。
-            try { recover(targets); }
+            try { recover(targets, prepared); }
             catch (IOException cleanupFailure) { Log.LOGGER.warn("环境已发布，待下次清理事务记录: {}", journalFile, cleanupFailure); }
         }
     }
@@ -242,6 +244,11 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
      * 备份名和暂存名，全部通过后才能改动目录，禁止用被篡改的 JSON 删除任意路径。
      */
     static void recover(Path... suppliedTargets) throws IOException {
+        recover(suppliedTargets, null);
+    }
+
+    /** 本次安装的收尾不能处理别的事务留下的同名日志。独立的启动恢复仍按磁盘状态判断。 */
+    private static void recover(Path[] suppliedTargets, Journal expected) throws IOException {
         synchronized (COMMIT_LOCK) {
             Path[] targets = java.util.Arrays.stream(suppliedTargets)
                     .map(path -> path.toAbsolutePath().normalize()).toArray(Path[]::new);
@@ -258,6 +265,10 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
                     throw new IllegalArgumentException("事务状态或目标数量错误");
                 }
                 UUID.fromString(journal.transactionId());
+                if (expected != null && (!expected.transactionId().equals(journal.transactionId())
+                        || !expected.directories().equals(journal.directories()))) {
+                    throw new IOException("环境事务已变化，保留日志和备份，拒绝跨事务恢复");
+                }
                 for (int index = 0; index < targets.length; index++) {
                     JournalEntry entry = journal.directories().get(index);
                     if (!targets[index].toString().equals(entry.target())
@@ -314,17 +325,38 @@ final class EnvironmentDirectoryTransaction implements AutoCloseable {
     }
 
     /** 使用唯一临时文件并 force，避免跟随预先准备的固定 .tmp 路径。 */
-    private static void writeJournal(Path file, Journal journal) throws IOException {
+    private static void writeJournal(Path file, Journal journal, Journal previous,
+                                     java.util.function.BooleanSupplier stillCurrent) throws IOException {
         Files.createDirectories(file.getParent());
         Path temporary = Files.createTempFile(file.getParent(), ".p2p-env-journal-", ".tmp");
         try {
-            Files.writeString(temporary, JsonUtil.PRETTY.toJson(journal), StandardCharsets.UTF_8);
+            byte[] contents = JsonUtil.PRETTY.toJson(journal).getBytes(StandardCharsets.UTF_8);
+            Files.write(temporary, contents);
             try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) { channel.force(true); }
-            try { Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
-            catch (AtomicMoveNotSupportedException unsupported) { Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING); }
+            FileMoveRetry.run(() -> {
+                try { Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
+                catch (AtomicMoveNotSupportedException unsupported) { Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING); }
+            }, () -> {
+                // 只有移动被拒绝时才额外读盘。PREPARED 必须仍然没有目标，COMMITTED 只能替换
+                // 本次已经刷盘的准备记录。等待期间取消时由调用方恢复旧目录，不发布过期快照。
+                requireCurrent(stillCurrent);
+                validateRoot(file.getParent());
+                return matchesFile(temporary, contents) && (previous == null
+                        ? Files.notExists(file, LinkOption.NOFOLLOW_LINKS)
+                        : matchesFile(file, JsonUtil.PRETTY.toJson(previous).getBytes(StandardCharsets.UTF_8)));
+            });
             try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) { channel.force(true); }
         } finally {
             Files.deleteIfExists(temporary);
+        }
+    }
+
+    /** 日志很小，按本轮已知字节数限量比较。不能跟随被替换的链接或任意读入异常大文件。 */
+    private static boolean matchesFile(Path path, byte[] expected) throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return false;
+        ManagedPath.check(path);
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            return java.util.Arrays.equals(expected, input.readNBytes(expected.length + 1));
         }
     }
 
