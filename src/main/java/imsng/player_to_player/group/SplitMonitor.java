@@ -222,6 +222,8 @@ public final class SplitMonitor {
             return;
         }
         PortalPreloader.pruneCrossings(claims, net.minecraft.Util.getMillis());
+        // 即使采用单组也要回收传送门历史。只停止产生新的距离分离，不跳过已有事务的收尾。
+        if (NodeContext.get().config().singleComputeGroup) return;
         List<List<ServerPlayer>> components = sampleDepartingComponents(server);
         int viewDistance = server.getPlayerList().getViewDistance();
         long now = System.nanoTime() / 1_000_000;

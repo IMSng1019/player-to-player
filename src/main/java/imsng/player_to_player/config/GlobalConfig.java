@@ -83,6 +83,12 @@ public final class GlobalConfig {
     public int chunkClaimRetrySeconds = 10;
 
     /**
+     * 中心服的整合包兼容选项。所有在线玩家共用同一个计算进程，不因相距很远、跨维度或
+     * 新玩家跑分更高而另建组。正常退出和故障接替仍可更换主端，存档权限另行配置。
+     */
+    public boolean singleComputeGroup = false;
+
+    /**
      * 副端进入组世界后，可用物理内存达到该阈值才提前加载一个计算 JVM。
      * 设为 0 或负值关闭预热。这个门槛只影响本机资源消耗，不改变中心的选主判定。
      */

@@ -120,6 +120,12 @@ final class SplitCoordinator {
                 if (!phase.equals("prepare")) {
                     reject(connection, request, "unknown_split", "分离事务不存在，不能推定提交成功"); return;
                 }
+                // 老计算端可能还在按距离发起分离。必须在占用边界和通知玩家断开之前拒绝。
+                // 正常退出、异常接替使用组表的独立交权流程，不经过这里。
+                if (config.singleComputeGroup) {
+                    reject(connection, request, "single_group", "中心已启用单计算组，不按距离分离");
+                    return;
+                }
                 prepare(connection, request, source, id);
                 return;
             }

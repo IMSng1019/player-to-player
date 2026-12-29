@@ -18,6 +18,32 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 旧控制连接的解析已开始但尚未提交时，换服不能被它回填旧成员身份。 */
 class WorkerPermissionsSessionTest {
+    @Test void singleGroupAndCommitPolicyAreBoundToOneConnectionAndCannotLeakAcrossServers() {
+        var local = new imsng.player_to_player.config.GlobalConfig();
+        local.singleComputeGroup = true;
+        local.automaticPrimaryRecovery = false;
+        var ack = new JsonObject();
+        for (String key : List.of("automaticPrimaryRecovery", "prestageMergeCheckpoints", "singleComputeGroup", "durableTickCommits"))
+            ack.addProperty(key, true);
+        var first = connection();
+        var next = connection();
+        var one = new ControlClient("127.0.0.1", 1);
+        var two = new ControlClient("127.0.0.1", 1);
+        try {
+            WorkerProcess.registerForwarders(one, first, WorkerProcess.SessionOptions.negotiate(local, ack));
+            assertEquals(new WorkerProcess.SessionOptions(false, true, true, true), WorkerProcess.optionsFor(first));
+            WorkerProcess.registerForwarders(two, next, WorkerProcess.SessionOptions.negotiate(local, new JsonObject()));
+            WorkerProcess.clearForwarders(first);
+            var defaults = new WorkerProcess.SessionOptions(false, false, false, false);
+            assertEquals(defaults, WorkerProcess.optionsFor(first));
+            assertEquals(defaults, WorkerProcess.optionsFor(next), "未声明单组的中心必须沿用默认多组");
+        } finally {
+            WorkerProcess.clearForwarders(next);
+            one.close();
+            two.close();
+        }
+    }
+
     @Test void oldPermissionPushCannotCommitAfterNewControlSessionReset() throws Exception {
         ControlClient oldClient = new ControlClient("127.0.0.1", 1);
         ControlClient newClient = new ControlClient("127.0.0.1", 1);

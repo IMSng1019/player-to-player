@@ -179,6 +179,97 @@ class OwnershipMergeTest {
         assertEquals(1, coordinator.contactStats().presyncStarts());
     }
 
+    private RoleAssignHandler singleGroupRoles(PlayerTable roster, java.util.function.Predicate<UUID> exiting) {
+        registry.releaseAll(source.id);
+        registry.releaseAll(target.id);
+        groups.removeClient(source.id);
+        groups.removeClient(target.id);
+        roster.declare(source.id, "Source");
+        roster.declare(target.id, "Target");
+        var config = imsng.player_to_player.util.JsonUtil.GSON.fromJson(
+                "{\"singleComputeGroup\":true}", GlobalConfig.class);
+        return new RoleAssignHandler(null, config, registry, groups, election,
+                null, null, roster, new PermissionRelay(null, groups), exiting);
+    }
+
+    private void worldReady(Peer host) {
+        var ready = new JsonObject();
+        ready.addProperty("groupId", host.id.toString());
+        handlers.get(MessageType.GROUP_WORLD_READY).handle(host, ControlMessage.of(MessageType.GROUP_WORLD_READY, ready));
+    }
+
+    @Test
+    void singleGroupColdJoinWaitsAcrossDimensionsAndNeverStealsAHealthyHost() {
+        var roster = new PlayerTable();
+        var roles = singleGroupRoles(roster, ignored -> false);
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        var distant = new ChunkKey("minecraft:overworld", 2048, 2048);
+        election.report(target.id, new ComputeScore("strong", 5000, 0, "fast", 4L << 30, 8L << 30));
+        election.report(source.id, new ComputeScore("current", 500, 0, "slow", 2L << 30, 8L << 30));
+        roles.assignRole(source, request, source.id, key);
+        var grant = groups.primaryAuthority(source.id);
+        assertTrue(registry.tryClaim(key, source.id).granted());
+        worldReady(new Peer(source.id)); // 同 UUID 的旧连接不能代替正在加载的房主。
+        roles.assignRole(target, request, target.id, distant);
+        assertNull(groups.groupOf(target.id), "启动窗口内不能另建计算组或发布尚未开放的游戏端口");
+        assertEquals("primary_starting", target.message(MessageType.ERROR).get("code").getAsString());
+        worldReady(source);
+        roles.assignRole(target, request, target.id, distant);
+        assertEquals("secondary", target.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertEquals(source.id, groups.groupOf(target.id));
+        assertNull(registry.ownerOf(distant));
+        var uploads = groups.playerUploads(source.id, target.id);
+        roles.assignRole(target, request, target.id, key);
+        assertTrue(grant.getAsBoolean());
+        assertSame(uploads, groups.playerUploads(source.id, target.id), "重试不能重置已接收的玩家序号");
+        assertEquals(Map.of(source.id, source.id), groups.primariesSnapshot());
+    }
+
+    @Test
+    void singleGroupWaitsForRetirementAndANewTenureRequiresAnotherReady() {
+        var exiting = new HashSet<UUID>();
+        var roles = singleGroupRoles(new PlayerTable(), exiting::contains);
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        var distant = new ChunkKey("minecraft:overworld", 2048, 2048);
+        roles.assignRole(source, request, source.id, key);
+        worldReady(source);
+        source.responsive = false;
+        roles.assignRole(target, request, target.id, distant);
+        assertNull(groups.groupOf(target.id), "半开连接仍占用唯一写者名额");
+        assertEquals("primary_unresponsive", target.message(MessageType.ERROR).get("code").getAsString());
+        source.responsive = true;
+        exiting.add(source.id);
+        roles.assignRole(target, request, target.id, distant);
+        assertNull(groups.groupOf(target.id));
+        assertEquals("primary_starting", target.message(MessageType.ERROR).get("code").getAsString());
+        groups.removeClient(source.id);
+        exiting.clear();
+        roles.assignRole(source, request, source.id, key);
+        roles.assignRole(target, request, target.id, distant);
+        assertNull(groups.groupOf(target.id), "同一连接重建组不能沿用上轮就绪标记");
+        groups.removeClient(source.id);
+        roles.assignRole(target, request, target.id, distant);
+        assertEquals("primary", target.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertEquals(Map.of(target.id, target.id), groups.primariesSnapshot());
+    }
+
+    @Test
+    void repeatedSecondaryRoleRequestKeepsPlayerUploadOrderEvenAfterMovingAway() {
+        registry.releaseAll(source.id);
+        groups.removeClient(source.id);
+        var roster = new PlayerTable();
+        roster.declare(source.id, "Source");
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, roster, new PermissionRelay(null, groups));
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        roles.assignRole(source, request, source.id, blocker);
+        var uploads = groups.playerUploads(target.id, source.id);
+        assertNotNull(uploads);
+        roles.assignRole(source, request, source.id, new ChunkKey("minecraft:overworld", 100, 20));
+        assertEquals("secondary", source.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertSame(uploads, groups.playerUploads(target.id, source.id));
+    }
+
     @Test
     void nearbySimultaneousColdJoinsWaitUntilTheFirstOwnerHasARealLocation() {
         registry.releaseAll(source.id);

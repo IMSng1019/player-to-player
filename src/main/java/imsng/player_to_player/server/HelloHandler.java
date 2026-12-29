@@ -220,6 +220,7 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("liveCompute", true);
         ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
         ack.addProperty("durableTickCommits", config.durableTickCommits);
+        ack.addProperty("singleComputeGroup", config.singleComputeGroup);
         ack.addProperty("prestageMergeCheckpoints", config.prestageMergeCheckpoints);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
         if (requirePlay) {

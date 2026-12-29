@@ -994,8 +994,9 @@ public final class MergeCoordinator {
     private void handleGroupWorldReady(ControlConnection conn, ControlMessage msg) {
         UUID reporter = conn.peerId();
         if (reporter == null || HelloHandler.connectionOf(reporter) != conn
-                || !reporter.equals(groups.primaryOf(reporter))) {
-            return; // 未握手连接：忽略（推送语义无应答）
+                || !reporter.toString().equals(JsonUtil.getString(msg.json(), "groupId", ""))
+                || !groups.markWorldReady(conn)) {
+            return; // 只有本次主端的游戏隧道可以解除初次加入和交接重定向的等待。
         }
         // 口径：groupId == 主客户端 clientId，就绪方即组 id
         flushRedirects(reporter, "世界就绪");

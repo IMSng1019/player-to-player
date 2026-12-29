@@ -43,10 +43,28 @@ public final class WorkerProcess {
     private static volatile Consumer<ExitBundle> exitBundleListener;
     private static volatile java.util.function.BiConsumer<ControlConnection, String> metadataRestartListener;
     private static volatile JsonObject permissions;
-    private static volatile ControlConnection registeredRemote;
-    private static volatile ControlConnection recoveryRemote;
-    private static volatile ControlConnection earlyCheckpointRemote;
-    private static volatile ControlConnection durableTickRemote;
+    /** 把本次 HELLO 收到的服务端策略与控制连接一起发布。换服时不能混用前后两次协商结果。 */
+    public record SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks,
+                                 boolean singleComputeGroup) {
+        private static final SessionOptions DEFAULT = new SessionOptions(false, false, false, false);
+
+        public static SessionOptions negotiate(imsng.player_to_player.config.GlobalConfig local, JsonObject ack) {
+            return new SessionOptions(
+                    local.automaticPrimaryRecovery && JsonUtil.getBoolean(ack, "automaticPrimaryRecovery", false),
+                    local.prestageMergeCheckpoints && JsonUtil.getBoolean(ack, "prestageMergeCheckpoints", false),
+                    JsonUtil.getBoolean(ack, "durableTickCommits", false),
+                    JsonUtil.getBoolean(ack, "singleComputeGroup", false));
+        }
+    }
+
+    private record Registration(ControlConnection remote, SessionOptions options) { }
+    private static final Registration EMPTY = new Registration(null, SessionOptions.DEFAULT);
+    private static volatile Registration registration = EMPTY;
+
+    static SessionOptions optionsFor(ControlConnection remote) {
+        var active = registration;
+        return active.remote() == remote ? active.options() : SessionOptions.DEFAULT;
+    }
     private static volatile StandbyMirror standby;
     private static volatile java.util.function.Function<Path, CompletableFuture<Void>> stoppedFlush =
             path -> CompletableFuture.completedFuture(null);
@@ -123,13 +141,14 @@ public final class WorkerProcess {
 
     public static void registerForwarders(ControlClient client, ControlConnection remote, boolean recover,
                                           boolean earlyCheckpoints, boolean durableTicks) {
+        registerForwarders(client, remote, new SessionOptions(recover, earlyCheckpoints, durableTicks, false));
+    }
+
+    public static void registerForwarders(ControlClient client, ControlConnection remote, SessionOptions options) {
         synchronized (MEMBER_LOCK) {
-            registeredRemote = remote;
-            recoveryRemote = recover ? remote : null;
-            earlyCheckpointRemote = earlyCheckpoints ? remote : null;
-            durableTickRemote = durableTicks ? remote : null;
+            registration = new Registration(remote, options);
             if (standby != null) standby.close();
-            standby = recover ? createMirror(remote) : null;
+            standby = options.recover() ? createMirror(remote) : null;
             permissions = null;
             members = Map.of();
             PlayerDirectory.SESSION.reset();
@@ -144,12 +163,12 @@ public final class WorkerProcess {
                 });
         });
         for (MessageType type : PUSH_TYPES) client.on(type, (connection, message) -> {
-            if (registeredRemote != remote) return;
+            if (registration.remote() != remote) return;
             if (type == MessageType.PERMISSION_RELAY && !cachePermissions(remote, message.json())) return;
             if (type == MessageType.CHAT_RELAY && JsonUtil.getBoolean(message.json(), "directChat", false)) {
                 // 直达本玩家的公聊不能再转给子服。与控制会话切换共用锁，防旧世界迟到的消息串服。
                 synchronized (MEMBER_LOCK) {
-                    if (registeredRemote == remote && !message.json().has("privateTo")) {
+                    if (registration.remote() == remote && !message.json().has("privateTo")) {
                         SessionMessages.SESSION.chat(message.json());
                     }
                 }
@@ -168,11 +187,8 @@ public final class WorkerProcess {
         if (remote == null) return;
         cancelPrewarm(remote);
         synchronized (MEMBER_LOCK) {
-            if (registeredRemote != remote) return;
-            registeredRemote = null;
-            recoveryRemote = null;
-            earlyCheckpointRemote = null;
-            durableTickRemote = null;
+            if (registration.remote() != remote) return;
+            registration = EMPTY;
             if (standby != null) standby.close();
             standby = null;
             permissions = null;
@@ -192,19 +208,19 @@ public final class WorkerProcess {
                     // 两端都复查中心下发的本组名单。退组、撤销当前进程或换服会使在途流失效。
                     var permission = permissions;
                     UUID group = context.groupId();
-                    if (remote != registeredRemote || !remote.isOpen() || group == null || permission == null
+                    if (remote != registration.remote() || !remote.isOpen() || group == null || permission == null
                             || !group.toString().equals(JsonUtil.getString(permission, "groupId", ""))
                             || !members.containsKey(peer)) return false;
                     if (group.equals(context.clientId())) {
                         return config.standbyUploadKiBPerSecond > 0 && isManagedWorld() && connection() == remote;
                     }
                     return group.equals(peer) && config.standbyCacheMiB > 0;
-                }, durableTickRemote == remote ? () -> shadowFor(remote) : null);
+                }, optionsFor(remote).durableTicks() ? () -> shadowFor(remote) : null);
     }
 
     public static StandbyMirror standby(ControlConnection connection) {
         synchronized (MEMBER_LOCK) {
-            return connection != null && registeredRemote == connection ? standby : null;
+            return connection != null && registration.remote() == connection ? standby : null;
         }
     }
 
@@ -218,7 +234,7 @@ public final class WorkerProcess {
         synchronized (MEMBER_LOCK) {
             // 解析期间可能已经换服/断线，提交必须与注册及清理共用同一把锁再核对一次。
             // expectedRemote=null 仅供本机显式更新入口，不用于远端消息分发。
-            if (expectedRemote != null && registeredRemote != expectedRemote) return false;
+            if (expectedRemote != null && registration.remote() != expectedRemote) return false;
             permissions = json.deepCopy();
             members = Map.copyOf(next);
             PlayerDirectory.SESSION.update(json);
@@ -295,7 +311,8 @@ public final class WorkerProcess {
         var key = new WorkerWarmup.Key(folder, environment, worldPath, savesRoot, saveName,
                 NodeContext.get().clientId(), runtimeHash, manifest.globalHash(), properties);
         parked = new WorkerWarmup(key, remote);
-        long replicaBytes = durableTickRemote == remote && recoveryRemote == remote
+        var options = optionsFor(remote);
+        long replicaBytes = options.durableTicks() && options.recover()
                 ? NodeContext.get().config().standbyCacheMiB * 1024L * 1024L : 0;
         parked.begin(manifest, cooling, replicaBytes);
     }
@@ -465,9 +482,11 @@ public final class WorkerProcess {
             spec.addProperty("playerName", NodeContext.get().playerName()); spec.addProperty("groupId", group.toString());
             spec.addProperty("worldIdentity", identity); spec.addProperty("claimRetrySeconds", NodeContext.get().config().chunkClaimRetrySeconds);
             spec.addProperty("commandRoutingSupported", true);
-            spec.addProperty("automaticPrimaryRecovery", recoveryRemote == remote);
-            spec.addProperty("prestageMergeCheckpoints", earlyCheckpointRemote == remote);
-            spec.addProperty("durableTickCommits", durableTickRemote == remote);
+            var options = optionsFor(remote);
+            spec.addProperty("automaticPrimaryRecovery", options.recover());
+            spec.addProperty("prestageMergeCheckpoints", options.earlyCheckpoints());
+            spec.addProperty("durableTickCommits", options.durableTicks());
+            spec.addProperty("singleComputeGroup", options.singleComputeGroup());
             spec.addProperty("runtimeHash", runtimeHash);
             if (refreshed != null && refreshed.documentSession() != null)
                 spec.addProperty("worldDocuments", refreshed.documentSession().toString());

@@ -87,6 +87,7 @@ public final class WorkerBootstrap {
             context.config().automaticPrimaryRecovery = JsonUtil.getBoolean(spec, "automaticPrimaryRecovery", false);
             context.config().prestageMergeCheckpoints = JsonUtil.getBoolean(spec, "prestageMergeCheckpoints", false);
             context.config().durableTickCommits = JsonUtil.getBoolean(spec, "durableTickCommits", false);
+            context.config().singleComputeGroup = JsonUtil.getBoolean(spec, "singleComputeGroup", false);
             if (!context.config().durableTickCommits || !context.config().automaticPrimaryRecovery) shadow = null;
             if (shadow != null) {
                 org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(

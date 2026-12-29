@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
     private enum Scene {
-        NORMAL, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
+        NORMAL, SINGLE_GROUP, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
         MATERIAL_CONTROL, MATERIAL_SOURCE, MATERIAL_TARGET, MATERIAL_COLD, END_HOT, END_COLD, END_REOPEN;
 
         boolean redstone() {
@@ -80,6 +80,11 @@ class SplitMonitorProcessSmokeTest {
     @Test
     void distantMembersReachSplitPreparationInARealWorker() throws Exception {
         runProbe(false, false);
+    }
+
+    @Test
+    void singleGroupKeepsDistantPlayersTogetherInARealWorker() throws Exception {
+        runProbe(false, false, new Scenario(2, 2, 0, 0, 400, 0, false, 45, false, Scene.SINGLE_GROUP));
     }
 
     @Test
@@ -388,6 +393,11 @@ class SplitMonitorProcessSmokeTest {
         try {
             // 与实际渲染父进程走同一条预热/采样配置通路。测试不连接任何外部服务器。
             if (checkRecovery) WorkerProcess.registerForwarders(hooks, remote, true);
+            if (scenario.scene() == Scene.SINGLE_GROUP) {
+                var hello = new JsonObject();
+                hello.addProperty("singleComputeGroup", true);
+                WorkerProcess.registerForwarders(hooks, remote, WorkerProcess.SessionOptions.negotiate(context.config(), hello));
+            }
             WorkerProcess.start(folder, environment, "world", folder.resolve("data"), "world", metadata.worldId(),
                     context.groupId(), remote, Map.of("eula", "true", "view-distance", Integer.toString(scenario.viewDistance()),
                             "simulation-distance", Integer.toString(scenario.simulationDistance())),
@@ -420,6 +430,30 @@ class SplitMonitorProcessSmokeTest {
                 if (scenario.scene() == Scene.REDSTONE_LIVE) assertTrue(boundaryClaimHeld.get(), "没有施加邻列延时");
                 if (warmDeparture) verifyLastPlayerExit(context.clientId(), scenario.scene() == Scene.REDSTONE_LIVE);
                 return;
+            }
+            if (scenario.scene() == Scene.SINGLE_GROUP) {
+                // 等待实际经过距离阈值且主线程持续运行。进程卡死或只有一个玩家不能算作没有分离。
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(scenario.observationSeconds());
+                while (WorkerProcess.isRunning() && System.nanoTime() < deadline) {
+                    assertFalse(prepared.isDone(), "单组计算服不应发出分离申请");
+                    var path = latestDiagnostics(WorkerProcess.currentDirectory());
+                    if (path != null) {
+                        var live = JsonUtil.parseObject(Files.readString(path));
+                        if (live.get("elapsedMs").getAsLong() >= 15000 && live.get("elapsedTicks").getAsInt() >= 260) {
+                            var rows = live.getAsJsonArray("players");
+                            assertEquals(2, rows.size());
+                            int gap = rows.get(0).getAsJsonObject().get("chunkX").getAsInt()
+                                    - rows.get(1).getAsJsonObject().get("chunkX").getAsInt();
+                            assertTrue(Math.abs(gap) >= 390);
+                            assertFalse(live.get("frozen").getAsBoolean());
+                            assertTrue(live.get("singleGroup").getAsBoolean());
+                            Files.writeString(root.resolve("single-group.json"), live.toString());
+                            return;
+                        }
+                    }
+                    Thread.sleep(100);
+                }
+                fail("单组计算服未持续观测到两位远距玩家，见 " + folder);
             }
             if (scenario.scene() == Scene.RESPAWN) {
                 Path report = WorkerProcess.currentDirectory().resolve("respawn-ok");
@@ -911,7 +945,7 @@ class SplitMonitorProcessSmokeTest {
                     private long created;
                     private long lastDiagnostics;
                     private com.google.gson.JsonObject coverageBeforeTick;
-                    private int previousClaims = -1, stableClaimTicks;
+                    private int previousClaims = -1, stableClaimTicks, createdTick;
                     private net.minecraft.server.level.ServerPlayer host;
                     private net.minecraft.server.level.ServerPlayer departing;
                     private final java.util.List<net.minecraft.server.level.ServerPlayer> probePlayers = new java.util.ArrayList<>();
@@ -1113,6 +1147,7 @@ class SplitMonitorProcessSmokeTest {
                                 permissions.add("members", members);
                                 imsng.player_to_player.group.LocalPermissions.updateFromJson(permissions);
                                 created = System.currentTimeMillis();
+                                createdTick = server.getTickCount();
                                 System.out.println("SPLIT_PROBE_READY players=" + server.getPlayerList().getPlayers().size());
                             } catch (Exception error) { throw new IllegalStateException(error); }
                         });
@@ -1259,6 +1294,9 @@ class SplitMonitorProcessSmokeTest {
                         try {
                             var output = new com.google.gson.JsonObject();
                             output.addProperty("moved", moved);
+                            output.addProperty("elapsedMs", System.currentTimeMillis() - created);
+                            output.addProperty("elapsedTicks", server.getTickCount() - createdTick);
+                            output.addProperty("singleGroup", imsng.player_to_player.core.NodeContext.get().config().singleComputeGroup);
                             output.addProperty("frozen", imsng.player_to_player.group.GroupRuntime.isTickFrozen());
                             output.addProperty("serverView", server.getPlayerList().getViewDistance());
                             output.add("ordinaryFullCoverage", ordinaryFullCoverage(server));

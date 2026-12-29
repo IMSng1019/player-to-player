@@ -22,6 +22,7 @@ class SplitCoordinatorTest {
     private final List<Set<UUID>> followers = new ArrayList<>();
     private boolean failPermissionPush;
     private int permissionPushAttempts;
+    private final GlobalConfig config = new GlobalConfig();
     private final SplitCoordinator coordinator;
     private final ChunkKey chunk = new ChunkKey("minecraft:overworld", 0, 0);
 
@@ -30,7 +31,7 @@ class SplitCoordinatorTest {
         groups.addSecondary(source, member);
         groups.addSecondary(source, follower);
         for (UUID id : List.of(source, member, follower)) connections.put(id, new FakeConnection(id));
-        coordinator = new SplitCoordinator(new GlobalConfig(), registry, groups, new ComputeTable(),
+        coordinator = new SplitCoordinator(config, registry, groups, new ComputeTable(),
                 players, connections::get, id -> {
                     permissionPushAttempts++;
                     if (failPermissionPush) throw new IllegalStateException("模拟权限通知发送失败");
@@ -47,6 +48,17 @@ class SplitCoordinatorTest {
         JsonArray regions = new JsonArray(); regions.add(new SplitRegion(chunk.dimension(), -2, 2, -2, 2).toJson());
         json.add("regions", regions);
         coordinator.handle(connections.get(source), ControlMessage.of(MessageType.SPLIT_REQUEST, json));
+    }
+
+    @Test void singleGroupRejectsOldWorkersBeforeFreezingPlayersOrReservingChunks() {
+        config.singleComputeGroup = true;
+        registry.tryClaim(chunk, source);
+        send("prepare");
+        assertEquals(MessageType.ERROR, connections.get(source).last().type());
+        assertEquals("single_group", connections.get(source).last().json().get("code").getAsString());
+        assertTrue(connections.get(member).messages.isEmpty());
+        assertFalse(coordinator.involvesGroup(source));
+        assertTrue(registry.tryClaim(new ChunkKey(chunk.dimension(), 1, 0), source).granted());
     }
 
     @Test void preparationPausesEveryDepartingMemberWithoutChangingOwnerOrGroups() {

@@ -40,7 +40,7 @@ public final class GroupTable {
     // 同一个 UUID 经并组、再分离后可以重新成为同名组的主端，甚至沿用原 TCP 连接。
     // 以“这一次成员归属”持有上行顺序表。成员离组即撤销写权，旧 IO 任务只持有旧对象，
     // 不能把旧序号带进新任期。未换组的接管方及其成员则必须保持原序号。
-    private record Membership(UUID group, PlayerUploadOrder uploads) { }
+    private record Membership(UUID group, PlayerUploadOrder uploads, ControlConnection readyHost) { }
     private final java.util.function.LongSupplier durableEpoch;
 
     public GroupTable() { this(() -> 0); }
@@ -48,7 +48,7 @@ public final class GroupTable {
     GroupTable(java.util.function.LongSupplier durableEpoch) { this.durableEpoch = durableEpoch; }
 
     private Membership newMembership(UUID group) {
-        return new Membership(group, new PlayerUploadOrder(durableEpoch.getAsLong()));
+        return new Membership(group, new PlayerUploadOrder(durableEpoch.getAsLong()), null);
     }
     private final Map<UUID, Membership> memberToGroup = new ConcurrentHashMap<>();
 
@@ -245,6 +245,28 @@ public final class GroupTable {
             Membership member = memberToGroup.get(player);
             if (member == null || !primary.equals(primaryOf(member.group()))) return null;
             return member.uploads();
+        }
+    }
+
+    /**
+     * 游戏隧道开放与区块获权是两件事。就绪只属于本次入组和本条控制连接。
+     * 新主接任、同 UUID 重建组或重新登录都会失效，重发就绪通知不能重置玩家上传序号。
+     */
+    boolean markWorldReady(ControlConnection host) {
+        synchronized (lock) {
+            UUID primary = host.peerId();
+            if (primary == null || !primary.equals(primaryOf(primary))) return false;
+            var membership = memberToGroup.get(primary);
+            if (membership == null || !primary.equals(membership.group())) return false;
+            memberToGroup.put(primary, new Membership(primary, membership.uploads(), host));
+            return true;
+        }
+    }
+
+    boolean worldReady(UUID primary, ControlConnection host) {
+        synchronized (lock) {
+            var member = memberToGroup.get(primary);
+            return host != null && member != null && member.readyHost() == host;
         }
     }
 

@@ -664,11 +664,9 @@ public final class WorldSession {
             // 世界逻辑消息由实际运行独立服务端的 worker 消费，渲染进程仅持有中心会话。
             synchronized (SESSION_LOCK) {
                 if (myGeneration != generation || !isCurrentConnection(conn)) return;
-                automaticRecovery = ctx.config().automaticPrimaryRecovery
-                        && JsonUtil.getBoolean(ackJson, "automaticPrimaryRecovery", false);
-                WorkerProcess.registerForwarders(cc, conn, automaticRecovery, ctx.config().prestageMergeCheckpoints
-                        && JsonUtil.getBoolean(ackJson, "prestageMergeCheckpoints", false),
-                        JsonUtil.getBoolean(ackJson, "durableTickCommits", false));
+                var options = WorkerProcess.SessionOptions.negotiate(ctx.config(), ackJson);
+                automaticRecovery = options.recover();
+                WorkerProcess.registerForwarders(cc, conn, options);
             }
             // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
             // 只处理正式会话；退出专用连接的重连由退出事务自己负责。

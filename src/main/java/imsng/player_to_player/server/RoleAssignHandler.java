@@ -193,24 +193,38 @@ public final class RoleAssignHandler implements MessageHandler {
     /** 角色决策主流程（io线程，环境版本与组表共用准入事务；磁盘读取已在锁外完成）。 */
     void assignRole(ControlConnection conn, ControlMessage msg, UUID peer, ChunkKey target) {
 
-        // ---- 2. 查目标区块 + 四邻的占用组（规范：检查该区块以及周围四个区块）----
-        UUID owningGroup = findOwningGroup(target, peer);
+        // 此处已经持有准入事务的组表锁。单组模式必须先看组表，首个主端可能尚未申请任何区块。
+        // 冷启动、半开连接、退出交接都占用名额，绝不能把“暂时无法接待”解释为空世界。
+        UUID memberOf = groups.groupOf(peer);
+        boolean repeatSecondary = memberOf != null && !peer.equals(memberOf);
+        UUID owningGroup;
+        if (config.singleComputeGroup) {
+            var primaries = groups.primariesSnapshot();
+            if (primaries.size() > 1) {
+                conn.send(error(msg, "assign_failed", "单组模式下检测到多个主端，停止新增成员"));
+                return;
+            }
+            owningGroup = primaries.isEmpty() ? null : primaries.keySet().iterator().next();
+        } else {
+            owningGroup = repeatSecondary ? memberOf : findOwningGroup(target, peer);
+        }
 
         JsonObject out = new JsonObject();
         // ROLE 应答可能迟于连接重试，玩家的磁盘坐标也可能比组内实际坐标旧。角色已发布且
         // 组表仍确认是现任主端时，只重发当前分配。重建同名组会摘掉所有副端，令在途申请
         // 的组授权失效；改投其他主端还会留下无人负责的旧占用。换主必须走正式交接。
         var current = players.get(peer);
-        if (current != null && peer.equals(current.groupId()) && peer.equals(groups.primaryOf(peer))) {
+        if ((config.singleComputeGroup || current != null && peer.equals(current.groupId()))
+                && peer.equals(groups.primaryOf(peer))) {
             if (registry.isExitFrozen(peer) || groupExiting.test(peer)) {
                 conn.send(error(msg, "group_exiting", "当前组正在退出，请等待交接完成"));
                 return;
             }
-            if (owningGroup != null) out.addProperty("joinContact", target.asString());
+            if (owningGroup != null && !peer.equals(owningGroup)) out.addProperty("joinContact", target.asString());
             sendPrimaryRole(conn, msg, peer, target, out);
             return;
         }
-        if (owningGroup == null && nearLaunch(peer, target)) {
+        if (!config.singleComputeGroup && owningGroup == null && nearLaunch(peer, target)) {
             conn.send(error(msg, "primary_starting", "附近计算组正在首次加载，稍后重新核对落点"));
             return;
         }
@@ -219,13 +233,21 @@ public final class RoleAssignHandler implements MessageHandler {
             UUID primary = groups.primaryOf(owningGroup);
             // TCP 半开时仍须保留现任的独占权。不能安排副端连入，也不能把存疑占用当空地。
             ControlConnection host = primary == null ? null : HelloHandler.connectionOf(primary);
-            if (host == null || !host.isResponsive()) {
+            if (registry.isExitFrozen(owningGroup) || groupExiting.test(owningGroup)) {
+                conn.send(error(msg, "primary_starting", "当前组正在交接，稍后重试"));
+                return;
+            }
+            if (host == null || !host.isOpen() || !host.isResponsive()) {
                 conn.send(error(msg, "primary_unresponsive", "目标主客户端暂未响应，正在核实连接"));
                 return;
             }
-            if (!joinerIsStronger(peer, primary)) {
-                // 加入者不更强（或算力未知）→ 副客户端加入该组（Phase 2 路径）
-                if (groups.addSecondary(owningGroup, peer)) {
+            if (config.singleComputeGroup && !groups.worldReady(primary, host)) {
+                conn.send(error(msg, "primary_starting", "正在等待本任主客户端开放游戏连接"));
+                return;
+            }
+            if (repeatSecondary || config.singleComputeGroup || !joinerIsStronger(peer, primary)) {
+                // 成员已有本任上传序号时只重发角色。不能根据可能过期的磁盘落点擅自分离。
+                if (repeatSecondary || groups.addSecondary(owningGroup, peer)) {
                     out.addProperty("role", "secondary");
                     out.addProperty("groupId", owningGroup.toString());
                     out.addProperty("primaryClientId", primary.toString());
@@ -237,9 +259,8 @@ public final class RoleAssignHandler implements MessageHandler {
                             peer, owningGroup, primary, target.asString());
                     return;
                 }
-                // 组表与注册表短暂不一致（主客户端刚掉线等）：落到建组路径
-                LOGGER.warn("区块 {} 的占用组 {} 已不在线，改走主客户端指派",
-                        target.asString(), owningGroup);
+                conn.send(error(msg, "primary_starting", "目标组刚刚变更，稍后重新核对归属"));
+                return;
             } else {
                 // 玩家首次 tick 可能先同步读取脚下区块，等到原版登录后再申请会令
                 // 计算线程卡在尚未完成的合并上。仅提示落点，不授予任何区块读写权。
@@ -263,7 +284,7 @@ public final class RoleAssignHandler implements MessageHandler {
                     config.minFreeMemoryBytes / (1024 * 1024));
         }
         groups.createGroup(peer);
-        if (owningGroup == null)
+        if (!config.singleComputeGroup && owningGroup == null)
             starting.put(peer, new Starting(conn, target, groups.primaryAuthority(peer), System.nanoTime()));
         sendPrimaryRole(conn, msg, peer, target, out);
     }
