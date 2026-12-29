@@ -304,6 +304,8 @@ player-to-player/
 .\gradlew.bat test --rerun build -Pp2pSmokeJavaVersion=17 -Pp2pWorkerSmoke -Pp2pRestartSmoke -Pp2pMetadataSmoke
 ```
 
+用 `-Pp2pControlPeers=256` 可把回环并发测试从默认的 24 条控制连接提高到 256 条，支持 2 至 256 的偶数。持续压测可同时指定 `-Pp2pSoakSeconds` 和 `-Pp2pSoakGroups`，选择 2 至 64 个组。这些参数只影响测试。具体命令和实测结果见[并发、断线和区块边界验证](docs/verification/2026-12-29-edge-concurrency.md)。
+
 Linux/macOS 将 `.\gradlew.bat` 替换为 `./gradlew`。检查结果见 `build/reports/tests/test/index.html`。
 
 模组 JAR 位于 `build/libs/`。可选任务 `testKit` 会把本次重映射 JAR、许可证、[异地联测步骤](docs/FIELD_TEST.md)、关联记录及校验清单放进 `build/distributions/` 下的 ZIP。重新构建后请查看包内 `README.txt`，确认校验值是否与本次发行说明相同。

@@ -76,7 +76,8 @@ public final class TickNetworkSoakTest {
         if (args.length != 2) throw new IllegalArgumentException("传入新建的结果目录和秒数");
         int seconds = Integer.parseInt(args[1]);
         if (seconds < 1 || seconds > 86400) throw new IllegalArgumentException("时长超出范围");
-        new TickNetworkSoakTest().exercise(Files.createDirectory(Path.of(args[0])), 4, seconds * HZ, true);
+        int groups = NetworkSoakTest.soakGroups(4);
+        new TickNetworkSoakTest().exercise(Files.createDirectory(Path.of(args[0])), groups, seconds * HZ, true);
     }
 
     private void exercise(Path root, int groupCount, int ticks, boolean paced) throws Exception {
@@ -85,18 +86,7 @@ public final class TickNetworkSoakTest {
         claims = new ChunkRegistry(new imsng.player_to_player.registry.JsonRegistryStore(root.resolve("registry")), null);
         try (var journal = new DurableChunkJournal(wal)) {
             if (paced) journal.startMaintenance(8L << 20);
-            var config = new GlobalConfig();
-            config.durableTickCommits = true;
-            server.on(MessageType.HELLO, new HelloHandler(config, new ComputeTable(),
-                    new EnvironmentSnapshotManager(root.resolve("source"), root.resolve("env"), List.of(), 10),
-                    "strict", players, null));
-            var data = ChunkDataHandlers.register(server, null, claims, journal);
-            var storage = new MergeCheckpointStore(journal, directory, data);
-            // 本测试不创建退出事务，用正式 HELLO 会话校验；实际退出互斥另由退出用例验证。
-            var receiver = new TickHandlers(server, true,
-                    owner -> new TickCommitter(owner, claims, groups, players, journal, storage, data),
-                    HelloHandler::withCurrentSession);
-            server.onDisconnect(receiver::disconnected);
+            registerReceiver(root, journal);
             try {
                 server.start();
                 for (int i = 0; i < groupCount; ++i) writers.add(connect(i));
@@ -124,6 +114,93 @@ public final class TickNetworkSoakTest {
             for (var writer : writers) checkRestored(directory, restored, writer);
             record(root, restored, true);
         }
+    }
+
+    private void registerReceiver(Path root, DurableChunkJournal journal) {
+        var config = new GlobalConfig();
+        config.durableTickCommits = true;
+        server.on(MessageType.HELLO, new HelloHandler(config, new ComputeTable(),
+                new EnvironmentSnapshotManager(root.resolve("source"), root.resolve("env"), List.of(), 10),
+                "strict", players, null));
+        var data = ChunkDataHandlers.register(server, null, claims, journal);
+        var storage = new MergeCheckpointStore(journal, root.resolve("players"), data);
+        // 本测试不创建退出事务，用正式 HELLO 会话校验；实际退出互斥另由退出用例验证。
+        var receiver = new TickHandlers(server, true,
+                owner -> new TickCommitter(owner, claims, groups, players, journal, storage, data),
+                HelloHandler::withCurrentSession);
+        server.onDisconnect(receiver::disconnected);
+    }
+
+    @Test
+    void abandonedFragmentsReleaseQuotaBeforeOtherWritersCommit(@TempDir Path root) throws Exception {
+        SharedConstants.tryDetectVersion();
+        claims = new ChunkRegistry(null, null);
+        try (var journal = new DurableChunkJournal(root.resolve("wal"))) {
+            registerReceiver(root, journal);
+            var closed = new java.util.concurrent.CountDownLatch(4);
+            server.onDisconnect(ignored -> closed.countDown());
+            server.start();
+            try {
+                // 四份 64 MiB 的未完成帧占满声明字节预算。只发送首片，不构造整份大对象。
+                var parts = new ArrayList<CompletableFuture<ControlMessage>>();
+                for (int i = 0; i < 4; i++) {
+                    var owner = UUID.randomUUID();
+                    groups.createGroup(owner);
+                    parts.add(login(owner).request(firstFragment(1)));
+                }
+                for (var part : parts) assertTrue(part.get(5, TimeUnit.SECONDS).json().get("accepted").getAsBoolean());
+                var writer = connect(0);
+                assertFalse(writer.connection().request(firstFragment(1)).get(5, TimeUnit.SECONDS)
+                        .json().get("accepted").getAsBoolean(), "未断开前仍应限制并发重组总量");
+                clients.subList(0, 4).forEach(ControlClient::close);
+                assertTrue(closed.await(5, TimeUnit.SECONDS));
+                // 不能靠五分钟过期恢复。新主必须立即能提交完整基线和相同事务的重试。
+                writers.add(writer);
+                runRound(journal, 1);
+                assertEquals(1, journal.durableEpoch());
+            } finally {
+                clients.forEach(ControlClient::close);
+                server.stop();
+                HelloHandler.clearAll();
+            }
+        }
+    }
+
+    @Test
+    void sameConnectionCanRetireIncompleteFrameOrWorkerWithoutExhaustingQuota(@TempDir Path root) throws Exception {
+        claims = new ChunkRegistry(null, null);
+        try (var journal = new DurableChunkJournal(root.resolve("wal"))) {
+            registerReceiver(root, journal);
+            server.start();
+            try {
+                var owner = UUID.randomUUID();
+                groups.createGroup(owner);
+                var link = login(owner);
+                for (int generation = 1; generation <= 6; generation++) {
+                    for (int i = 0; i < 6; i++) {
+                        var result = link.request(firstFragment(generation)).get(5, TimeUnit.SECONDS);
+                        assertTrue(result.json().get("accepted").getAsBoolean(), "代次 " + generation + " 帧 " + i);
+                        assertFalse(result.json().get("committed").getAsBoolean());
+                    }
+                }
+                assertEquals(0, journal.durableEpoch());
+            } finally {
+                clients.forEach(ControlClient::close);
+                server.stop();
+                HelloHandler.clearAll();
+            }
+        }
+    }
+
+    private static ControlMessage firstFragment(long generation) {
+        var json = new JsonObject();
+        json.addProperty("workerGeneration", generation);
+        json.addProperty("sequence", 1);
+        json.addProperty("transaction", UUID.randomUUID().toString());
+        json.addProperty("totalBytes", TickFrame.MAX_WIRE);
+        json.addProperty("part", 0);
+        json.addProperty("sha256", "0".repeat(64));
+        return ControlMessage.of(MessageType.TICK_COMMIT, json, new byte[ExitPayloadProtocol.FRAGMENT_BYTES]);
     }
 
     private Writer connect(int index) throws Exception {

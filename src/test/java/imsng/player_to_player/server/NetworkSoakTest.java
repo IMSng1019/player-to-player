@@ -69,12 +69,20 @@ public final class NetworkSoakTest {
                 System.getProperty("p2p.soak.seconds")};
     }
 
+    /** 至少两组才能验证异组四邻拒绝。普通批次每组四条连接，逐刻测试每组两条。 */
+    static int soakGroups(int defaultGroups) {
+        int groups = Integer.parseInt(System.getProperty("p2p.soak.groups", Integer.toString(defaultGroups)));
+        if (groups < 2 || groups > 64) throw new IllegalArgumentException("回环长测组数应为 2 至 64");
+        return groups;
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 2) throw new IllegalArgumentException("需要新的结果目录和运行秒数");
         int seconds = Integer.parseInt(args[1]);
         if (seconds < 1 || seconds > 86400) throw new IllegalArgumentException("时长超出范围");
+        int groups = soakGroups(8);
         Path root = Files.createDirectory(Path.of(args[0]));
-        new NetworkSoakTest().run(root, 8, seconds, 200);
+        new NetworkSoakTest().run(root, groups, seconds, 200);
     }
 
     private UUID id(int index) { return new UUID(800013, index + 1); }

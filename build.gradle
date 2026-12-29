@@ -41,6 +41,12 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	// 每两条控制连接组成一对，抢占同一列或其邻居。日常构建保留原来的 24 条连接。
+	if (providers.gradleProperty('p2pControlPeers').isPresent()) {
+		def peers = Integer.parseInt(providers.gradleProperty('p2pControlPeers').get())
+		if (peers < 2 || peers > 256 || peers % 2 != 0) throw new GradleException('控制连接数应为 2 至 256 的偶数。')
+		systemProperty 'p2p.control.peers', peers
+	}
 	// 真实世界/分离测试会在同一测试 JVM 中装载大量类、编译探针并回放区块。
 	// 给长套件分批换进程，避免后面的 1654 列退出用例与此前多个世界争用测试堆。
 	// 不增加并行度，不改变常规单测和 Minecraft 计算进程的内存设置。
@@ -54,6 +60,10 @@ test {
 		if (duration < 1 || duration > 86400) throw new GradleException('回环时长必须为 1 至 86400 秒。')
 		systemProperty 'p2p.soak.seconds', duration
 		systemProperty 'p2p.soak.root', layout.buildDirectory.dir('reports/p2p-soak').get().asFile.absolutePath
+		// 仅覆盖长测组数，不改变普通构建的短路径和游戏内配置。
+		if (providers.gradleProperty('p2pSoakGroups').isPresent()) {
+			systemProperty 'p2p.soak.groups', providers.gradleProperty('p2pSoakGroups').get()
+		}
 	}
 	// 仅在显式的 Worker 冒烟中生成合成模组。测试不自动安装、下载或修改现场整合包。
 	if (providers.gradleProperty('p2pSyntheticMods').isPresent()) {
