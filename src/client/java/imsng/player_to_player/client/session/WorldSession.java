@@ -21,6 +21,7 @@ import imsng.player_to_player.group.CommandRelayClient;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.group.GroupHandoffPreparation;
+import imsng.player_to_player.group.HandoffInbox;
 import imsng.player_to_player.group.ExitTransactionClient;
 import imsng.player_to_player.group.LocalPermissions;
 import imsng.player_to_player.group.PlayerDataClient;
@@ -133,12 +134,45 @@ public final class WorldSession {
     private static volatile UUID pendingSourceReload;
     private static volatile long pendingSplitDeadline;
     private static final GroupHandoffPreparation HANDOFF_PREPARATION = new GroupHandoffPreparation();
+    private static final HandoffInbox<ControlConnection> HANDOFFS = new HandoffInbox<>();
     private static final DiagnosticThrottle REJECTED_HANDOFF = new DiagnosticThrottle(30);
 
     private static void clearPendingTransition() {
         pendingSplit = null;
         pendingSourceReload = null;
         HANDOFF_PREPARATION.clear();
+    }
+
+    /**
+     * 原版 disconnect 会调用 dropAllTasks 和 runAllTasks。这里借 execute 尽早唤醒，
+     * 通知本身始终留在控制会话中，不能因旧游戏世界清理或第三方模组的退服回调而丢失。
+     */
+    private static void submitHandoff(ControlConnection conn, Runnable action) {
+        var outcome = HANDOFFS.offer(conn, () -> {
+            if (!isCurrentConnection(conn)) return;
+            try {
+                action.run();
+            } catch (RuntimeException error) {
+                // 不能带着一半的切换状态继续激活后续角色，沿用断线保存和重新接入流程。
+                LOGGER.error("交接通知执行失败，终止本次控制连接", error);
+                conn.close();
+            }
+        });
+        if (outcome == HandoffInbox.Offer.WAKE) Minecraft.getInstance().execute(WorldSession::drainHandoffs);
+        else if (outcome == HandoffInbox.Offer.FULL) {
+            LOGGER.warn("[P2P-DIAG] event=handoff_overflow 交接通知积压，停止当前控制会话");
+            conn.close();
+        }
+    }
+
+    /** 断开的连接无法通过 isCurrentConnection。保留原来的连接身份和代数检查，优先结束等待。 */
+    private static void disconnected(ControlConnection conn, long expectedGeneration) {
+        if (HANDOFFS.disconnected(conn, () -> controlLost(conn, expectedGeneration)))
+            Minecraft.getInstance().execute(WorldSession::drainHandoffs);
+    }
+
+    private static void drainHandoffs() {
+        if (!WorldSwitcher.isSwitching()) HANDOFFS.drain();
     }
 
     private static void handleSplitPrepare(ControlConnection conn, ControlMessage message) {
@@ -154,7 +188,7 @@ public final class WorldSession {
         boolean primaryExit = primaryLost || "primary_exit".equals(reason);
         boolean reloadSource = JsonUtil.getBoolean(message.json(), "reloadSource", false);
         Minecraft client = Minecraft.getInstance();
-        client.execute(() -> {
+        submitHandoff(conn, () -> {
             NodeContext context = NodeContext.get();
             if (primaryExit) {
                 if (!isCurrentConnection(conn)) return;
@@ -246,6 +280,8 @@ public final class WorldSession {
 
     /** 即使控制连接或服务端通知丢失，等待界面也有明确失败终点。 */
     static void tickPendingSplit(Minecraft client) {
+        // 即使原版清空了唤醒任务，下一次正常渲染刻也能继续交接，且不会重复执行。
+        drainHandoffs();
         ControlConnection expired = RECOVERY.dismiss(leftDisconnectScreen(client));
         if (expired != null) teardownSession(expired);
         RuntimeReporter current = reporter;
@@ -488,6 +524,7 @@ public final class WorldSession {
             clearPendingTransition();
             generation++; // 使仍在后台跑的建连/重试流程过期
             ControlClient cc = controlClient;
+            HANDOFFS.bind(null);
             controlClient = null;
             sessionHost = null;
             sessionControlPort = 0;
@@ -604,6 +641,7 @@ public final class WorldSession {
             synchronized (SESSION_LOCK) {
                 expired = myGeneration != generation;
                 if (!expired) {
+                    HANDOFFS.bind(conn);
                     controlClient = cc;
                     sessionHost = host;
                     sessionControlPort = controlPort;
@@ -677,10 +715,10 @@ public final class WorldSession {
             // 控制断线与本地游戏 TCP 无关。不要继续停在一个只剩本机画面、无法提交的世界。
             // 只处理正式会话；退出专用连接的重连由退出事务自己负责。
             cc.onDisconnect(closed -> {
-                if (closed == conn) Minecraft.getInstance().execute(() -> controlLost(conn, myGeneration));
+                if (closed == conn) disconnected(conn, myGeneration);
             });
             if (!conn.isOpen()) {
-                Minecraft.getInstance().execute(() -> controlLost(conn, myGeneration));
+                disconnected(conn, myGeneration);
                 return;
             }
             WorkerProcess.setMetadataRestartListener((connection, fields) -> Minecraft.getInstance().execute(() -> {
@@ -698,8 +736,7 @@ public final class WorldSession {
             // 不会与 requestRoleAndSwitch 的 reply 路径冲突 —— 带 _rid 的应答
             // 在连接层被 pending future 消费，永远不进处理器分发）
             cc.on(MessageType.ROLE_ASSIGN, (c, m) ->
-                    Minecraft.getInstance().execute(() ->
-                            handleUnsolicitedRoleAssign(conn, worldFolder, worldName, m)));
+                    submitHandoff(conn, () -> handleUnsolicitedRoleAssign(conn, worldFolder, worldName, m)));
             cc.on(MessageType.SPLIT_PREPARE, (c, m) -> handleSplitPrepare(conn, m));
             cc.on(MessageType.SPLIT_ABORT, (c, m) -> {
                 if (!isCurrentConnection(conn)) return;
@@ -711,7 +748,7 @@ public final class WorldSession {
                 UUID waitingWhenReceived = pendingSplit;
                 // 必须在渲染线程真正处理时复核事务号：Netty 收到失败到界面任务执行
                 // 之间，普通分离可能已被主客户端退出接替，旧失败不能拆掉新等待会话。
-                Minecraft.getInstance().execute(() -> {
+                submitHandoff(conn, () -> {
                     if (!isCurrentConnection(conn) || pendingSplit == null) return;
                     String id = JsonUtil.getString(m.json(), "splitId", "");
                     // 新主未就绪的全组通知沿用无事务号协议，只能结束接收时的那轮等待。
@@ -1082,6 +1119,7 @@ public final class WorldSession {
     private static void closeLocalConnection(ControlClient cc) {
         synchronized (SESSION_LOCK) {
             if (controlClient == cc) {
+                HANDOFFS.bind(null);
                 controlClient = null;
             }
         }
@@ -1152,6 +1190,7 @@ public final class WorldSession {
                 if (controlClient != existing || !playerId.equals(sessionPlayerId))
                     throw new IllegalStateException("退出重连期间原会话已切换");
                 previous = controlClient;
+                HANDOFFS.bind(null); // 退出专用连接不接受角色和分离通知。
                 controlClient = replacement;
                 sessionControlPort = reconnectPort;
             }
@@ -1170,6 +1209,7 @@ public final class WorldSession {
         ControlClient failed;
         synchronized (SESSION_LOCK) {
             failed = controlClient;
+            HANDOFFS.bind(null);
             controlClient = null;
         }
         if (failed != null) {
