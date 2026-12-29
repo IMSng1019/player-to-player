@@ -308,37 +308,22 @@ public final class RoleAssignHandler implements MessageHandler {
     }
 
     /**
-     * 查目标区块及其四邻的占用组；只认<b>在线</b>组（组表存在且主客户端连接活跃）。
-     * 排除请求方自己残留的占用（快速重进时注册表可能还挂着旧占用，等断连清理）。
+     * 先按登记的落点及四邻确定归属，再由 assignRole 检查该组是否能接待玩家。
+     * 从连接关闭、退出冻结到耐久释放之间仍有占用。若这里过滤掉暂时不可用的组，
+     * 新玩家会被误判为可以独立开服，随后首个区块申请却被旧占用挡住。
      */
     private UUID findOwningGroup(ChunkKey target, UUID peer) {
-        UUID owner = onlineOwnerOf(target, peer);
-        if (owner != null) {
+        UUID owner = registry.ownerOf(target);
+        if (owner != null && !owner.equals(peer)) {
             return owner;
         }
         for (ChunkKey neighbor : target.neighbors4()) {
-            owner = onlineOwnerOf(neighbor, peer);
-            if (owner != null) {
+            owner = registry.ownerOf(neighbor);
+            if (owner != null && !owner.equals(peer)) {
                 return owner;
             }
         }
         return null;
-    }
-
-    /** 单区块的在线占用组；空闲/离线/是请求方自己则返回 null。 */
-    private UUID onlineOwnerOf(ChunkKey key, UUID peer) {
-        UUID owner = registry.ownerOf(key);
-        // 退出清单已固定，不能再向即将停服的旧主塞入未收到等待通知的新成员。
-        if (owner == null || owner.equals(peer) || !groups.exists(owner)
-                || registry.isExitFrozen(owner) || groupExiting.test(owner)) {
-            return null;
-        }
-        UUID primary = groups.primaryOf(owner);
-        if (primary == null) {
-            return null; // 查询间隙组恰被解散
-        }
-        ControlConnection primaryConn = HelloHandler.connectionOf(primary);
-        return primaryConn != null && primaryConn.isOpen() ? owner : null;
     }
 
     /**

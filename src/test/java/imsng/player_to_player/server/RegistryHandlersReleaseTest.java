@@ -48,6 +48,30 @@ class RegistryHandlersReleaseTest {
     Path temporary;
 
     @Test
+    void outOfRangeOrFractionalCoordinatesCannotReleaseAnOccupiedColumn() throws Exception {
+        var registry = new ChunkRegistry(null, null);
+        assertTrue(registry.tryClaim(KEY, GROUP).granted());
+        var routes = new FakeHandlerRegistry();
+        RegistryHandlers.register(routes, registry, new PlayerTable(), null, exits(), new GroupTable());
+        var conn = new FakeConnection(GROUP);
+        // 这些值若直接转成 int 都会变成 -15。不能让错误的最终释放摘掉真实的负坐标列。
+        for (Number x : java.util.List.of((1L << 32) + KEY.x(), -(1L << 32) + KEY.x(), -15.25)) {
+            var header = releaseRequest().json();
+            header.addProperty("x", x);
+            routes.handle(conn, ControlMessage.of(MessageType.CHUNK_RELEASE, header));
+            var reply = conn.sent.poll(5, TimeUnit.SECONDS);
+            assertNotNull(reply);
+            assertEquals(GROUP, registry.ownerOf(KEY), "异常坐标误删占用 " + x);
+            assertEquals(MessageType.ERROR, reply.type());
+            assertEquals("invalid_request", reply.json().get("code").getAsString());
+        }
+        // 同一操作号的正确重试仍可执行，错误输入不能留下成功回执。
+        routes.handle(conn, ControlMessage.of(MessageType.CHUNK_RELEASE, releaseRequest().json()));
+        assertTrue(conn.sent.poll(5, TimeUnit.SECONDS).json().get("released").getAsBoolean());
+        assertNull(registry.ownerOf(KEY));
+    }
+
+    @Test
     void lostAckIsReplayedAfterRestartWithoutWritingFinalDataAgain()
             throws Exception {
         MemoryRegistryStore store = new MemoryRegistryStore();

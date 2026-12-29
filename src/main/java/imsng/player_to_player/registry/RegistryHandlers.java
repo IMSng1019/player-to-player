@@ -93,9 +93,9 @@ public final class RegistryHandlers {
 
     private static void handleClaim(ControlConnection conn, ControlMessage msg,
                                     GroupTable groups, ChunkClaimQueue<Claim> claims) {
-        ChunkKey key = parseKey(msg.json());
+        ChunkKey key = ChunkKey.fromControlJson(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
-        if (key == null || !key.hasEncodableDimension() || groupId == null || !groupId.equals(conn.peerId())) {
+        if (key == null || groupId == null || !groupId.equals(conn.peerId())) {
             conn.send(error(msg, "invalid_request", "dimension/x/z/groupId 缺失或非法"));
             return;
         }
@@ -168,7 +168,7 @@ public final class RegistryHandlers {
                                       ExitTransactionHandlers exits,
                                       ChunkReleaseExecutionTracker releaseTracker,
                                       ChunkReleaseQueue queue) {
-        ChunkKey key = parseKey(msg.json());
+        ChunkKey key = ChunkKey.fromControlJson(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         UUID releaseId = parseUuid(JsonUtil.getString(
                 msg.json(), "releaseId", ""));
@@ -412,7 +412,7 @@ public final class RegistryHandlers {
 
     /** 只读探测（Phase 4）：纯内存查表，Netty 线程直接应答，无磁盘 IO。 */
     private static void handleProbe(ControlConnection conn, ControlMessage msg, ChunkRegistry registry) {
-        ChunkKey key = parseKey(msg.json());
+        ChunkKey key = ChunkKey.fromControlJson(msg.json());
         UUID groupId = parseUuid(JsonUtil.getString(msg.json(), "groupId", ""));
         if (key == null || groupId == null) {
             conn.send(error(msg, "invalid_request", "dimension/x/z/groupId 缺失或非法"));
@@ -463,19 +463,6 @@ public final class RegistryHandlers {
     }
 
     // ------------------------------------------------------------ 工具
-
-    /** 从 JSON 解析 ChunkKey（dimension/x/z）；缺失/非法返回 null。 */
-    private static ChunkKey parseKey(JsonObject json) {
-        String dimension = JsonUtil.getString(json, "dimension", "");
-        if (dimension.isEmpty() || !json.has("x") || !json.has("z")) {
-            return null;
-        }
-        try {
-            return new ChunkKey(dimension, json.get("x").getAsInt(), json.get("z").getAsInt());
-        } catch (Exception e) {
-            return null; // x/z 不是数字（入站数据不可信）
-        }
-    }
 
     /** 防御性 UUID 解析：null / 格式非法返回 null 而非抛异常。 */
     private static UUID parseUuid(String raw) {

@@ -369,6 +369,68 @@ class OwnershipMergeTest {
         assertEquals(target.id, registry.ownerOf(blocker));
     }
 
+    @Test
+    void frozenOwnerStillProtectsLandingAndItsFourNeighborsUntilRelease() {
+        registry.releaseAll(source.id);
+        groups.removeClient(source.id);
+        var roster = new PlayerTable();
+        roster.declare(source.id, "Source");
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, roster, new PermissionRelay(null, groups));
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        registry.freezeForDisconnect(target.id);
+        HelloHandler.unregister(target.id, target);
+        // 断主后清理还在排空存档。此时新来者不能被发给旧主，也不能启动会卡在落点的新主。
+        var landings = new ArrayList<>(blocker.neighbors4());
+        landings.add(blocker);
+        for (var landing : landings) {
+            source.messages.clear();
+            roles.assignRole(source, request, source.id, landing);
+            assertNull(groups.groupOf(source.id), "仍有冻结占用时提前建组 " + landing);
+            assertEquals("primary_starting", source.message(MessageType.ERROR).get("code").getAsString());
+            assertFalse(source.messages.containsKey(MessageType.ROLE_ASSIGN));
+            assertEquals(target.id, registry.ownerOf(blocker));
+        }
+        // 旧主清理完成后的下一次重试即可按实际归属进入，等待不能变成永久占位。
+        registry.releaseAllDurably(target.id, Set.of(target.id), groups);
+        roles.assignRole(source, request, source.id, blocker);
+        assertEquals("primary", source.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertEquals(source.id, groups.groupOf(source.id));
+    }
+
+    @Test
+    void disconnectedOwnerIsNotVacantBeforeCleanupEvenForStrongerNewcomer() {
+        registry.releaseAll(source.id);
+        groups.removeClient(source.id);
+        election.report(source.id, new ComputeScore("fast", 3000, 0, "unknown", 2L << 30, 4L << 30));
+        election.report(target.id, new ComputeScore("slow", 1000, 0, "unknown", 2L << 30, 4L << 30));
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, new PlayerTable(), new PermissionRelay(null, groups));
+        // ONLINE 摘除与清理冻结之间也有短暂窗口。不能因为查不到连接就跳过实际占用。
+        HelloHandler.unregister(target.id, target);
+        roles.assignRole(source, ControlMessage.of(MessageType.ROLE_REQUEST), source.id, blocker);
+        assertNull(groups.groupOf(source.id));
+        assertEquals("primary_unresponsive", source.message(MessageType.ERROR).get("code").getAsString());
+        assertEquals(target.id, registry.ownerOf(blocker));
+    }
+
+    @Test
+    void departingButConnectedOwnerDelaysAdmissionUntilHandoffIsCancelled() {
+        registry.releaseAll(source.id);
+        groups.removeClient(source.id);
+        var exiting = new HashSet<>(Set.of(target.id));
+        var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
+                null, null, new PlayerTable(), new PermissionRelay(null, groups), exiting::contains);
+        var request = ControlMessage.of(MessageType.ROLE_REQUEST);
+        roles.assignRole(source, request, source.id, blocker);
+        assertNull(groups.groupOf(source.id));
+        assertEquals("primary_starting", source.message(MessageType.ERROR).get("code").getAsString());
+        exiting.clear();
+        roles.assignRole(source, request, source.id, blocker);
+        assertEquals("secondary", source.message(MessageType.ROLE_ASSIGN).get("role").getAsString());
+        assertEquals(target.id, groups.groupOf(source.id));
+    }
+
     private JsonObject assignNewcomer(ChunkKey entry) {
         var roles = new RoleAssignHandler(null, new GlobalConfig(), registry, groups, election,
                 null, null, new PlayerTable(), new PermissionRelay(null, groups));

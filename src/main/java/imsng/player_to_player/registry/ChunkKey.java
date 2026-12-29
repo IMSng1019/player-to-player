@@ -1,6 +1,10 @@
 package imsng.player_to_player.registry;
 
+import com.google.gson.JsonObject;
+import net.minecraft.resources.ResourceLocation;
+
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -23,16 +27,55 @@ public record ChunkKey(String dimension, int x, int z) {
                 && dimension.getBytes(StandardCharsets.UTF_8).length <= MAX_DIMENSION_BYTES;
     }
 
+    /** 申请、探测、读写和释放必须使用同一套解析规则。非法帧交由各处理器按原协议拒绝。 */
+    public static ChunkKey fromControlJson(JsonObject json) {
+        try {
+            return new ChunkKey(readDimension(json), readCoordinate(json, "x"), readCoordinate(json, "z"));
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
+    /** 原版会给简写补上 minecraft 命名空间，登记时若保留简写，同一存档就会有两把占用键。 */
+    static String readDimension(JsonObject json) {
+        var value = json.get("dimension");
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new IllegalArgumentException("缺少维度标识");
+        }
+        String dimension = value.getAsString();
+        // 原版资源标识只允许 ASCII 字符，合法标识的字符数也就是其 UTF-8 字节数。
+        var location = dimension.length() <= MAX_DIMENSION_BYTES ? ResourceLocation.tryParse(dimension) : null;
+        if (location == null || dimension.endsWith(":") || !dimension.equals(location.toString())) {
+            throw new IllegalArgumentException("维度标识必须包含有效的命名空间和路径");
+        }
+        return dimension;
+    }
+
+    /** 不能用 getAsInt 截掉小数或高位，否则错误的坐标会命中另一格已有的授权、回执或退出清单。 */
+    static int readCoordinate(JsonObject json, String name) {
+        var value = json.get(name);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+            throw new IllegalArgumentException("缺少区块整数坐标 " + name);
+        }
+        try {
+            return value.getAsBigDecimal().intValueExact();
+        } catch (ArithmeticException invalid) {
+            throw new IllegalArgumentException("区块坐标超出整数范围 " + name, invalid);
+        }
+    }
+
     /**
      * 东西南北四个直接相邻区块（规范定义的"周围四个区块"，即申请时的缓冲检查范围；
      * 不含对角）。
      */
     public List<ChunkKey> neighbors4() {
-        return List.of(
-                new ChunkKey(dimension, x + 1, z),  // 东
-                new ChunkKey(dimension, x - 1, z),  // 西
-                new ChunkKey(dimension, x, z - 1),  // 北
-                new ChunkKey(dimension, x, z + 1)); // 南
+        // 极值处只返回仍能表示的邻居，避免把整数两端当成相邻区块而触发错误合并。
+        var neighbors = new ArrayList<ChunkKey>(4);
+        if (x < Integer.MAX_VALUE) neighbors.add(new ChunkKey(dimension, x + 1, z)); // 东
+        if (x > Integer.MIN_VALUE) neighbors.add(new ChunkKey(dimension, x - 1, z)); // 西
+        if (z > Integer.MIN_VALUE) neighbors.add(new ChunkKey(dimension, x, z - 1)); // 北
+        if (z < Integer.MAX_VALUE) neighbors.add(new ChunkKey(dimension, x, z + 1)); // 南
+        return List.copyOf(neighbors);
     }
 
     /** 序列化为 "维度;x;z" 形式（注册表持久化与网络传输用）。 */

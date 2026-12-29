@@ -47,8 +47,9 @@ public record SplitRegion(String dimension, int minX, int maxX, int minZ, int ma
     }
 
     public static SplitRegion fromJson(JsonObject value) {
-        return new SplitRegion(value.get("dimension").getAsString(),
-                value.get("minX").getAsInt(), value.get("maxX").getAsInt(),
-                value.get("minZ").getAsInt(), value.get("maxZ").getAsInt());
+        // 在检查矩形跨度之前先精确解析四条边，避免越界值截断成一块合法的小区域。
+        return new SplitRegion(ChunkKey.readDimension(value),
+                ChunkKey.readCoordinate(value, "minX"), ChunkKey.readCoordinate(value, "maxX"),
+                ChunkKey.readCoordinate(value, "minZ"), ChunkKey.readCoordinate(value, "maxZ"));
     }
 }

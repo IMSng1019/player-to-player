@@ -3,10 +3,12 @@ package imsng.player_to_player.registry;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.config.P2PPaths;
 import imsng.player_to_player.util.JsonUtil;
+import imsng.player_to_player.util.Sha256;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -73,16 +75,26 @@ public final class JsonRegistryStore implements RegistryStore {
         }
     }
 
-    /**
-     * 按维度分组写 {@code <维度>.json}（原子写）。
-     * 本轮已无占用的维度删除旧文件（等价写空），防止重启复活已释放的占用。
-     */
+    private Path snapshotFile(String dimension) {
+        String name = P2PPaths.sanitize(dimension);
+        // 协议允许 256 字节的维度名。文件名还要给后缀和原子写的临时后缀留空间。
+        // 只缩短文件名，JSON 里面仍按完整维度和坐标恢复，旧快照不需要迁移。
+        if (name.getBytes(StandardCharsets.UTF_8).length + ".json.tmp".length() > 255) {
+            name = "dim-" + Sha256.hex(dimension);
+        }
+        return persistDir.resolve(name + ".json");
+    }
+
+    /** 按最终文件分组原子写入，删除本轮已无占用的旧文件，防止重启复活已释放的占用。 */
     @Override
     public void save(Map<ChunkKey, UUID> snapshot) {
-        // 按维度分组（TreeMap：输出键序稳定，便于人工 diff）
-        Map<String, Map<String, String>> byDimension = new TreeMap<>();
+        // 冒号、斜杠都可能映射成下划线。多个维度落在同一文件时要合并完整键后一次写出，
+        // 否则后写的一份会覆盖前一份。缓存每个维度的文件路径，避免逐区块重复转义。
+        Map<String, Path> paths = new HashMap<>();
+        Map<Path, Map<String, String>> byFile = new TreeMap<>();
         for (Map.Entry<ChunkKey, UUID> e : snapshot.entrySet()) {
-            byDimension.computeIfAbsent(e.getKey().dimension(), d -> new TreeMap<>())
+            Path file = paths.computeIfAbsent(e.getKey().dimension(), this::snapshotFile);
+            byFile.computeIfAbsent(file, ignored -> new TreeMap<>())
                     .put(e.getKey().asString(), e.getValue().toString());
         }
         try {
@@ -91,8 +103,8 @@ public final class JsonRegistryStore implements RegistryStore {
             try (DirectoryStream<Path> stream = Files.newDirectoryStream(persistDir, "*.json")) {
                 stream.forEach(existing::add);
             }
-            for (Map.Entry<String, Map<String, String>> e : byDimension.entrySet()) {
-                Path file = persistDir.resolve(P2PPaths.sanitize(e.getKey()) + ".json");
+            for (var e : byFile.entrySet()) {
+                Path file = e.getKey();
                 JsonObject root = new JsonObject();
                 JsonObject claimsObj = new JsonObject();
                 e.getValue().forEach(claimsObj::addProperty);

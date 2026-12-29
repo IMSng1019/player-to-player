@@ -15,6 +15,29 @@ class SplitReservationTest {
     private final SplitRegion region = new SplitRegion(center.dimension(), -2, 2, -2, 2);
 
     @Test
+    void invalidBoundaryCannotRoundIntoAnOtherwiseValidSplit() {
+        var values = region.toJson();
+        values.addProperty("minX", (1L << 32) - 2);
+        assertThrows(IllegalArgumentException.class, () -> SplitRegion.fromJson(values));
+        values.addProperty("minX", -2);
+        values.addProperty("maxZ", 2.125);
+        assertThrows(IllegalArgumentException.class, () -> SplitRegion.fromJson(values));
+        assertEquals(region, SplitRegion.fromJson(region.toJson()));
+    }
+
+    @Test
+    void fourNeighborCheckCannotWrapBetweenOppositeIntegerLimits() {
+        var corner = new ChunkKey(center.dimension(), Integer.MAX_VALUE, Integer.MIN_VALUE);
+        var legitimate = new ChunkKey(center.dimension(), Integer.MAX_VALUE - 1, Integer.MIN_VALUE);
+        var wrappedX = new ChunkKey(center.dimension(), Integer.MIN_VALUE, Integer.MIN_VALUE);
+        var wrappedZ = new ChunkKey(center.dimension(), Integer.MAX_VALUE, Integer.MAX_VALUE);
+        assertTrue(registry.tryClaim(corner, source).granted());
+        assertFalse(registry.tryClaim(legitimate, other).granted());
+        assertTrue(registry.tryClaim(wrappedX, other).granted());
+        assertTrue(registry.tryClaim(wrappedZ, other).granted());
+    }
+
+    @Test
     void reservationBlocksNewClaimsButKeepsOldWriterUntilRelease() {
         assertTrue(registry.tryClaim(center, source).granted());
         assertTrue(registry.reserveSplit(split, source, List.of(region)));

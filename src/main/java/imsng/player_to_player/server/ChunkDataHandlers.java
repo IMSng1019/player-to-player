@@ -204,7 +204,7 @@ public final class ChunkDataHandlers implements ChunkWriteback.Batched {
 
     /** CHUNK_DATA_REQUEST → CHUNK_DATA（占用组专属；读经 IOWorker，压缩在 io 池）。 */
     private void handleDataRequest(ControlConnection conn, ControlMessage msg) {
-        ChunkKey key = parseKey(msg.json());
+        ChunkKey key = ChunkKey.fromControlJson(msg.json());
         UUID peer = conn.peerId();
         if (key == null || peer == null) {
             conn.send(error(msg, "invalid_request", "dimension/x/z 缺失或非法"));
@@ -298,7 +298,7 @@ public final class ChunkDataHandlers implements ChunkWriteback.Batched {
 
     /** CHUNK_DATA_UPLOAD：实时上行；完成校验并提交 IOWorker 后返回 written 确认。 */
     private void handleUpload(ControlConnection conn, ControlMessage msg) {
-        ChunkKey key = parseKey(msg.json());
+        ChunkKey key = ChunkKey.fromControlJson(msg.json());
         UUID peer = conn.peerId();
         UUID uploadId = parseUploadId(msg.json());
         if (key == null || peer == null || uploadId == null) {
@@ -898,19 +898,6 @@ public final class ChunkDataHandlers implements ChunkWriteback.Batched {
             return null;
         }
         return server.getLevel(ResourceKey.create(Registries.DIMENSION, location));
-    }
-
-    /** 从 JSON 解析 ChunkKey（dimension/x/z）；缺失/非法返回 null。 */
-    private static ChunkKey parseKey(JsonObject json) {
-        String dimension = JsonUtil.getString(json, "dimension", "");
-        if (dimension.isEmpty() || !json.has("x") || !json.has("z")) {
-            return null;
-        }
-        try {
-            return new ChunkKey(dimension, json.get("x").getAsInt(), json.get("z").getAsInt());
-        } catch (Exception e) {
-            return null; // x/z 不是数字（入站数据不可信）
-        }
     }
 
     /** 构造保留 _rid 的 ERROR 应答（json: code, message）。 */
