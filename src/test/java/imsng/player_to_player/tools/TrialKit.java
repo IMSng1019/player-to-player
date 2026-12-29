@@ -22,6 +22,10 @@ import java.util.zip.ZipOutputStream;
  */
 public final class TrialKit {
     private static final Pattern LINK = Pattern.compile("\\]\\(([^)]+)\\)");
+    // 仅把精确指向仓库测试源码的导航链接转成文字。既不读取源码，也不放宽文档目录边界。
+    private static final Pattern TEST_SOURCE = Pattern.compile(
+            "(?<!!)\\[([^\\[\\]\\r\\n]+)]\\(((?:\\.\\./)+)(src/test/java/imsng/player_to_player/"
+                    + "(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*\\.java)\\)");
     private static final Pattern RELEASE_SUM = Pattern.compile("(?m)^\\| SHA-256 \\| `([0-9a-f]{64})` \\|\\r?$");
 
     private TrialKit() { }
@@ -58,9 +62,16 @@ public final class TrialKit {
                 ManagedPath.check(part);
             }
             byte[] contents = Files.readAllBytes(file);
-            files.put(name, contents);
-            if (!name.endsWith(".md")) continue;
-            var links = LINK.matcher(new String(contents, StandardCharsets.UTF_8));
+            if (!name.endsWith(".md")) {
+                files.put(name, contents);
+                continue;
+            }
+            String toProject = "../".repeat(relative.getNameCount());
+            String document = TEST_SOURCE.matcher(new String(contents, StandardCharsets.UTF_8)).replaceAll(match ->
+                    java.util.regex.Matcher.quoteReplacement(match.group(2).equals(toProject)
+                            ? match.group(1) + "（仓库路径 `" + match.group(3) + "`）" : match.group()));
+            files.put(name, document.getBytes(StandardCharsets.UTF_8));
+            var links = LINK.matcher(document);
             while (links.find()) {
                 String link = links.group(1);
                 if (link.startsWith("#") || link.contains("://")) continue;

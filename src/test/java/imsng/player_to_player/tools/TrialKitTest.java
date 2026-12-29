@@ -63,12 +63,31 @@ class TrialKitTest {
         }
     }
 
+    @Test void repositorySourceLinksAreReadableInTheKitWithoutIncludingSourceFiles() throws Exception {
+        var jar = Files.write(root.resolve("player_to_player-test.jar"), new byte[]{1, 2});
+        var notes = createNotes(jar);
+        String path = "src/test/java/imsng/player_to_player/runtime/Probe.java";
+        String source = "[探针](../../" + path + ") 和 [现场](../FIELD_TEST.md)";
+        var page = Files.writeString(notes.getParent().resolve("verification/test.md"), source);
+        var zipFile = root.resolve("notes.zip");
+        TrialKit.assemble(jar, notes, root.resolve("LICENSE"), zipFile);
+        try (var kit = new ZipFile(zipFile.toFile())) {
+            String document = read(kit, "docs/verification/test.md");
+            assertTrue(document.contains("探针") && document.contains("`" + path + "`"));
+            assertTrue(document.contains("[现场](../FIELD_TEST.md)"));
+            assertNull(kit.getEntry(path));
+        }
+        assertEquals(source, Files.readString(page), "打包不能改动仓库里的导航链接");
+    }
+
     @Test void invalidLinksCannotCollectRuntimeFilesOrDamageThePreviousKit() throws Exception {
         var jar = Files.write(root.resolve("player_to_player-test.jar"), new byte[]{8, 1});
         var notes = createNotes(jar);
         var dist = Files.writeString(root.resolve("kit.zip"), "previous");
         Files.writeString(root.resolve("private.md"), "unrelated file");
-        for (String href : new String[]{"../private.md", "missing.md", "private.json", "../config.json"}) {
+        for (String href : new String[]{"../private.md", "missing.md", "private.json", "../config.json",
+                "../../src/test/java/imsng/player_to_player/Probe.java", "../src/test/java/other/Probe.java",
+                "../src/test/java/imsng/player_to_player/../Other.java"}) {
             Files.writeString(notes, "[本机文件](" + href + ")");
             assertThrows(IOException.class, () -> TrialKit.assemble(jar, notes, root.resolve("LICENSE"), dist));
             assertEquals("previous", Files.readString(dist));
