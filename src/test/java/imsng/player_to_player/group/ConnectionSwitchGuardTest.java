@@ -8,6 +8,29 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 复现 Fabric 在 Netty 线程发出断连事件、原版随后重复清理连接的实际时序。 */
 class ConnectionSwitchGuardTest {
+    @Test void bridgeMetadataNeverIdentifiesAnotherServerOrARegularReconnect() {
+        var guard = new ConnectionSwitchGuard();
+        var first = new String("example.test:25565");
+        var next = new String("example.test:25565");
+        assertEquals(0, guard.bridgePort(first));
+        assertThrows(IllegalArgumentException.class, () -> guard.registerBridge(first, 0));
+        guard.run(null, () -> {
+            guard.registerBridge(first, 12345);
+            assertTrue(guard.connectingToBridge(first, "127.0.0.1", 12345));
+            assertFalse(guard.connectingToBridge(first, "example.test", 12345));
+            assertFalse(guard.connectingToBridge(first, "127.0.0.1", 12346));
+            assertFalse(guard.connectingToBridge(next, "127.0.0.1", 12345));
+        });
+        // 其他模组重新使用同一条 ServerData 重连时也必须经过环境预检。
+        assertFalse(guard.connectingToBridge(first, "127.0.0.1", 12345));
+        assertEquals(12345, guard.bridgePort(first));
+        guard.registerBridge(next, 12346);
+        assertEquals(0, guard.bridgePort(first));
+        assertEquals(12346, guard.bridgePort(next));
+        guard.clear();
+        assertEquals(0, guard.bridgePort(next));
+    }
+
     @Test void onlyTheCurrentTunnelUsesTheClientChunkGate() {
         var guard = new ConnectionSwitchGuard();
         String first = new String("game");

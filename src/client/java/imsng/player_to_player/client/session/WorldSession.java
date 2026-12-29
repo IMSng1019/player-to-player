@@ -321,7 +321,7 @@ public final class WorldSession {
             // 已经进入目标世界后不接受迟到准备错误；实际断开错误由原版网络界面呈现。
             ServerData currentServer = client.getCurrentServer();
             boolean inGroupWorld = client.isLocalServer() || (currentServer != null
-                    && WorldSwitcher.isTunnelAddress(currentServer.ip));
+                    && WorldSwitcher.isTunnel(currentServer));
             if (client.level != null && inGroupWorld
                     && !(client.screen instanceof JoinProgressScreen)) return;
             // reason 可能来自远端，保持界面提示原样，日志仅关联本次失败上下文。
@@ -363,7 +363,7 @@ public final class WorldSession {
         String rawAddress = serverData.ip != null ? serverData.ip : "";
         // 副客户端经 127.0.0.1 隧道口连接主客户端（Phase 2）：这是组内连接，
         // 与物理服务端的会话仍然活跃，绝不能对隧道口再开一个会话
-        int bridgePort = WorldSwitcher.matchingTunnelPort(rawAddress);
+        int bridgePort = WorldSwitcher.matchingTunnelPort(serverData);
         if (bridgePort > 0) {
             WorldSwitcher.bindGroupGame(game);
             MergeClient.joined(bridgePort);
@@ -406,6 +406,7 @@ public final class WorldSession {
         synchronized (SESSION_LOCK) {
             // 代数自增与 onLeave 的"++并摘取关闭"同锁，使 openSession 的
             // "校验代数+发布连接"能与离开流程严格互斥
+            WorldSwitcher.rememberDestination(serverData);
             myGeneration = ++generation;
         }
         PortSyncClient.beginJoin();
@@ -943,8 +944,7 @@ public final class WorldSession {
                     try {
                         LOGGER.info("源组分离排空已完成，原主复用现有计算进程重连: split={} group={}",
                                 transaction, group);
-                        WorldSwitcher.markTunnelPort(bridgePort);
-                        WorldSwitcher.switchToTunnel(client, bridgePort, NodeContext.get().playerName());
+                        WorldSwitcher.switchToTunnel(client, bridgePort);
                     } catch (RuntimeException failure) {
                         LOGGER.error("分离后原主恢复游戏连接失败", failure);
                         failConnectionIntent(conn, intent, "无法恢复原组游戏连接，请检查日志后重新连接。");

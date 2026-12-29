@@ -21,7 +21,6 @@ public abstract class LocalPlayerTerrainMixin {
                 || !player.isAlive() || player.isSpectator() || player.isPassenger()) return present;
         // ChunkSource.hasChunk 以 create=false 只查实际缓存。不要用是否全空气判定，
         // 否则在末地虚空或整列没有方块的自定义维度中会永久停止移动。
-        var pos = player.chunkPosition();
-        return player.level().getChunkSource().hasChunk(pos.x, pos.z);
+        return WorldSwitcher.hasPlayerChunk(player);
     }
 }

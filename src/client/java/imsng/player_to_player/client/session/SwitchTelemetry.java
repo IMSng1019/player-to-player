@@ -1,5 +1,6 @@
 package imsng.player_to_player.client.session;
 
+import imsng.player_to_player.client.group.WorldSwitcher;
 import imsng.player_to_player.util.WorkflowTrace;
 import net.minecraft.client.Minecraft;
 import java.util.UUID;
@@ -84,7 +85,7 @@ public final class SwitchTelemetry {
             client.setScreen(new JoinProgressScreen());
         }
         if (joined && client.screen == null && client.player != null && client.level != null
-                && client.level.hasChunkAt(client.player.blockPosition())) {
+                && WorldSwitcher.hasPlayerChunk(client.player)) {
             finish("playable");
         } else if (active.elapsedMillis() > 300_000) {
             if (preparingInitialJoin) WorldSession.transitionFailed(null, "准备组世界超时，请检查连接后重试。");

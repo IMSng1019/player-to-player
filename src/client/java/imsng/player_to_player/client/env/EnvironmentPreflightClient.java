@@ -110,7 +110,7 @@ public final class EnvironmentPreflightClient {
         if (ClientEnvironmentRestart.committed()) return false;
         // 原版会忽略“连接界面中再次开始连接”的调用，不能提前让当前合法票据失效。
         if (resuming || client.screen instanceof ConnectScreen
-                || (data != null && WorldSwitcher.isTunnelAddress(data.ip))) return true;
+                || WorldSwitcher.beginConnection(address, data)) return true;
         LOGINS.clear();
         closeDownloader(request);
         String key = EnvironmentPreflightState.addressKey(address.getHost(), address.getPort());

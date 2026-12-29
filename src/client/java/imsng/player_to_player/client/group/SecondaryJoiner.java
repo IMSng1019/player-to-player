@@ -62,8 +62,7 @@ public final class SecondaryJoiner {
                     prepared.close();
                     return;
                 }
-                WorldSwitcher.markTunnelPort(port);
-                WorldSwitcher.switchToTunnel(minecraft, port, primary.toString());
+                WorldSwitcher.switchToTunnel(minecraft, port);
                 connecting.accept(port);
             } catch (RuntimeException failure) {
                 prepared.close();

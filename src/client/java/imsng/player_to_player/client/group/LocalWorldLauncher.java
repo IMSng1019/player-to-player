@@ -147,8 +147,7 @@ public final class LocalWorldLauncher {
                 if (promotion) GroupHost.startWorker(gamePort, conn, groupId, bridgePort);
                 minecraft.execute(() -> {
                     if (!WorldSession.isCurrentConnection(conn)) { WorkerProcess.closeSession(); return; }
-                    WorldSwitcher.markTunnelPort(bridgePort);
-                    WorldSwitcher.switchToTunnel(minecraft, bridgePort, NodeContext.get().playerName());
+                    WorldSwitcher.switchToTunnel(minecraft, bridgePort);
                 });
             } catch (Exception error) {
                 LOGGER.error("独立计算服务端启动失败", error);

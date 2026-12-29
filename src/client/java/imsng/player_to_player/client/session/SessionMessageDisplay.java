@@ -36,14 +36,14 @@ public final class SessionMessageDisplay {
         var server = client.getCurrentServer();
         if (server == null) return false;
         // 物理服是短暂停留的登录入口；旧中心缺少分组目录时，组服内保留原版提示。
-        if (WorldSwitcher.isTunnelAddress(server.ip)) return PlayerDirectory.SESSION.snapshot() != null;
+        if (WorldSwitcher.isTunnel(server)) return PlayerDirectory.SESSION.snapshot() != null;
         return EnvironmentPreflightClient.preparedFor(server.ip) != null;
     }
 
     private static void tick(Minecraft client) {
         if (client.level == null || client.player == null || WorldSwitcher.isSwitching()) return;
         var server = client.getCurrentServer();
-        if (server == null || !WorldSwitcher.isTunnelAddress(server.ip)) return;
+        if (server == null || !WorldSwitcher.isTunnel(server)) return;
         for (var line : SessionMessages.SESSION.drain(NodeContext.get().groupId())) {
             var visibility = client.options.chatVisibility().get();
             if (visibility == ChatVisiblity.HIDDEN) continue;

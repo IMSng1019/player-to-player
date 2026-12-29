@@ -23,6 +23,27 @@ public final class ConnectionSwitchGuard {
         return game != null && groupGame.get() == game;
     }
 
+    // ServerData 对外显示玩家实际选择的服务器。内部端口只和本次创建的对象绑定，
+    // 同一地址的重连、另一玩家的连接或系统重用旧端口都不能误触发组服登录分支。
+    private record Bridge(Object description, int port) { }
+    private volatile Bridge bridge;
+
+    public void registerBridge(Object description, int port) {
+        if (description == null || port < 1 || port > 65535) throw new IllegalArgumentException("游戏隧道信息无效");
+        bridge = new Bridge(description, port);
+    }
+
+    public int bridgePort(Object description) {
+        var active = bridge;
+        return active != null && active.description() == description ? active.port() : 0;
+    }
+
+    public boolean connectingToBridge(Object description, String host, int port) {
+        return isSwitching() && "127.0.0.1".equals(host) && port > 0 && port == bridgePort(description);
+    }
+
+    public void clearBridge() { bridge = null; }
+
     private final ThreadLocal<Integer> depth = ThreadLocal.withInitial(() -> 0);
     private final Set<Object> pendingDisconnects =
             Collections.newSetFromMap(new IdentityHashMap<>());
@@ -68,6 +89,7 @@ public final class ConnectionSwitchGuard {
 
     /** 会话拆除后释放可能尚未收到回调的旧连接引用；正在执行的作用域由 finally 清理。 */
     public void clear() {
+        clearBridge();
         groupGame.set(null);
         synchronized (pendingDisconnects) { pendingDisconnects.clear(); }
     }

@@ -31,7 +31,7 @@ import java.nio.file.Path;
  * ConnectScreen 内再次 disconnect 也不会误关刚启动的计算服务端。
  * <p>
  * <b>隧道地址登记</b>：副客户端经隧道连接时也会触发 JOIN 事件，
- * {@code WorldSession.onJoin} 以 {@link #isTunnelAddress} 识别并跳过新会话建立。
+ * {@code WorldSession.onJoin} 以 {@link #isTunnel} 识别并跳过新会话建立。
  * <p>
  * 两个 switch 方法必须在客户端主线程调用（内部 assert）；调用方从后台线程
  * 经 {@code minecraft.execute} 投递。
@@ -42,8 +42,9 @@ public final class WorldSwitcher {
 
     private static final ConnectionSwitchGuard SWITCHING = new ConnectionSwitchGuard();
 
-    /** 当前隧道监听端口；0 = 无（volatile：JOIN 事件在主线程读，加入器在 io 线程写）。 */
-    private static volatile int tunnelPort;
+    /** 只复制服务器列表中的逻辑身份。不同组服不共享可变的图标、资源包选择或服务器条目。 */
+    private record Destination(String name, String address) { }
+    private static volatile Destination destination;
 
     private WorldSwitcher() {
     }
@@ -72,7 +73,7 @@ public final class WorldSwitcher {
     /** 会话结束时清除旧连接许可及隧道身份，不改变当前调用栈的作用域。 */
     public static void reset() {
         SWITCHING.clear();
-        tunnelPort = 0;
+        destination = null;
     }
 
     private static void runSwitch(Minecraft minecraft, Runnable transition) {
@@ -111,24 +112,30 @@ public final class WorldSwitcher {
         return done;
     }
 
-    /** 登记副客户端隧道监听端口（SecondaryJoiner 建好隧道后调用；0 = 清除登记）。 */
-    public static void markTunnelPort(int port) {
-        tunnelPort = port;
+    /** 只在物理服完成预检并进入 PLAY 后保存原地址。换主时旧游戏连接可能早已断开。 */
+    public static void rememberDestination(ServerData data) {
+        destination = new Destination(data.name, data.ip);
     }
 
-    /** 该服务器地址是否是本机隧道口（WorldSession.onJoin 的跳过判据）。 */
-    public static boolean isTunnelAddress(String rawAddress) {
-        return matchingTunnelPort(rawAddress) > 0;
+    public static boolean isTunnel(ServerData data) {
+        return matchingTunnelPort(data) > 0;
     }
 
-    /** 一次性读取登记端口并核对地址，避免校验与读取之间被另一轮隧道切换替换。 */
-    public static int matchingTunnelPort(String rawAddress) {
-        int port = tunnelPort;
-        if (port <= 0 || rawAddress == null) {
-            return 0;
-        }
-        String trimmed = rawAddress.trim();
-        return trimmed.equals("127.0.0.1:" + port) || trimmed.equals("localhost:" + port) ? port : 0;
+    public static int matchingTunnelPort(ServerData data) {
+        return SWITCHING.bridgePort(data);
+    }
+
+    /** 只有本模组正在发起的回环连接跳过环境预检，普通重连必须重新确认对应世界。 */
+    public static boolean beginConnection(ServerAddress address, ServerData data) {
+        if (SWITCHING.connectingToBridge(data, address.getHost(), address.getPort())) return true;
+        SWITCHING.clearBridge();
+        return false;
+    }
+
+    /** ClientLevel.hasChunkAt 在本版客户端不能证明收到区块。计时、重定向和移动应看到同一份缓存。 */
+    public static boolean hasPlayerChunk(net.minecraft.client.player.LocalPlayer player) {
+        var pos = player.chunkPosition();
+        return player.level().getChunkSource().hasChunk(pos.x, pos.z);
     }
 
     // ------------------------------------------------------------ 切换动作
@@ -171,19 +178,22 @@ public final class WorldSwitcher {
      * 切换到隧道世界（副客户端；客户端主线程）：断开物理服务端，
      * 经 127.0.0.1 隧道口连接主客户端的集成服务端。
      *
-     * @param port        隧道监听端口（已 {@link #markTunnelPort} 登记）
-     * @param primaryName 主客户端玩家名（服务器列表项显示用）
+     * @param port 已准备好的本机回环桥端口。网络连接始终使用这个端口。
      */
-    public static void switchToTunnel(Minecraft minecraft, int port, String primaryName) {
+    public static void switchToTunnel(Minecraft minecraft, int port) {
         if (!minecraft.isSameThread()) {
             throw new IllegalStateException("switchToTunnel 必须在客户端主线程调用");
         }
-        LOGGER.info("编排性断开物理服务端，经隧道加入主客户端 {} (127.0.0.1:{})", primaryName, port);
+        var logical = destination;
+        if (logical == null) throw new IllegalStateException("组服切换缺少本次已预检的服务器信息");
+        LOGGER.info("切换至本次组服游戏隧道，回环端口 {}", port);
         SwitchTelemetry.mark("disconnect_begin");
         runSwitch(minecraft, () -> {
             disconnectCurrentWorld(minecraft);
-            ServerData data = new ServerData("P2P 组世界（主客户端: " + primaryName + "）",
-                    "127.0.0.1:" + port, ServerData.Type.OTHER);
+            // 原版用 ServerAddress 建连，用 ServerData 记录快速加入目标。地图、路径点和按服
+            // 分组的客户端模组也会读 ServerData.ip。临时端口不能成为下一次启动的服务器地址。
+            ServerData data = new ServerData(logical.name(), logical.address(), ServerData.Type.OTHER);
+            SWITCHING.registerBridge(data, port);
             SwitchTelemetry.mark("login_begin");
             // startConnecting 内部还会无条件 disconnect；必须留在同一作用域内。
             ConnectScreen.startConnecting(new JoinMultiplayerScreen(new TitleScreen()), minecraft,

@@ -427,12 +427,12 @@ public final class MergeClient {
         }
         if (!merge.landing.pending()) return;
         var server = client.getCurrentServer();
-        int port = server == null ? 0 : WorldSwitcher.matchingTunnelPort(server.ip);
+        int port = server == null ? 0 : WorldSwitcher.matchingTunnelPort(server);
         // 中心从本次耐久检查点确认的离世玩家没有旧坐标地形。等匹配隧道 JOIN 即可释放合并，
         // 否则若落点还需与第三组合并，等待脚下地形和等待上一笔合并结束会互相阻塞。
         boolean ready = client.level != null && client.player != null
                 && client.getConnection() != null && client.getConnection().getConnection().isConnected()
-                && (merge.detachedLogin || (client.screen == null && client.level.hasChunkAt(client.player.blockPosition())));
+                && (merge.detachedLogin || (client.screen == null && WorldSwitcher.hasPlayerChunk(client.player)));
         if (merge.landing.confirm(port, ready)) {
             clearIfCurrent(merge);
             progress(conn, merge, "redirected", true);
