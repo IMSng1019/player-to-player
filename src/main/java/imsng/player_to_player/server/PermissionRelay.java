@@ -222,7 +222,8 @@ public final class PermissionRelay {
             for (UUID playerId : new java.util.TreeSet<>(group.members())) {
                 String name = ConnectionIdentity.nameOf(playerId);
                 ControlConnection connection = HelloHandler.connectionOf(playerId);
-                if (name == null || !name.matches("[A-Za-z0-9_]{1,16}") || connection == null || !connection.isOpen()) continue;
+                if (name == null || !name.matches("[A-Za-z0-9_]{1,16}") || connection == null || !connection.isOpen()
+                        || connection.isExitOnly()) continue;
                 JsonObject row = new JsonObject();
                 row.addProperty("uuid", playerId.toString());
                 row.addProperty("name", name);
@@ -267,7 +268,7 @@ public final class PermissionRelay {
         boolean sent = false;
         for (UUID member : members) {
             ControlConnection conn = HelloHandler.connectionOf(member);
-            if (conn != null && conn.isOpen()) {
+            if (conn != null && conn.isOpen() && !conn.isExitOnly()) {
                 conn.send(ControlMessage.of(MessageType.PERMISSION_RELAY, out));
                 sent = true;
             }

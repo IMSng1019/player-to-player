@@ -166,10 +166,13 @@ public final class WorldSession {
                     // 突发断线时旧游戏通道可能先于控制通知关闭。只接受本次成功 JOIN 的
                     // 原组，不能让旧服的迟到消息从主菜单或另一个登录界面拉回玩家。
                     boolean sameWait = id.equals(pendingSplit) && HANDOFF_PREPARATION.isPrepared();
+                    // 游戏隧道可能先断。旧主通过退出专线交回最终数据时，和突发失联一样，
+                    // 只有本次成功加入且未主动离开的成员才可以从等待页转入交接。
+                    boolean waiting = pendingSplit == null && recoveryReady(conn, source)
+                            && RECOVERY.waiting() && !leftDisconnectScreen(client);
                     boolean canPrepare = primaryLost
-                            ? sameWait || (pendingSplit == null && recoveryReady(conn, source)
-                                && (client.level != null || RECOVERY.waiting() && !leftDisconnectScreen(client)))
-                            : client.level != null || HANDOFF_PREPARATION.isPrepared();
+                            ? sameWait || waiting || (pendingSplit == null && recoveryReady(conn, source) && client.level != null)
+                            : client.level != null || HANDOFF_PREPARATION.isPrepared() || waiting;
                     if (context.clientRole() == ClientRole.SECONDARY && source.equals(context.groupId()) && canPrepare) {
                         accepted = HANDOFF_PREPARATION.prepare(id, source, () -> {
                             RECOVERY.clear();
@@ -1135,6 +1138,7 @@ public final class WorldSession {
         try {
             ControlConnection connection = replacement.connect();
             JsonObject hello = buildHello(playerId, playerName, ctx);
+            hello.addProperty("exitOnly", true);
             if (binding != null) hello.addProperty("exitBinding", binding.toString());
             ControlMessage ack = requestHello(connection, hello);
             if (!JsonUtil.getBoolean(ack.json(), "accepted", false)

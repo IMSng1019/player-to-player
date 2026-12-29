@@ -143,22 +143,34 @@ public final class HelloHandler implements MessageHandler {
                 ? NatInfo.fromJson(json.getAsJsonObject("nat"))
                 : NatInfo.UNKNOWN;
 
-        boolean exiting = json.has("exitBinding");
-        if (exiting && !requirePlay) {
+        // 离线兼容模式没有 PLAY 凭据，但同样需要区分“玩家重新上线”和“旧计算服只来收尾”。
+        // exitOnly 只缩小权限，绝不能用它绕过严格模式下的原登录配对。
+        boolean exiting = json.has("exitBinding") || JsonUtil.getBoolean(json, "exitOnly", false);
+        if (json.has("exitBinding") && !requirePlay) {
             // 原先要求配对的控制连接不能在重启或配置变化后无验证地升级为普通登录。
             reject(connection, message, "原登录凭据不可用，请重新加入物理服");
             return;
         }
         // 兼容离线模式仍可先标识连接，写入和在线表发布始终等上一代断连转换完成。
         // 严格模式在验证前必须保持未握手状态，连排队等待时也不能获得玩家权限。
-        if (!requirePlay) connection.setPeerId(clientId);
+        if (!requirePlay && !exiting) connection.setPeerId(clientId);
         ControlConnection previous;
         synchronized (sessionLock(clientId)) {
             if (requirePlay) {
                 if (!admitPlay(connection, message, clientId, playerName, mode, exiting)) return;
                 connection.setPeerId(clientId);
-                if (exiting) connection.restrictToExit();
+            } else if (exiting) {
+                // 离线兼容模式没有绑定凭据。迟到的收尾专线不能抢走已经重新进服的正常连接。
+                // 旧通道关闭事件可能比拨号稍晚，拒绝后沿用客户端已有的退出重试。
+                var live = ONLINE.get(clientId);
+                if (!"client".equals(mode) || json.has("monitorBinding")
+                        || live != null && live.isOpen() && !live.isExitOnly()) {
+                    reject(connection, message, "退出专线不能替换正在游戏的连接");
+                    return;
+                }
+                connection.setPeerId(clientId);
             }
+            if (exiting) connection.restrictToExit();
             // 新会话只有在已经开始的旧权威写完成后才发布；发布之后，旧排队任务
             // 会在 withCurrentSession 中看到连接身份不符并被拒绝。
             if (!exiting && score != null) {
@@ -193,7 +205,7 @@ public final class HelloHandler implements MessageHandler {
             P2PKeyGate.SERVER.forget(clientId);
             previous = ONLINE.put(clientId, connection);
             if (previous != null) MonitorAccess.SERVER.forget(previous);
-            if (!requirePlay && "client".equals(mode) && json.has("monitorBinding")) {
+            if (!exiting && !requirePlay && "client".equals(mode) && json.has("monitorBinding")) {
                 try {
                     UUID key = UUID.fromString(JsonUtil.getString(json, "monitorBinding", ""));
                     MonitorAccess.SERVER.control(connection, clientId, playerName, key);

@@ -51,6 +51,9 @@ public interface ControlConnection {
         throw new UnsupportedOperationException("此连接不支持退出重连");
     }
 
+    /** 只能办理退出事务的重连不会重新成为活跃玩家，也不能否决其他成员的故障接管。 */
+    default boolean isExitOnly() { return false; }
+
     /** 连接是否仍然可用。 */
     boolean isOpen();
 

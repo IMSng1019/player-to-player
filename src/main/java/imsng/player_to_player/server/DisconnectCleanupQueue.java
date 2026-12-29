@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 final class DisconnectCleanupQueue implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("player_to_player/server");
     private static final Runnable NO_CLEANUP = () -> { };
+    private static final long EXIT_RECONNECT_MILLIS = 1_200L;
     private record Job(UUID peer, Set<UUID> members, CompletableFuture<Void> done, PrimaryRecovery.Plan plan) { }
 
     private final ChunkRegistry registry;
@@ -66,21 +67,32 @@ final class DisconnectCleanupQueue implements AutoCloseable {
         Set<UUID> members = groups.membersOf(peer);
         Job job = new Job(peer, members.contains(peer) ? members : Set.of(peer), new CompletableFuture<>(), null);
         barriers.publish(peer, job.done());
-        return () -> {
-            if (recovery == null || job.members().size() < 2) {
-                enqueue(job);
+        if (recovery == null || job.members().size() < 2) return () -> enqueue(job);
+        var decision = barriers.openExitWindow(peer, job.members());
+        // 自动接替前给仍在运行的原计算进程一次交付最终包的机会。只在异常断主时启用，
+        // 不阻塞主线程、Netty 或其他组清理。正常 EXIT_BEGIN 到达时立即结束等待。
+        return () -> decision.completeOnTimeout(false, EXIT_RECONNECT_MILLIS, TimeUnit.MILLISECONDS).thenAccept(retained -> {
+            if (retained) {
+                // 仍处于 freezeForDisconnect，所有权和原组不变。BEGIN 接下来必须进入原有
+                // 的持久保护、成员应答、最终提交和选主流程，不能提前向旧主发放写权限。
+                job.done().complete(null);
+                LOGGER.info("[P2P-DIAG] event=recovery_exit_takeover group={} members={}", peer, job.members().size());
                 return;
             }
-            try {
-                recovery.prepare(peer, job.members()).whenComplete((plan, error) -> {
-                    if (error != null) LOGGER.warn("断主准备失败，保留正常断连恢复流程", error);
-                    enqueue(plan == null ? job : new Job(peer, job.members(), job.done(), plan));
-                });
-            } catch (RuntimeException failed) {
-                LOGGER.warn("无法投递断主准备，改走正常断连恢复流程", failed);
-                enqueue(job);
-            }
-        };
+            prepareRecovery(job);
+        });
+    }
+
+    private void prepareRecovery(Job job) {
+        try {
+            recovery.prepare(job.peer(), job.members()).whenComplete((plan, error) -> {
+                if (error != null) LOGGER.warn("断主准备失败，保留正常断连恢复流程", error);
+                enqueue(plan == null ? job : new Job(job.peer(), job.members(), job.done(), plan));
+            });
+        } catch (RuntimeException failed) {
+            LOGGER.warn("无法投递断主准备，改走正常断连恢复流程", failed);
+            enqueue(job);
+        }
     }
 
     private synchronized void enqueue(Job job) {

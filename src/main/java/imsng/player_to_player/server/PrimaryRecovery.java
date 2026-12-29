@@ -84,8 +84,14 @@ final class PrimaryRecovery {
                 });
     }
 
+    /** 已经开始接替后，旧主迟到的退出专线只能查询退出结果，不代表旧主恢复了游戏服务。 */
+    private static boolean backInGame(UUID source) {
+        var connection = HelloHandler.connectionOf(source);
+        return connection != null && !connection.isExitOnly();
+    }
+
     private Plan inspect(UUID source, Set<UUID> previous) {
-        if (!registry.isExitFrozen(source) || HelloHandler.connectionOf(source) != null) return null;
+        if (!registry.isExitFrozen(source) || backInGame(source)) return null;
         Map<UUID, Member> members = new HashMap<>();
         Map<ChunkKey, Long> checked = new HashMap<>();
         try {
@@ -157,7 +163,7 @@ final class PrimaryRecovery {
     }
 
     private boolean valid(Plan plan) {
-        if (!running.getAsBoolean() || HelloHandler.connectionOf(plan.source()) != null
+        if (!running.getAsBoolean() || backInGame(plan.source())
                 || System.nanoTime() - plan.started() >= TimeUnit.SECONDS.toNanos(30)) return false;
         for (var item : plan.members().entrySet()) {
             var member = item.getValue();

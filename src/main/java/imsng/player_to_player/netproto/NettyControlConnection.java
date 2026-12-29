@@ -129,6 +129,9 @@ final class NettyControlConnection extends SimpleChannelInboundHandler<ControlMe
     private volatile long lastReadNanos = System.nanoTime();
 
     @Override
+    public boolean isExitOnly() { return exitOnly; }
+
+    @Override
     public void restrictToExit() {
         if (!requireHandshake || environmentOnly || peerId == null) throw new IllegalStateException("退出通路尚未绑定玩家");
         exitOnly = true;

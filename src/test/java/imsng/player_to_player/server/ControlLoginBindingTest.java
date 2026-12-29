@@ -58,6 +58,27 @@ class ControlLoginBindingTest {
     }
 
     @Test
+    void exitOnlyHintCannotSubstituteForThePlayProof(@TempDir Path root) throws Exception {
+        var center = open(root, true);
+        var client = new ControlClient(host, center.boundPort());
+        try {
+            var body = new JsonObject();
+            body.addProperty("version", Protocol.VERSION);
+            body.addProperty("mode", "client");
+            body.addProperty("clientId", id.toString());
+            body.addProperty("playerName", profile.getName());
+            body.addProperty("exitOnly", true);
+            var response = client.connect().request(ControlMessage.of(MessageType.HELLO, body)).get(4, TimeUnit.SECONDS);
+            assertFalse(response.json().get("accepted").getAsBoolean());
+            assertNull(HelloHandler.connectionOf(id));
+        } finally {
+            client.close();
+            center.stop();
+            HelloHandler.clearAll();
+        }
+    }
+
+    @Test
     void controlMayArriveFirstButOnlyAnExactLoginCanPublish(@TempDir Path root) throws Exception {
         ControlServer center = open(root, true);
         var first = new ControlClient(host, center.boundPort());

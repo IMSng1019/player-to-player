@@ -293,9 +293,9 @@ public final class P2PServerService {
                             || !peerId.equals(requested.groupId())) {
                         return null;
                     }
-                    // 旧连接若已发布普通断连清理，必须等 ownership 释放与组表删除
-                    // 全部完成后再判断在线组/orphan，避免旧 release 删除新 BEGIN 的保护。
-                    disconnectCleanups.await(peerId);
+                    // 退出专线在窗口内完整匹配原组时，沿用已有冻结。否则必须等清理完成，
+                    // 之后再按存续组或孤儿凭证处理，不能让迟到的释放删除新 BEGIN 的保护。
+                    disconnectCleanups.awaitForExit(requested, groups, registry);
                     UUID currentPrimary = groups.primaryOf(requested.groupId());
                     boolean recoverOrphan = currentPrimary == null
                             && !groups.exists(requested.groupId());

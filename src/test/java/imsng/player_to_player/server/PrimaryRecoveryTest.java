@@ -64,6 +64,10 @@ class PrimaryRecoveryTest {
     private boolean staleTerrain;
 
     private ControlClient connect(UUID member) throws Exception {
+        return connect(member, false);
+    }
+
+    private ControlClient connect(UUID member, boolean exitOnly) throws Exception {
         var client = new ControlClient(loopback, control.boundPort());
         clients.add(client);
         client.on(MessageType.SPLIT_PREPARE, (conn, msg) -> {
@@ -82,8 +86,11 @@ class PrimaryRecoveryTest {
         hello.addProperty("clientId", member.toString());
         hello.addProperty("playerName", member.equals(primary) ? "Host" : member.equals(backup) ? "Backup" : "Follower");
         hello.addProperty("version", Protocol.VERSION);
-        assertTrue(connection.request(ControlMessage.of(MessageType.HELLO, hello))
-                .get(5, TimeUnit.SECONDS).json().get("accepted").getAsBoolean());
+        if (exitOnly) hello.addProperty("exitOnly", true);
+        var ack = connection.request(ControlMessage.of(MessageType.HELLO, hello))
+                .get(5, TimeUnit.SECONDS).json();
+        assertTrue(ack.get("accepted").getAsBoolean());
+        assertEquals(exitOnly, ack.get("exitOnly").getAsBoolean(), "退出重连不能作为普通玩家重新发布");
         return client;
     }
 
@@ -166,6 +173,89 @@ class PrimaryRecoveryTest {
         if (cleanup != null) cleanup.close();
         if (journal != null) journal.close();
         HelloHandler.clearAll();
+    }
+
+    private boolean offerExit(Set<UUID> members, Set<ChunkKey> claims) {
+        var manifest = new imsng.player_to_player.group.ExitManifest(
+                UUID.randomUUID(), primary, primary, members, claims);
+        var connection = HelloHandler.connectionOf(primary);
+        return HelloHandler.withCurrentSession(connection, () -> barrier.awaitForExit(manifest, groups, registry));
+    }
+
+    @Test
+    void aStaleExitReconnectCannotReplaceAnActiveGameSession(@TempDir Path root) throws Exception {
+        setup(root, true);
+        var prior = HelloHandler.connectionOf(primary);
+        var returning = new ControlClient(loopback, control.boundPort());
+        clients.add(returning);
+        var hello = new JsonObject();
+        hello.addProperty("version", Protocol.VERSION);
+        hello.addProperty("clientId", primary.toString());
+        hello.addProperty("playerName", "Host");
+        hello.addProperty("exitOnly", true);
+        var result = returning.connect().request(ControlMessage.of(MessageType.HELLO, hello))
+                .get(5, TimeUnit.SECONDS);
+        assertFalse(result.json().get("accepted").getAsBoolean());
+        assertSame(prior, HelloHandler.connectionOf(primary));
+        assertTrue(prior.isOpen());
+        assertFalse(registry.isExitFrozen(primary));
+        assertEquals(primary, registry.ownerOf(key));
+    }
+
+    @Test
+    void matchingExitRetainsTheFrozenGroupUntilTheOrdinaryCommit(@TempDir Path root) throws Exception {
+        setup(root, true);
+        disconnect();
+        connect(primary, true);
+        assertTrue(offerExit(Set.of(primary, backup, follower), Set.of(key)));
+        assertFalse(prepared.isDone(), "不能同时向同一成员发两笔互斥的交接请求");
+        assertEquals(primary, groups.primaryOf(primary));
+        assertEquals(primary, groups.groupOf(backup));
+        assertTrue(registry.isExitFrozen(primary));
+        assertEquals(primary, registry.ownerOf(key));
+        assertFalse(registry.tryClaim(key, backup).granted());
+        assertFalse(barrier.hasPending(primary));
+        assertFalse(assigned.isDone());
+        assertFalse(failure.isDone());
+    }
+
+    @Test
+    void differentClaimListCannotTakeTheExitShortcut(@TempDir Path root) throws Exception {
+        setup(root, true);
+        disconnect();
+        connect(primary, true);
+        confirm.complete(true);
+        assertFalse(offerExit(Set.of(primary, backup, follower), Set.of()));
+        assertEquals(backup, groups.groupOf(follower));
+        assertFalse(failure.isDone());
+    }
+
+    @Test
+    void differentMemberListCannotTakeTheExitShortcut(@TempDir Path root) throws Exception {
+        setup(root, true);
+        disconnect();
+        connect(primary, true);
+        confirm.complete(true);
+        assertFalse(offerExit(Set.of(primary, backup), Set.of(key)));
+        assertEquals(backup, groups.groupOf(follower));
+        assertFalse(failure.isDone());
+    }
+
+    @Test
+    void exitOnlyReconnectDuringRecoveryCannotEvictTheWaitingFollowers(@TempDir Path root) throws Exception {
+        setup(root, true);
+        disconnect();
+        prepared.get(5, TimeUnit.SECONDS);
+        var late = connect(primary, true);
+        assertEquals(MessageType.ERROR, late.connection().request(ControlMessage.of(MessageType.ROLE_REQUEST))
+                .get(5, TimeUnit.SECONDS).type());
+        confirm.complete(true);
+        awaitRelease();
+        assertEquals(backup.toString(), assigned.get(3, TimeUnit.SECONDS).json().get("primaryClientId").getAsString());
+        assertFalse(failure.isDone());
+        assertEquals(backup, groups.groupOf(follower));
+        assertThrows(ChunkRegistry.ExpiredExitRecovery.class, () -> registry.freezeOrRecoverForExit(
+                primary, Set.of(key), Set.of(primary, backup, follower), true));
     }
 
     @Test
