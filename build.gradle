@@ -41,6 +41,13 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	// 真实世界/分离测试会在同一测试 JVM 中装载大量类、编译探针并回放区块。
+	// 给长套件分批换进程，避免后面的 1654 列退出用例与此前多个世界争用测试堆。
+	// 不增加并行度，不改变常规单测和 Minecraft 计算进程的内存设置。
+	if (['p2pWorkerSmoke', 'p2pMetadataSmoke', 'p2pWorkerProductionEnvironment', 'p2pHostEnvironment']
+			.any { providers.gradleProperty(it).isPresent() }) {
+		forkEvery = 64
+	}
 	// 手动延长回环负载，普通构建仍跑秒级用例。两组测试用不同子目录保留汇总和重启样本。
 	if (providers.gradleProperty('p2pSoakSeconds').isPresent()) {
 		def duration = Integer.parseInt(providers.gradleProperty('p2pSoakSeconds').get())

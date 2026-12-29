@@ -723,7 +723,10 @@ class MetadataProcessSmokeTest {
         body.addProperty("operation", operation.toString());
         body.addProperty("revision", revision);
         body.addProperty("balance", balance);
-        JsonUtil.writeFileAtomic(node.working.resolve("mod-ledger.json"), body);
+        // 这是单请求信箱。上一次请求在回复前已经移出，不能让 Windows 上每刻打开的
+        // 旧文件和下一次原子替换抢同一个句柄。写完临时文件再投递，不在发布后重新开写。
+        Path request = Files.writeString(node.working.resolve(id + ".request.tmp"), JsonUtil.GSON.toJson(body));
+        Files.move(request, node.working.resolve("mod-ledger.json"), StandardCopyOption.ATOMIC_MOVE);
         return id;
     }
 
@@ -1384,7 +1387,6 @@ class MetadataProcessSmokeTest {
                         java.nio.file.Files.createFile(root.resolve(limited ? "spawn-restored" : "spawn-limited"));
                     }
 
-                    private String handled = "";
                     private int reported = -1;
 
                     private void ledgerTick(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
@@ -1402,16 +1404,21 @@ class MetadataProcessSmokeTest {
                             if (value != reported) {
                                 var update = new com.google.gson.JsonObject();
                                 update.addProperty("balance", value);
-                                imsng.player_to_player.util.JsonUtil.writeFileAtomic(root.resolve("mod-value.json"), update);
-                                reported = value;
+                                try {
+                                    imsng.player_to_player.util.JsonUtil.writeFileAtomic(root.resolve("mod-value.json"), update);
+                                    reported = value;
+                                } catch (java.nio.file.AccessDeniedException reading) {
+                                    // 父进程仍在采样上一版文件，下一个观察刻再尝试发布，不改变事务逻辑。
+                                    return;
+                                }
                             }
                         }
                         var input = root.resolve("mod-ledger.json");
                         if (!java.nio.file.Files.isRegularFile(input)) return;
                         var req = imsng.player_to_player.util.JsonUtil.readFile(input, com.google.gson.JsonObject.class);
                         String key = req.get("id").getAsString();
-                        if (handled.equals(key)) return;
-                        handled = key;
+                        java.nio.file.Files.move(input, root.resolve(key + ".request"),
+                                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                         var value = new net.minecraft.nbt.CompoundTag();
                         value.putInt("balance", req.get("balance").getAsInt());
                         var revision = req.get("revision").getAsLong();
