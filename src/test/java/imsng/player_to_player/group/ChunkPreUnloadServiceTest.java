@@ -22,6 +22,50 @@ class ChunkPreUnloadServiceTest {
             new ChunkKey("minecraft:overworld", -7, 0);
 
     @Test
+    void unloadDuringFailedTickDrainRemainsInTheIsolatedExitBundle() {
+        var releases = new AtomicInteger();
+        var service = service(false, false, true, releases, new AtomicReference<>(),
+                new CompletableFuture<>(), new AtomicInteger());
+        var ticks = new TickOutbox(1);
+        ticks.seal(CompletableFuture.failedFuture(new IllegalStateException("最后一帧失去回执")));
+        assertTrue(CompletableFuture.allOf(service.awaitQuiescent(), ticks.exitReady()).isCompletedExceptionally());
+        // 此时普通释放已冻结，退出清单还未建立。副端掉线使远处的区块在本地隔离前卸载。
+        var expected = new CompoundTag();
+        expected.putInt("stock", 13);
+        assertTrue(service.retainFrozenUnload(KEY, () -> expected));
+        var fallback = new java.util.HashMap<ChunkKey, CompoundTag>();
+        ticks.isolate();
+        service.sealForLocalExit(fallback::put);
+        assertEquals(expected, fallback.get(KEY));
+        assertEquals(0, releases.get());
+        assertTrue(ticks.drained().isCompletedExceptionally(), "本地副本不能替代中心确认");
+    }
+
+    @Test
+    void normalExitCollectsTheLastUnloadBeforeManifestWithoutWritingAfterRetirement() {
+        var service = service(false, false, true, new AtomicInteger(), new AtomicReference<>(),
+                new CompletableFuture<>(), new AtomicInteger());
+        var snapshots = new AtomicInteger();
+        java.util.function.Supplier<CompoundTag> capture = () -> {
+            var tag = new CompoundTag();
+            tag.putInt("version", snapshots.incrementAndGet());
+            return tag;
+        };
+        assertFalse(service.retainFrozenUnload(KEY, capture));
+        service.awaitQuiescent().join();
+        assertTrue(service.retainFrozenUnload(KEY, capture));
+        assertTrue(service.retainFrozenUnload(KEY, capture));
+        var preserved = new java.util.HashMap<ChunkKey, CompoundTag>();
+        service.freezeForExit();
+        service.drainFrozenSnapshots(preserved::put);
+        assertEquals(2, preserved.get(KEY).getInt("version"));
+        assertNull(service.snapshotForTransfer(KEY));
+        service.retireAfterTransfer();
+        assertFalse(service.retainFrozenUnload(KEY, capture));
+        assertEquals(2, snapshots.get(), "普通运行和退休后都不能额外序列化区块");
+    }
+
+    @Test
     void localFallbackKeepsLastSnapshotWithoutFabricatingReleaseAck() {
         CompletableFuture<Void> release = new CompletableFuture<>();
         AtomicInteger forgotten = new AtomicInteger();

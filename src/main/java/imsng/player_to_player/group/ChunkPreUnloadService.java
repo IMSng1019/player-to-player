@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -58,6 +59,8 @@ public final class ChunkPreUnloadService {
 
     /** 冻结后不再创建普通释放屏障，剩余区块由退出事务统一处理。 */
     private boolean exitFrozen;
+    /** 合并已交权的旧实例同样停止释放，但不得为新主保留或发布退出快照。 */
+    private boolean retired;
 
     private boolean shutdown;
     private CompletableFuture<Void> quiescentFuture;
@@ -351,6 +354,35 @@ public final class ChunkPreUnloadService {
         }
     }
 
+    /**
+     * 最后一笔普通释放结束后，时间帧可能仍在等回执，甚至已因掉线失败。此时既不能再发
+     * 普通释放，也没有可供 recordExitChunk 核对的退出清单。先在卸载现场留住完整快照，
+     * 等正常退出或本地隔离接手。原版世界只在服务端线程读取，不在状态锁内序列化。
+     */
+    boolean retainFrozenUnload(ChunkKey key, Supplier<CompoundTag> capture) {
+        synchronized (lock) {
+            if (!exitFrozen || shutdown || retired || !claimedPredicate.test(key)) return false;
+        }
+        CompoundTag snapshot = Objects.requireNonNull(capture.get());
+        synchronized (lock) {
+            // 隔离线程可能刚接走第一批快照。发布清单前的第二次收集与卸载都在服务端线程，
+            // 所以这里即使晚于 sealForLocalExit，也不会遗漏本次卸载。
+            if (!shutdown && !retired && claimedPredicate.test(key)) finalSnapshots.put(key, snapshot);
+        }
+        return true;
+    }
+
+    /** 上传队列已冻结后再移交，避免把退出快照作为旧主任期的普通实时修改发给中心。 */
+    void drainFrozenSnapshots(BiConsumer<ChunkKey, CompoundTag> retain) {
+        synchronized (lock) {
+            if (!exitFrozen || !barriers.isEmpty() || shutdown || retired) {
+                throw new IllegalStateException("退出清单尚未独占剩余区块");
+            }
+            finalSnapshots.forEach(retain);
+            finalSnapshots.clear();
+        }
+    }
+
     /** 显式冻结入口；只有没有在途屏障时才允许，主要供生命周期防御性调用。 */
     public void freezeForExit() {
         CompletableFuture<Void> quiescent;
@@ -374,7 +406,7 @@ public final class ChunkPreUnloadService {
      * 但原版停服仍需解除 holder 的卸载依赖。先把预卸载最后一帧交给本地退出包，
      * 再摘除屏障；不调用 uploadForgetter，迟到的旧 ACK 也不能清掉本地副本。
      */
-    void sealForLocalExit(java.util.function.BiConsumer<ChunkKey, CompoundTag> retain) {
+    void sealForLocalExit(BiConsumer<ChunkKey, CompoundTag> retain) {
         Map<ChunkKey, CompletableFuture<Void>> active;
         CompletableFuture<Void> quiescent;
         synchronized (lock) {
@@ -397,6 +429,7 @@ public final class ChunkPreUnloadService {
         synchronized (lock) {
             // 全部区块已经交给新主，无需也无权再走普通 release；原版本地保存/移除
             // 仍需继续，故成功结束依赖。普通关服绝不能调用这个接口跳过耐久写回。
+            retired = true;
             exitPreparing = true;
             freezeRequested = true;
             exitFrozen = true;

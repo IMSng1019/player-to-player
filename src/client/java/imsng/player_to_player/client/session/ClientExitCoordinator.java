@@ -13,6 +13,7 @@ import net.minecraft.client.gui.screens.ProgressScreen;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.network.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,6 +40,20 @@ public final class ClientExitCoordinator {
     private static final AtomicBoolean CLOSE_PROCESS_REQUESTED = new AtomicBoolean();
 
     private static volatile CompletableFuture<ExitBundle> bundleFuture;
+    private static volatile GameDisconnect pendingDisconnect;
+
+    /** 一次退出只清理本次游戏连接。原版断线回调和等待保存的后台线程共用完成信号。 */
+    private static final class GameDisconnect {
+        final ProgressScreen progress = new ProgressScreen(true);
+        final Connection connection;
+        final CompletableFuture<Void> done = new CompletableFuture<>();
+        boolean running; // 只在渲染线程读写，避免原版清理期间重入自身。
+
+        GameDisconnect(Minecraft minecraft) {
+            var listener = minecraft.getConnection();
+            connection = listener == null ? null : listener.getConnection();
+        }
+    }
 
     private ClientExitCoordinator() {
     }
@@ -56,6 +71,16 @@ public final class ClientExitCoordinator {
             return false;
         }
         if (ACTIVE.get()) {
+            // 控制链路先丢失时，计算服可能在隔离存档落盘之前就关闭游戏通道。此时继续
+            // 拦截原版清理会让 ClientLevel 每刻重复处理一次断线。只清掉本次已关闭的
+            // 游戏连接，保存进度、控制会话与计算服仍交给原退出流程收尾。
+            GameDisconnect step = pendingDisconnect;
+            if (step != null && minecraft.isSameThread() && !step.running && !step.done.isDone()
+                    && minecraft.screen == step.progress && step.connection != null && !step.connection.isConnected()
+                    && minecraft.getConnection() != null && minecraft.getConnection().getConnection() == step.connection) {
+                try { disconnectGame(minecraft, targetScreen, step, ExitKind.CLOSED_CONNECTION); }
+                catch (RuntimeException error) { LOGGER.warn("清理已关闭的游戏连接失败，继续保存计算服", error); }
+            }
             return true;
         }
         if (WorldSwitcher.isSwitching() || !isManagedWorld(minecraft)) {
@@ -126,8 +151,9 @@ public final class ClientExitCoordinator {
         if (!ACTIVE.compareAndSet(false, true)) {
             return; // 已有退出流程：后续退出/关闭请求继续被拦截
         }
-        ProgressScreen progress = new ProgressScreen(true);
-        minecraft.setScreen(progress);
+        GameDisconnect step = new GameDisconnect(minecraft);
+        pendingDisconnect = step;
+        minecraft.setScreen(step.progress);
         CompletableFuture<ExitBundle> finalBundle = new CompletableFuture<>();
         bundleFuture = finalBundle;
         long workflowStartedNanos = System.nanoTime();
@@ -135,19 +161,19 @@ public final class ClientExitCoordinator {
         // 游戏连接已经关闭时必须尽快解除本地 ClientLevel，否则原版每 tick 都会重复
         // handleDisconnection。ACTIVE 仍保留控制通道和独立计算服的全部退出保护。
         if (kind == ExitKind.CLOSED_CONNECTION) {
-            try { disconnectGame(minecraft, sourceScreen, progress, kind); }
+            try { disconnectGame(minecraft, sourceScreen, step, kind); }
             catch (RuntimeException error) { LOGGER.warn("清理已断开的原版连接失败，继续保存计算服", error); }
         }
         // 退出需要等待持久化和服务端确认，
         // 且同一条线程上还要等区块批次 ACK 上行完成 —— 属长驻阻塞任务，必须走专用线程：
         // 若它占住有界 io 池的名额，等待的批次上传任务反而排不上队，自我死锁。
         ThreadPools.startBlocking("client-exit", () -> runWorkflow(
-                minecraft, sourceScreen, progress, kind, finalBundle,
+                minecraft, sourceScreen, step, kind, finalBundle,
                 workflowStartedNanos));
     }
 
     private static void runWorkflow(Minecraft minecraft, Screen sourceScreen,
-                                    ProgressScreen progress, ExitKind kind,
+                                    GameDisconnect step, ExitKind kind,
                                     CompletableFuture<ExitBundle> finalBundle,
                                     long workflowStartedNanos) {
         UUID shutdownId = UUID.randomUUID();
@@ -170,7 +196,7 @@ public final class ClientExitCoordinator {
                     begin.manifest().playerIds().size(), prepareMillis, beginMillis);
 
             if (!gameClosed) {
-                disconnectGame(minecraft, sourceScreen, progress, kind);
+                disconnectGame(minecraft, sourceScreen, step, kind);
                 gameClosed = true;
             }
             LOGGER.info("[P2P-DIAG] event=client_exit_stop_worker tx={} elapsed_ms={}",
@@ -243,7 +269,7 @@ public final class ClientExitCoordinator {
                 notice = "中心服与本地退出包均未确认。请保留世界运行目录并联系管理员核对存档。";
             }
             try {
-                if (!gameClosed) disconnectGame(minecraft, sourceScreen, progress, ExitKind.DIRECT_DISCONNECT);
+                if (!gameClosed) disconnectGame(minecraft, sourceScreen, step, ExitKind.DIRECT_DISCONNECT);
             } catch (RuntimeException error) {
                 LOGGER.warn("本地隔离后清理原版连接失败", error);
             } finally {
@@ -256,6 +282,7 @@ public final class ClientExitCoordinator {
     private static void finish(Minecraft minecraft, Screen sourceScreen, ExitKind kind, String notice) {
         minecraft.execute(() -> {
             bundleFuture = null;
+            pendingDisconnect = null;
             ACTIVE.set(false);
             if (CLOSE_PROCESS_REQUESTED.getAndSet(false)) {
                 BYPASS_STOP.set(true);
@@ -276,9 +303,13 @@ public final class ClientExitCoordinator {
         });
     }
 
-    private static void disconnectGame(Minecraft minecraft, Screen sourceScreen, ProgressScreen progress, ExitKind kind) {
-        CompletableFuture<Void> disconnected = new CompletableFuture<>();
+    private static void disconnectGame(Minecraft minecraft, Screen sourceScreen, GameDisconnect step, ExitKind kind) {
+        // Minecraft.disconnect 会清空渲染任务队列。如果原版断线回调先执行，后台等待的
+        // 任务即使被清空，也会由同一份 done 唤醒。迟到或重入的任务不能再清理第二次。
+        CompletableFuture<Void> disconnected = step.done;
         Runnable close = () -> {
+            if (disconnected.isDone() || step.running) return;
+            step.running = true;
             try {
                 if (kind == ExitKind.PAUSE_DISCONNECT) {
                     BYPASS_PAUSE_DISCONNECT.set(true);
@@ -286,10 +317,10 @@ public final class ClientExitCoordinator {
                     ((PauseScreenAccessor) sourceScreen)
                             .player_to_player$invokeOnDisconnect();
                     // 原版方法会立即切标题页；最终提交前继续显示保存进度。
-                    minecraft.setScreen(progress);
+                    minecraft.setScreen(step.progress);
                 } else {
                     BYPASS_DISCONNECT.set(true);
-                    minecraft.disconnect(progress);
+                    minecraft.disconnect(step.progress);
                 }
                 disconnected.complete(null);
             } catch (Throwable t) {
@@ -299,11 +330,12 @@ public final class ClientExitCoordinator {
                 // 在进入目标方法前异常，也必须撤销许可，避免下一次关闭绕过屏障。
                 BYPASS_PAUSE_DISCONNECT.set(false);
                 BYPASS_DISCONNECT.set(false);
+                step.running = false;
             }
         };
         // 网络断开有时就在渲染线程处理连接回调，此时不能排队再等待自身执行。
         if (minecraft.isSameThread()) close.run();
-        else minecraft.execute(close);
+        else if (!disconnected.isDone()) minecraft.execute(close);
         disconnected.join();
     }
 

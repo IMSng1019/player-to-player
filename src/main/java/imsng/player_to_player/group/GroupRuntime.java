@@ -590,6 +590,8 @@ public final class GroupRuntime {
                         Set<imsng.player_to_player.registry.ChunkKey> chunks =
                                 PresyncStore.includeUnconsumed(claims.freezeForExit());
                         uploads.freezeForExit();
+                        // 等待逐刻回执时已卸载的列不会再参加停服保存。先接走其快照，再发布清单。
+                        preUnloads.drainFrozenSnapshots(uploads::enqueue);
                         Set<UUID> players = new HashSet<>();
                         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                             players.add(player.getUUID());

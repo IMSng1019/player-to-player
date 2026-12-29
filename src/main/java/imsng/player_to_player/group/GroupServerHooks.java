@@ -138,6 +138,13 @@ public final class GroupServerHooks {
             }
             // 释放回执可能在前一次 isClaimed 和这里之间到达。此时不能把已交还的列再当成漏捕。
             if (preUnloads.isReleasing(key) || !claims.isClaimed(key) || GroupRuntime.writerRetired()) return;
+            try {
+                // 普通释放和退出清单之间也可能发生卸载，尤其是断线后副端的远处加载票消失时。
+                if (preUnloads.retainFrozenUnload(key, () -> ChunkState.snapshot(level, chunk))) return;
+            } catch (RuntimeException error) {
+                LOGGER.error("退出清单生成前的卸载区块快照捕获失败: {}", key.asString(), error);
+                return;
+            }
             LOGGER.error("预卸载屏障未覆盖到 CHUNK_UNLOAD，启动防御性可靠提交: {}",
                     key.asString());
             preUnloads.begin(key, true,
