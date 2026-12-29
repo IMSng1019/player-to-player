@@ -103,6 +103,19 @@ public final class WorldSavedData {
         });
     }
 
+    /**
+     * 有些世界标识在第一名玩家登录中心时才生成，可能迟于最初的环境预检。只在启动前
+     * 从计算角色已获准读取的最新清单中取值；旧清单缺项不是删除指令，标识也不进入回传表。
+     * 除已验证的 Xaero 标识外，要求服主写明文件全名，声明父目录不能扩大到其它文本文件。
+     */
+    private static boolean startupMarker(String relative, String path, List<String> centerPaths) {
+        if (relative.contains("/") || relative.contains("\\") || relative.startsWith(".")) return false;
+        String name = relative.toLowerCase(Locale.ROOT);
+        if (!name.endsWith(".id") && !name.endsWith(".txt")) return false;
+        if (!relative.equals("xaeromap.txt") && !centerPaths.contains(path)) return false;
+        return POLICY.includes("world/" + relative) && EnvironmentUploadStore.allowed(path, List.of(path));
+    }
+
     private static boolean readOnly(String path, List<String> centerPaths, List<String> writablePaths) {
         return EnvironmentUploadStore.allowed(path, centerPaths) && !EnvironmentUploadStore.allowed(path, writablePaths);
     }
@@ -166,15 +179,19 @@ public final class WorldSavedData {
         String prefix = EnvironmentRuntimeIdentity.normalizeWorldPath(worldPath) + "/";
         Index base = read(save);
         Map<String, Entry> desired = new TreeMap<>();
+        var markers = new TreeMap<String, Entry>();
         latest.files().forEach((path, entry) -> {
             if (!path.startsWith(prefix)) return;
             String relative = path.substring(prefix.length());
             if (managedRelative(relative) || (shared && SavedDataPaths.sharedVanilla(relative)))
                 desired.put(relative, entry);
+            else if (startupMarker(relative, path, centerPaths))
+                markers.put(relative, entry);
         });
         Set<String> paths = new TreeSet<>(base.files().keySet());
         paths.addAll(base.installing());
         paths.addAll(desired.keySet());
+        paths.addAll(markers.keySet());
         // 同机旧主的地图和命令存储可能既不在这次清单中也没有旧索引。先按正常冲突流程保留副本，
         // 再移出活动目录。关闭共享时仅忘记共享基线，绝不撤销原版文件。
         if (shared) {
@@ -205,14 +222,14 @@ public final class WorldSavedData {
             // Windows 上大小写不同的两个清单路径可能指向同一文件，不能先安装再作为旧路径删除。
             if (!destinations.add(save.resolve(path)))
                 throw new IOException("模组存档在当前文件系统存在同名路径: " + path);
-            Entry remote = desired.get(path);
+            Entry remote = markers.getOrDefault(path, desired.get(path));
             Entry local = inspect(save, path);
             if (Objects.equals(remote, local)) continue;
             // 仅本地发生变化时保留未上传的文件；中心版本仍作为下一次 CAS 的基础。
             // 存档丢失则从中心修复，不能把启动前的不完整缓存反传为删除操作。
             // 显式声明为中心维护的文件需在升主前恢复权威内容。即便仅本机改过，也先走下方
             // 的冲突备份再替换。更细粒度的可回传路径仍保留未交付的本地进度。
-            boolean readOnly = (shared && SavedDataPaths.sharedVanilla(path))
+            boolean readOnly = markers.containsKey(path) || (shared && SavedDataPaths.sharedVanilla(path))
                     || readOnly(prefix + path, centerPaths, writablePaths);
             if (!readOnly && local != null && Objects.equals(base.files().get(path), remote)
                     && !base.installing().contains(path)) continue;
@@ -232,7 +249,11 @@ public final class WorldSavedData {
                 EnvironmentDirectoryTransaction.verify(staging, expected);
             }
             EnvironmentDirectoryTransaction.requireCurrent(current);
-            write(save, base.files(), observed.keySet());
+            // 启动标识逐次与中心比较，旧副本按摘要保留。即使上次安装被中断，也不依赖任何
+            // 本地标识基线。索引只收录原有受管记录，避免把只读身份误作下一轮的删除或回传。
+            var installing = new TreeSet<>(observed.keySet());
+            installing.removeAll(markers.keySet());
+            write(save, base.files(), installing);
             for (String path : observed.keySet()) {
                 EnvironmentDirectoryTransaction.requireCurrent(current);
                 Entry local = observed.get(path);
@@ -256,7 +277,7 @@ public final class WorldSavedData {
                         throw new IOException("模组冲突副本校验失败: " + backup);
                     LOGGER.warn("中心模组数据已更改，保留本地冲突副本: {}", backup);
                 }
-                if (!desired.containsKey(path)) Files.delete(file);
+                if (!changed.containsKey(prefix + path)) Files.delete(file);
                 else {
                     Files.createDirectories(file.getParent());
                     replace(staging.resolve(prefix + path), file);

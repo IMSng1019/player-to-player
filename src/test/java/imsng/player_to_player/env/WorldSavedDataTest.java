@@ -21,6 +21,47 @@ class WorldSavedDataTest {
     private static final String WORLD = "saves/custom";
     private static final String FILE = WORLD + "/data/mod.dat";
 
+    @Test void worldIdentityCreatedAfterPreflightWinsOnPromotionWithoutAnyUploadRights() throws Exception {
+        var key = WORLD + "/xaeromap.txt";
+        // 预检时中心还没有文件，第一次物理登录后才产生 ID。旧计算目录可能已经另选了编号。
+        WorldSavedData.recordInitial(save);
+        write(save.resolve("xaeromap.txt"), "id:-101");
+        var source = Map.of(key, "id:202");
+        WorldSavedData.refresh(save, WORLD, manifest(source), () -> true, prepare(source),
+                List.of(), List.of(WORLD), false);
+        assertEquals("id:202", read("xaeromap.txt"));
+        assertEquals("id:-101", read(WorldSavedData.CONFLICTS + "/" + Sha256.hex("id:-101") + "/xaeromap.txt"));
+        assertFalse(WorldSavedData.isManaged(key, WORLD), "主端不得通过整个世界的白名单修改身份");
+        assertFalse(WorldSavedData.startupFiles(save, WORLD).containsKey(key));
+        WorldSavedData.refresh(save, WORLD, manifest(source), () -> true,
+                (folder, files) -> fail("相同的身份不必重复下载"));
+        update(Map.of());
+        assertEquals("id:202", read("xaeromap.txt"), "未发布本项的快照不能作为删除本机身份的依据");
+    }
+
+    @Test void explicitReadOnlyWorldMarkersUseExactRootFilesAndDoNotAdoptOtherTextOrCode() throws Exception {
+        String id = WORLD + "/other.id", text = WORLD + "/realm.txt";
+        var files = Map.of(id, "123", text, "abc", WORLD + "/notes.txt", "private",
+                WORLD + "/world.jar", "code", WORLD + "/hook.js", "code", WORLD + "/.hidden.txt", "hidden",
+                WORLD + "/playerdata/user.txt", "player");
+        WorldSavedData.refresh(save, WORLD, manifest(files), () -> true, prepare(files),
+                List.of(WORLD, text, id, WORLD + "/world.jar", WORLD + "/hook.js",
+                        WORLD + "/.hidden.txt", WORLD + "/playerdata/user.txt"), List.of(), false);
+        assertEquals("123", read("other.id"));
+        assertEquals("abc", read("realm.txt"));
+        for (var extra : List.of("notes.txt", "world.jar", "hook.js", ".hidden.txt", "playerdata/user.txt"))
+            assertFalse(Files.exists(save.resolve(extra)), extra);
+        assertTrue(WorldSavedData.startupFiles(save, WORLD).isEmpty());
+    }
+
+    @Test void damagedMarkerDownloadCannotChangeTheInstalledWorldId() throws Exception {
+        write(save.resolve("xaeromap.txt"), "id:old");
+        assertThrows(IOException.class, () -> WorldSavedData.refresh(save, WORLD,
+                manifest(Map.of(WORLD + "/xaeromap.txt", "id:new")), () -> true,
+                (folder, changes) -> write(folder.resolve(WORLD + "/xaeromap.txt"), "wrong")));
+        assertEquals("id:old", read("xaeromap.txt"));
+    }
+
     @Test void managedWorldDocumentsUseSegmentBoundariesAndKeepDimensionIdentity() throws Exception {
         var files = new TreeMap<String, String>();
         for (String path : List.of("data.dat", "data/quests.json", "data/map_widgets.dat",
