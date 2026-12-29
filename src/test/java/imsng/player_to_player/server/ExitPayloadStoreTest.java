@@ -44,6 +44,20 @@ class ExitPayloadStoreTest {
     Path temporary;
 
     @Test
+    void playerIdentityMismatchFailsBeforeStagingOrPublishingAnExitDecision() throws Exception {
+        ExitPayloadStore store = store(new ArrayList<>(), new ArrayList<>(), new AtomicBoolean(), false);
+        var other = PlayerStateNbt.decodeValidated(validPlayer());
+        other.putUUID("UUID", UUID.randomUUID());
+        assertFalse(store.stagePlayer(manifest(), CLIENT, PlayerStateNbt.encode(other)));
+        assertTrue(store.stagePlayer(manifest(), CLIENT, validPlayer()), "没有 UUID 的原版旧档仍应兼容");
+        // 已经存在的旧格式暂存或写盘后的损坏也要在组装复合记录时拒绝，不能提交后才发现。
+        Files.write(temporary.resolve(SHUTDOWN.toString()).resolve("players").resolve(CLIENT + ".nbt.gz"),
+                PlayerStateNbt.encode(other));
+        assertThrows(IllegalStateException.class, () -> store.prepareCommit(manifest(), explicit(Set.of())));
+        assertThrows(IllegalStateException.class, () -> store.apply(manifest(), explicit(Set.of())));
+    }
+
+    @Test
     void stagedPayloadsSurviveStoreRecreationAndApplyTogether() throws Exception {
         byte[] player = validPlayer();
         byte[] chunk = new byte[]{4, 5, 6};

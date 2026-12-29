@@ -115,7 +115,7 @@ public final class PresyncReceiver {
             registerOwnership.run();
             for (var player : stagedPlayers.entrySet()) {
                 // 直到中心 COMMIT 以后才发布。进度文件必须在连接通过登录屏障前就绪。
-                var materialized = PlayerStateNbt.decodeValidated(Files.readAllBytes(player.getValue()));
+                var materialized = PlayerStateNbt.decodeForPlayer(Files.readAllBytes(player.getValue()), player.getKey());
                 PlayerProgress.install(playerDataDir.getParent(), player.getKey(), materialized);
                 Files.move(player.getValue(), playerDataDir.resolve(player.getKey() + ".dat"),
                         StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

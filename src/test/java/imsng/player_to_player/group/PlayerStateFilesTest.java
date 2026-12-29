@@ -64,6 +64,23 @@ class PlayerStateFilesTest {
     }
 
     @Test
+    void wrongIdentityCannotReplaceEitherPlayerFileOrBecomeExitFallback() throws Exception {
+        var world = Files.createDirectories(tempDir.resolve("world"));
+        var players = Files.createDirectories(world.resolve("playerdata"));
+        var earlier = playerAt(-10, 70, 12);
+        earlier.putUUID("UUID", PLAYER_ID);
+        writeLevel(world.resolve("level.dat"), earlier, 300);
+        var wrong = playerAt(40, 90, -1);
+        wrong.putUUID("UUID", UUID.randomUUID());
+        assertThrows(IOException.class, () -> PlayerStateFiles.installAuthoritative(world, PLAYER_ID, wrong));
+        assertEquals(PLAYER_ID, read(world.resolve("level.dat")).getCompound("Data").getCompound("Player").getUUID("UUID"));
+        NbtIo.writeCompressed(wrong, players.resolve(PLAYER_ID + ".dat"));
+        byte[] selected = PlayerStateFiles.readFinalPlayerData(players, PLAYER_ID, PlayerStateNbt.encode(earlier));
+        assertEquals(earlier, PlayerStateNbt.decodeValidated(selected));
+        assertThrows(IOException.class, () -> PlayerStateFiles.readFinalPlayerData(players, PLAYER_ID, PlayerStateNbt.encode(wrong)));
+    }
+
+    @Test
     void stoppedServerPlayerFileOverridesEarlierInMemorySnapshot() throws Exception {
         Path playerDir = tempDir.resolve("playerdata");
         Files.createDirectories(playerDir);

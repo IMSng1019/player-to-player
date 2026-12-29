@@ -35,6 +35,7 @@ public final class PlayerStateFiles {
             throw new IOException("安装玩家状态所需参数不完整");
         }
 
+        PlayerStateNbt.verifyIdentity(playerState, playerId);
         Path levelFile = saveDir.resolve("level.dat");
         Path levelOldFile = saveDir.resolve("level.dat_old");
         CompoundTag level = readAndInstallEmbeddedPlayer(levelFile, playerState);
@@ -82,7 +83,7 @@ public final class PlayerStateFiles {
         if (Files.isRegularFile(file)) {
             try {
                 byte[] bytes = Files.readAllBytes(file);
-                PlayerStateNbt.decodeValidated(bytes);
+                PlayerStateNbt.decodeForPlayer(bytes, playerId);
                 return bytes;
             } catch (Exception e) {
                 if (fallback == null) {
@@ -92,7 +93,7 @@ public final class PlayerStateFiles {
         }
         if (fallback != null) {
             try {
-                PlayerStateNbt.decodeValidated(fallback);
+                PlayerStateNbt.decodeForPlayer(fallback, playerId);
                 return fallback.clone();
             } catch (Exception e) {
                 throw new IOException("最终玩家状态与内存兜底均不可用: " + playerId, e);

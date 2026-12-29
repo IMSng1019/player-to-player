@@ -38,8 +38,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(PlayerList.class)
 public abstract class PlayerListMixin {
-    // 物理服用于原版准入的临时实体可能晚于计算服被移除。若已载入完整的权威快照，
-    // 原版离开时不得把旧背包、旧统计和旧进度覆盖回中心。首登和未接管的服务器仍走原版。
+    // 中心负责原版准入的临时实体可能晚于计算服被移除。旧档还没有金织进度标签，中心也
+    // 可能没有装上计算端的物品与玩家扩展，不能把临时对象重新序列化后覆盖原件。
+    // 首次建档由 PlayerDataHandlers 在首次权威请求时完成。普通单机和计算服仍走原版。
     @org.spongepowered.asm.mixin.Unique
     private final java.util.Set<ServerPlayer> player_to_player$lobbyPlayers =
             java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
@@ -74,9 +75,7 @@ public abstract class PlayerListMixin {
     private void player_to_player$restoreVehicleTime(ServerPlayer player, CallbackInfoReturnable<CompoundTag> cir) {
         if (GroupRuntime.isManagedLevel(player.serverLevel())) {
             ChunkTimestamps.shiftVehicle(cir.getReturnValue(), -MetadataClient.centerTimeOffset());
-        } else if (imsng.player_to_player.metadata.MetadataService.isAuthorityActive(player.server)
-                && cir.getReturnValue() != null && cir.getReturnValue().contains(
-                        imsng.player_to_player.group.PlayerProgress.KEY, net.minecraft.nbt.Tag.TAG_COMPOUND)) {
+        } else if (imsng.player_to_player.metadata.MetadataService.isAuthorityActive(player.server)) {
             player_to_player$lobbyPlayers.add(player);
         }
     }

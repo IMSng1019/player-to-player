@@ -58,8 +58,6 @@ public final class PlayerDataClient {
         if (response.binary().length == 0) {
             throw new IOException("物理服务器返回的玩家数据为空");
         }
-        CompoundTag tag = PlayerStateNbt.decodeValidated(response.binary());
-        PlayerStateNbt.verifyIdentity(tag, playerId);
-        return tag;
+        return PlayerStateNbt.decodeForPlayer(response.binary(), playerId);
     }
 }

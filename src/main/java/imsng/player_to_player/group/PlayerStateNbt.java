@@ -85,6 +85,13 @@ public final class PlayerStateNbt {
         return tag;
     }
 
+    /** 目标玩家确定时统一使用此入口。暂存和最终发布都必须检查，不能等到 WAL 已提交才拒绝。 */
+    public static CompoundTag decodeForPlayer(byte[] gzipNbt, UUID player) throws IOException {
+        var tag = decodeValidated(gzipNbt);
+        verifyIdentity(tag, player);
+        return tag;
+    }
+
     /** 旧档可能未携带 UUID；有该字段时必须与目标玩家一致，且类型符合原版约定。 */
     public static void verifyIdentity(CompoundTag tag, UUID player) throws IOException {
         if (tag.contains("UUID") && (!tag.hasUUID("UUID") || !player.equals(tag.getUUID("UUID"))))

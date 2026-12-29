@@ -61,6 +61,49 @@ class PlayerDataFileStoreTest {
     }
 
     @Test
+    void legacyProfileWithAnotherPlayersIdentityCannotDisplaceThisPlayersFile() throws Exception {
+        byte[] before = PlayerStateNbt.encode(playerAt(-29.0));
+        Path file = Files.write(tempDir.resolve(PLAYER_ID + ".dat"), before);
+        var wrong = playerAt(7.0);
+        wrong.putUUID("UUID", UUID.randomUUID());
+        assertFalse(PlayerDataFileStore.write(tempDir, PLAYER_ID, PlayerStateNbt.encode(wrong)));
+        assertArrayEquals(before, Files.readAllBytes(file));
+    }
+
+    @Test
+    void concurrentFirstJoinsPublishExactlyOneStartingSnapshot() throws Exception {
+        var first = PlayerStateNbt.encode(playerAt(10));
+        var second = PlayerStateNbt.encode(playerAt(20));
+        var signal = new java.util.concurrent.CompletableFuture<Void>();
+        var a = signal.thenApplyAsync(ignored -> PlayerDataFileStore.initialize(tempDir, PLAYER_ID, first));
+        var b = signal.thenApplyAsync(ignored -> PlayerDataFileStore.initialize(tempDir, PLAYER_ID, second));
+        signal.complete(null);
+        var one = a.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        var two = b.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        assertTrue(one ^ two);
+        Path file = tempDir.resolve(PLAYER_ID + ".dat");
+        assertArrayEquals(one ? first : second, Files.readAllBytes(file));
+        // 同一次登录迟到的初始副本不得覆盖已经开始游戏的玩家数据。
+        var progress = PlayerStateNbt.encode(playerAt(31));
+        assertTrue(PlayerDataFileStore.write(tempDir, PLAYER_ID, progress));
+        assertFalse(PlayerDataFileStore.initialize(tempDir, PLAYER_ID, first));
+        assertArrayEquals(progress, Files.readAllBytes(file));
+    }
+
+    @Test
+    void firstJoinCannotFillAFileReservedForCheckpointReplay() throws Exception {
+        Path file = tempDir.resolve(PLAYER_ID + ".dat");
+        UUID tx = UUID.randomUUID();
+        assertTrue(PlayerDataFileStore.reserve(file, tx));
+        try {
+            assertFalse(PlayerDataFileStore.initialize(tempDir, PLAYER_ID, PlayerStateNbt.encode(playerAt(10))));
+            assertFalse(Files.exists(file));
+        } finally {
+            PlayerDataFileStore.release(file, tx);
+        }
+    }
+
+    @Test
     void invalidStateDoesNotReplaceExistingFile() throws Exception {
         Path file = tempDir.resolve(PLAYER_ID + ".dat");
         NbtIo.writeCompressed(playerAt(5.0), file);

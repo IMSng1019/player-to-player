@@ -161,7 +161,15 @@ public final class PlayerDataHandlers {
                             ServerPlayer online = server.getPlayerList().getPlayer(playerId);
                             byte[] initial = online == null ? null : captureOnline(online);
                             ThreadPools.io().execute(() -> {
-                                if (initial != null && Files.notExists(file) && !PlayerDataFileStore.pending(file)) {
+                                // 物理登录实体不再在离开时覆盖存档。副端切换游戏连接后原实体就会消失，
+                                // 所以必须在首次下发前发布同一份初始快照，不能让主端再次从占位玩家采样。
+                                UUID peer = conn.peerId();
+                                if (peer == null || !conn.isOpen() || HelloHandler.connectionOf(peer) != conn
+                                        || !authorized(peer, playerId)) {
+                                    conn.send(error(request, "stale_session", "玩家初始化期间会话或组已经变更"));
+                                    return;
+                                }
+                                if (initial != null && PlayerDataFileStore.initialize(file.getParent(), playerId, initial)) {
                                     sendPlayerData(conn, request, playerId, initial, "初次加入");
                                 } else {
                                     sendDiskPlayerData(conn, request, playerId, false);
@@ -180,7 +188,7 @@ public final class PlayerDataHandlers {
                 return;
             }
             byte[] encoded = Files.readAllBytes(file);
-            var saved = PlayerStateNbt.decodeValidated(encoded);
+            var saved = PlayerStateNbt.decodeForPlayer(encoded, playerId);
             if (!saved.contains(imsng.player_to_player.group.PlayerProgress.KEY)) {
                 // 迁移旧世界时只读取本玩家的原版附属文件，不能从某位旧主的环境缓存猜测。
                 imsng.player_to_player.group.PlayerProgress.importLegacy(file.getParent().getParent(), playerId, saved);

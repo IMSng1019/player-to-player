@@ -593,6 +593,22 @@ class MetadataProcessSmokeTest {
     private void verifySharedDocuments(WorkerNode a, WorkerNode b, Path center, int port,
                                        Path fixture, Path players) throws Exception {
         Path world = center.resolve("world");
+        if (!sharedDocuments) {
+            // 旧版原版世界还没有金织的进度标签。中心读取该档案只为原版登录，不能把在线占位
+            // 玩家重新序列化后的内容抢先写回，否则主端第一次拉取时已经丢失第三方扩展。
+            var id = UUID.nameUUIDFromBytes("legacy-lobby".getBytes(StandardCharsets.UTF_8));
+            var original = net.minecraft.nbt.TagParser.parseTag(
+                    "{DataVersion:3700,Dimension:\"minecraft:overworld\",Pos:[89.5d,75.0d,12.5d]}");
+            original.putUUID("UUID", id);
+            original.putInt("worker_only:level", 91);
+            var file = players.resolve(id + ".dat");
+            NbtIo.writeCompressed(original, file);
+            var bytes = Files.readAllBytes(file);
+            perform(center, -4);
+            var after = NbtIo.readCompressed(file, net.minecraft.nbt.NbtAccounter.create(1 << 20));
+            assertEquals(91, after.getInt("worker_only:level"), "中心临时玩家覆盖了旧版的模组扩展");
+            assertArrayEquals(bytes, Files.readAllBytes(file), "初始化计算服之前旧玩家文件必须保持原样");
+        }
         waitUntil("两组主世界和下界均已读取初始值", Duration.ofSeconds(15),
                 () -> observed(a.working, "data") == 10 && observed(b.working, "nether") == 110);
         perform(a.working, 21);

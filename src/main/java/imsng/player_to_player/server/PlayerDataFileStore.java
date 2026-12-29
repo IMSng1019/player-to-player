@@ -70,7 +70,7 @@ public final class PlayerDataFileStore {
                 try (var input = Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     byte[] raw = input.readNBytes((int) PlayerStateNbt.MAX_PLAYER_NBT_BYTES + 1);
                     if (raw.length > PlayerStateNbt.MAX_PLAYER_NBT_BYTES) return false;
-                    var tag = PlayerStateNbt.decodeValidated(raw);
+                    var tag = PlayerStateNbt.decodeForPlayer(raw, id);
                     imsng.player_to_player.group.PlayerProgress.install(dir.getParent(), id, tag);
                 }
                 return true;
@@ -89,6 +89,16 @@ public final class PlayerDataFileStore {
      */
     public static boolean write(Path dataDir, UUID playerId, byte[] gzipNbt) {
         return writeIfAllowed(dataDir, playerId, gzipNbt, () -> true);
+    }
+
+    /**
+     * 首次登录只能填充确定不存在的玩家文件。与实时上行、退出及检查点共用玩家锁。
+     * 并发初始化中输掉竞争的一方须重新读取获胜版本，不能把自己的临时玩家发给计算端。
+     */
+    static boolean initialize(Path dataDir, UUID playerId, byte[] initial) {
+        Path file = dataDir.resolve(playerId + ".dat");
+        return writeIfAllowed(dataDir, playerId, initial,
+                () -> Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS));
     }
 
     /**
@@ -128,9 +138,7 @@ public final class PlayerDataFileStore {
             // 必须先完成解压限额及玩家字段校验；失败时不能触碰已有玩家存档。
             // 上传内容本身已是原版玩家文件使用的 gzip NBT，校验通过后直接复用原字节，
             // 避免每秒把同一份玩家状态重新压缩。以下锁、刷盘与替换顺序仍为原有耐久屏障。
-            var validated = PlayerStateNbt.decodeValidated(gzipNbt);
-            if (validated.contains(imsng.player_to_player.group.PlayerProgress.KEY))
-                PlayerStateNbt.verifyIdentity(validated, playerId);
+            var validated = PlayerStateNbt.decodeForPlayer(gzipNbt, playerId);
             Files.createDirectories(dataDir);
             Files.deleteIfExists(tmp);
             Files.write(tmp, gzipNbt);

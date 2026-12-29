@@ -93,7 +93,7 @@ public final class ExitPayloadStore
             return false;
         }
         try {
-            PlayerStateNbt.decodeValidated(gzipNbt);
+            PlayerStateNbt.decodeForPlayer(gzipNbt, playerId);
             writeRebuildable(playerPath(manifest.shutdownId(), playerId), gzipNbt);
             return true;
         } catch (Exception e) {
@@ -186,7 +186,7 @@ public final class ExitPayloadStore
             for (UUID playerId : manifest.playerIds().stream().sorted().toList()) {
                 byte[] data = Files.readAllBytes(
                         playerPath(manifest.shutdownId(), playerId));
-                PlayerStateNbt.decodeValidated(data);
+                PlayerStateNbt.decodeForPlayer(data, playerId);
                 if (!playerWriter.write(playerId, data)) {
                     throw new IOException("正式玩家数据写入失败: " + playerId);
                 }
@@ -224,7 +224,7 @@ public final class ExitPayloadStore
             for (UUID playerId : manifest.playerIds().stream().sorted().toList()) {
                 byte[] data = Files.readAllBytes(
                         playerPath(manifest.shutdownId(), playerId));
-                PlayerStateNbt.decodeValidated(data);
+                PlayerStateNbt.decodeForPlayer(data, playerId);
                 players.put(playerId, data);
             }
 
@@ -258,7 +258,7 @@ public final class ExitPayloadStore
     private void applyDurable(ExitCommitPayload payload) throws IOException {
         for (UUID playerId : payload.manifest().playerIds().stream().sorted().toList()) {
             byte[] data = payload.playerData().get(playerId);
-            PlayerStateNbt.decodeValidated(data);
+            PlayerStateNbt.decodeForPlayer(data, playerId);
             if (!playerWriter.write(playerId, data)) {
                 throw new IOException("正式玩家数据写入失败: " + playerId);
             }

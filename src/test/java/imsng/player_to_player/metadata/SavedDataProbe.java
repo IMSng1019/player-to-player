@@ -60,6 +60,24 @@ final class SavedDataProbe {
                     ((AttachmentTarget) world).setAttached(attachment, value);
                     world.getDataStorage().save();
                 }
+                // 真实 PlayerList 加载和全量存盘，模拟中心准入玩家被 save-all 或断开连接保存。
+                // 测试玩家未开始游戏，计算专属扩展在中心没有对应的保存回调。
+                private void saveLobby(MinecraftServer server) throws Exception {
+                    var profile = new com.mojang.authlib.GameProfile(
+                            java.util.UUID.nameUUIDFromBytes("legacy-lobby".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                            "LegacyLobby");
+                    var player = new net.minecraft.server.level.ServerPlayer(server, server.overworld(), profile,
+                            net.minecraft.server.level.ClientInformation.createDefault());
+                    var list = server.getPlayerList();
+                    var loaded = list.load(player);
+                    if (loaded == null || loaded.getInt("worker_only:level") != 91)
+                        throw new IllegalStateException("尚未加载旧档");
+                    player.setPos(5, 70, 6);
+                    list.getPlayers().add(player);
+                    try { list.saveAll(); }
+                    finally { list.getPlayers().remove(player); }
+                }
+
                 private void tick(MinecraftServer server) throws Exception {
                     var root = FabricLoader.getInstance().getGameDir();
                     var over = server.overworld();
@@ -104,6 +122,8 @@ final class SavedDataProbe {
                                 update(over, command);
                                 update(nether, command + 100);
                             }
+                        } else if (command == -4) {
+                            saveLobby(server);
                         } else if (command == -3) {
                             lateRead = state(over, "last_minute").progress;
                         } else if (command == -2) {
