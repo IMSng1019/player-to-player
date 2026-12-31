@@ -79,6 +79,27 @@ class CheckpointNbtTest {
         }
     }
 
+    @Test void presyncContentMatchesThePreviousEncoderForMixedAndMissingRootClocks() throws Exception {
+        var random = new Random(84);
+        for (int i = 0; i < 120; i++) {
+            var tag = sample(random);
+            if (i % 3 == 1) tag.remove("LastUpdate");
+            if (i % 3 == 2) tag.putString("LastUpdate", "legacy");
+            if (i % 4 == 1) tag.remove("InhabitedTime");
+            if (i % 4 == 2) tag.putInt("InhabitedTime", 111);
+            if (i % 4 == 3) tag.putString("InhabitedTime", "mod");
+            var original = tag.copy();
+            var previous = CheckpointNbt.ordered(tag);
+            if (previous.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
+                previous.remove("LastUpdate");
+                if (previous.contains("InhabitedTime", net.minecraft.nbt.Tag.TAG_LONG)) previous.remove("InhabitedTime");
+            }
+            assertArrayEquals(ChunkUploadService.compress(previous), CheckpointNbt.compressContent(tag));
+            assertArrayEquals(ChunkUploadService.compress(CheckpointNbt.ordered(tag)), CheckpointNbt.compress(tag));
+            assertEquals(original, tag);
+        }
+    }
+
     @Test void onlyRootClocksMayBeExcludedFromBaseComparison() throws Exception {
         var column = sample(new Random(341));
         var hash = referenceHash(column);

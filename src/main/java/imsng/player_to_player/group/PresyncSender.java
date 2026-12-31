@@ -367,32 +367,33 @@ public final class PresyncSender {
     }
 
     private EncodedChunk encode(ChunkKey key, CompoundTag tag, boolean checkpoint) {
-        Long stamp = null, inhabited = null;
-        CompoundTag content = early ? CheckpointNbt.ordered(tag) : tag;
-        if (tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG)) {
-            // 普通预同步只拆 LastUpdate。提前暂存时可同时拆出居住时间，避免玩家周围每列
-            // 都因这一项计数增长而重传。只操作独立根节点，嵌套字段和列表仍参与摘要。
-            stamp = tag.getLong("LastUpdate");
-            if (early) {
-                content.remove("LastUpdate");
-                if (tag.contains("InhabitedTime", net.minecraft.nbt.Tag.TAG_LONG)) {
-                    inhabited = tag.getLong("InhabitedTime");
-                    content.remove("InhabitedTime");
-                }
-            } else {
+        Long stamp = tag.contains("LastUpdate", net.minecraft.nbt.Tag.TAG_LONG) ? tag.getLong("LastUpdate") : null;
+        Long inhabited = early && stamp != null && tag.contains("InhabitedTime", net.minecraft.nbt.Tag.TAG_LONG)
+                ? tag.getLong("InhabitedTime") : null;
+        byte[] gzip;
+        byte[] full;
+        if (early) {
+            // 预存和最终检查点按完全相同的字段顺序写出。直接遍历独立快照，避免在冻结窗口
+            // 为每列构造另一棵 TreeMap/ListTag，也不对源 NBT 做临时删除再还原。
+            try {
+                gzip = CheckpointNbt.compressContent(tag);
+                full = !checkpoint ? null : stamp == null ? gzip : CheckpointNbt.compress(tag);
+            } catch (IOException invalid) {
+                throw new IllegalStateException("有序预同步 NBT 编码失败: " + key, invalid);
+            }
+        } else {
+            // 普通预同步沿用原字节顺序，只拆 LastUpdate，中心无需识别提前暂存的时间帧。
+            CompoundTag content = tag;
+            if (stamp != null) {
                 content = new CompoundTag();
                 for (String field : tag.getAllKeys()) {
                     if (!field.equals("LastUpdate")) content.put(field, tag.get(field));
                 }
             }
+            gzip = ChunkUploadService.compress(content);
+            if (gzip == null) throw new IllegalStateException("预同步 NBT 压缩失败: " + key);
+            full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(tag);
         }
-        byte[] gzip = ChunkUploadService.compress(content);
-        if (gzip == null) throw new IllegalStateException("预同步 NBT 压缩失败: " + key);
-        if (early && checkpoint && stamp != null) {
-            content.putLong("LastUpdate", stamp);
-            if (inhabited != null) content.putLong("InhabitedTime", inhabited);
-        }
-        byte[] full = !checkpoint ? null : stamp == null ? gzip : ChunkUploadService.compress(early ? content : tag);
         return new EncodedChunk(key, full, gzip, new SentChunk(Sha256.hex(gzip), stamp, inhabited));
     }
 

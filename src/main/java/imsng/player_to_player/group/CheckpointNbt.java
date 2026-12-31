@@ -74,9 +74,21 @@ public final class CheckpointNbt {
     }
 
     /** 完整时间帧必须包含两个时钟。原版负责根标签、字符串兼容处理和 gzip 封装。 */
-    static byte[] compress(CompoundTag tag) throws IOException {
+    public static byte[] compress(CompoundTag tag) throws IOException {
+        return compress(tag, false);
+    }
+
+    /**
+     * 预同步时只拆分真正的根时钟。没有长整数 LastUpdate 就整列保留，避免把模组自定义
+     * 同名字段或旧档的其他类型值当成可单独校正的时间。与完整检查点共用同一有序写入器。
+     */
+    static byte[] compressContent(CompoundTag tag) throws IOException {
+        return compress(tag, tag.contains("LastUpdate", Tag.TAG_LONG));
+    }
+
+    private static byte[] compress(CompoundTag tag, boolean skipClocks) throws IOException {
         var bytes = new ByteArrayOutputStream(4096);
-        NbtIo.writeCompressed(new OrderedRoot(tag, false), bytes);
+        NbtIo.writeCompressed(new OrderedRoot(tag, skipClocks), bytes);
         return bytes.toByteArray();
     }
 
@@ -113,7 +125,8 @@ public final class CheckpointNbt {
     }
 
     private static void writeField(CompoundTag tag, String name, DataOutput out, boolean skipClocks) throws IOException {
-        if (skipClocks && ("LastUpdate".equals(name) || "InhabitedTime".equals(name))) return;
+        if (skipClocks && ("LastUpdate".equals(name) || "InhabitedTime".equals(name))
+                && tag.contains(name, Tag.TAG_LONG)) return;
         Tag item = tag.get(name);
         out.writeByte(item.getId());
         if (item.getId() == Tag.TAG_END) return;

@@ -819,10 +819,10 @@ public final class ChunkDataHandlers implements ChunkWriteback.Batched {
         if (tag == null) return null;
         if (stamp == null) return inhabited == null ? content : null;
         if (tag.contains("LastUpdate") || (inhabited != null && tag.contains("InhabitedTime"))) return null;
-        tag = imsng.player_to_player.group.CheckpointNbt.ordered(tag);
+        // decodeValidatedChunk 返回独立对象，直接校正它的根时钟，避免再复制全部区段和附件。
         tag.putLong("LastUpdate", stamp);
         if (inhabited != null) tag.putLong("InhabitedTime", inhabited);
-        return imsng.player_to_player.group.ChunkUploadService.compress(tag);
+        return imsng.player_to_player.group.CheckpointNbt.compress(tag);
     }
 
     /** 断主接管只从已写入、可解码且到达 FULL 的目标列启动，缺失数据不能凭种子猜测。 */
