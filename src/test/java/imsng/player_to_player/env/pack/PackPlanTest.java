@@ -93,6 +93,67 @@ public class PackPlanTest {
         return PackPlan.inspect(root, PackRules.parse(rules), EnvironmentPathPolicy.create(List.of()), Set.of());
     }
 
+    @Test void unknownWorkersDefaultToOneHostOnlyOnNewCenters() throws Exception {
+        var fresh = root.resolve("new.json");
+        var server = imsng.player_to_player.core.NodeMode.SERVER;
+        imsng.player_to_player.config.GlobalConfig.loadOrCreate(fresh, server);
+        assertTrue(imsng.player_to_player.util.JsonUtil.parseObject(Files.readString(fresh))
+                .get("automaticCompatibility").getAsBoolean(), "新建中心默认对未知计算模组保守运行");
+        var previous = Files.writeString(root.resolve("existing.json"), "{\"mode\":\"server\",\"singleComputeGroup\":false}");
+        imsng.player_to_player.config.GlobalConfig.loadOrCreate(previous, server);
+        assertFalse(imsng.player_to_player.util.JsonUtil.parseObject(Files.readString(previous))
+                .get("automaticCompatibility").getAsBoolean(), "老中心保持现有分组策略，允许显式启用");
+    }
+
+    @Test void declarationsArePinnedToTheExactJarAndRejectAmbiguousRules() throws Exception {
+        mod(root, "engine", "machines", "server", "");
+        String key = "machines@" + plan("{}").artifacts().get("mods/engine.jar").sha256();
+        String approved = "{\"simulationScopes\":{\"" + key + "\":\"chunk\"}}";
+        assertDoesNotThrow(() -> plan(approved).requireValid());
+        for (String bad : List.of(approved.replace(key, "machines"), approved.replace(key, "machines@1.0.0"),
+                approved.replace("chunk", "global-ish"), approved.replace("\"chunk\"", "true"),
+                approved.replace("\"chunk\"", "\"chunk\",\"" + key + "\":\"single\"")))
+            assertThrows(IOException.class, () -> PackRules.parse(bad));
+    }
+
+    @Test void onlyTheWorkerProfileCanRequireSingleOrSharedSimulation() throws Exception {
+        mod(root, "server-console", "management", "server", "");
+        mod(root, "client-hud", "render", "client", "");
+        mod(root, "proxy_server-bridge", "bridge", "server", "");
+        mod(root, "api", "fabric-api", "*", "");
+        mod(root, "self", "player_to_player", "*", "");
+        mod(root, "server_client-machines", "machines", "server", scope("chunk"));
+        assertEquals("", plan("{}").simulation().restriction(true, false));
+        mod(root, "score", "score", "*", scope("shared"));
+        var shared = plan("{}").simulation();
+        assertEquals("score=SHARED", shared.restriction(true, false));
+        assertEquals("", shared.restriction(true, true));
+        mod(root, "logic", "logic", "server", "");
+        var unknown = plan("{}");
+        assertEquals("logic=UNKNOWN", unknown.simulation().restriction(true, true));
+        assertEquals("", unknown.simulation().restriction(false, true));
+        String rule = "{\"simulationScopes\":{\"logic@" + unknown.artifacts().get("mods/logic.jar").sha256()
+                + "\":\"chunk\"}}";
+        assertEquals("", plan(rule).simulation().restriction(true, true));
+        mod(root, "logic", "logic", "server", ",\"description\":\"updated without a version bump\"");
+        assertEquals("logic=HASH_CHANGED", plan(rule).simulation().restriction(true, true));
+        mod(root, "logic", "logic", "server", scope("chunk"));
+        assertEquals("logic=HASH_CHANGED", plan(rule).simulation().restriction(false, true));
+    }
+
+    @Test void nestedSingleWriterCannotBeWeakenedEvenByAnApprovedRoot() throws Exception {
+        Files.write(Files.createDirectories(root.resolve("mods")).resolve("parent.jar"),
+                jar("parent", "1.0", "server", scope("chunk"), jar("storage", "1.0", "*", scope("single"), null)));
+        var profile = plan("{}").simulation();
+        assertEquals("storage=SINGLE", profile.restriction(false, true));
+        mod(root, "typo", "typo", "server", scope("typo"));
+        assertThrows(IOException.class, () -> plan("{}"));
+    }
+
+    private static String scope(String value) {
+        return ",\"custom\":{\"player_to_player:simulation\":\"" + value + "\"}";
+    }
+
     @Test void reportExplainsWhichResolvedModulesBlockUnattendedWorldTicks() throws Exception {
         mod(root, "shared", "common_mod", "*", "");
         mod(root, "client-hud", "view_only", "client", "");

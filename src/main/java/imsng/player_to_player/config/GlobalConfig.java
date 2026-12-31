@@ -89,6 +89,12 @@ public final class GlobalConfig {
     public boolean singleComputeGroup = false;
 
     /**
+     * 未声明演算范围的计算模组默认共用一台主端。旧文件没有该项时保留原有选主方式，
+     * 只在首次生成中心配置时开启。singleComputeGroup 始终优先，任何分析都不能将其关闭。
+     */
+    public boolean automaticCompatibility = false;
+
+    /**
      * 副端进入组世界后，可用物理内存达到该阈值才提前加载一个计算 JVM。
      * 设为 0 或负值关闭预热。这个门槛只影响本机资源消耗，不改变中心的选主判定。
      */
@@ -262,6 +268,7 @@ public final class GlobalConfig {
         }
         GlobalConfig config = new GlobalConfig();
         config.mode = defaultMode.id();
+        config.automaticCompatibility = defaultMode == NodeMode.SERVER;
         config.save(path);
         LOGGER.info("已生成默认总配置: {} (mode={})", path, config.mode);
         return config;

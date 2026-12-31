@@ -17,7 +17,7 @@ import java.util.zip.ZipFile;
 
 /** 单个容器的声明。只读取 fabric.mod.json 和 jars 明确引用的成员，分析阶段不装载模组类。 */
 record FabricPackage(String id, Version version, String side, String hash, Set<String> provides,
-                     List<Dependency> dependencies, List<FabricPackage> children) {
+                     List<Dependency> dependencies, List<FabricPackage> children, SimulationProfile.Scope scope) {
     record Dependency(String kind, String id, List<String> expressions, List<VersionPredicate> predicates) {
         boolean accepts(Version version) {
             return predicates.stream().anyMatch(rule -> rule.test(version));
@@ -108,7 +108,7 @@ record FabricPackage(String id, Version version, String side, String hash, Set<S
                 }
             }
             return new FabricPackage(id, version, side, hash, Set.copyOf(aliases), List.copyOf(dependencies),
-                    List.copyOf(children));
+                    List.copyOf(children), SimulationProfile.declaration(json));
         } catch (VersionParsingException | RuntimeException malformed) {
             throw new IOException("Fabric 模组描述或版本约束无效", malformed);
         }

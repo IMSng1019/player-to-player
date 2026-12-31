@@ -37,6 +37,7 @@ public final class PackPlan {
     private final List<String> errors = new ArrayList<>();
     private final List<String> warnings = new ArrayList<>();
     private final boolean canSimulateAtCenter;
+    private final SimulationProfile simulation;
 
     public static PackPlan inspect(Path root, PackRules rules, EnvironmentPathPolicy policy,
                                    Set<String> enabledPacks) throws IOException {
@@ -101,6 +102,7 @@ public final class PackPlan {
             }
         }
         var platform = RoleDependencies.platform(loaderVersion);
+        SimulationProfile profile = null;
         Map<String, Map<Target, Pin>> versions = new TreeMap<>();
         for (Target target : Target.values()) {
             var roots = new ArrayList<FabricPackage>();
@@ -114,6 +116,7 @@ public final class PackPlan {
                     errors.add(target + " 缺少必装模组 " + required + "，请检查角色与排除表");
             }
             var resolved = new RoleDependencies(target, platform, errors, warnings).resolve(roots);
+            if (target == PRIMARY_CLIENT) profile = SimulationProfile.inspect(artifacts, resolved, rules);
             var expected = new TreeMap<String, Pin>();
             resolved.forEach((id, mod) -> {
                 Pin pin = new Pin(mod.version().getFriendlyString(), mod.hash());
@@ -125,6 +128,7 @@ public final class PackPlan {
         }
         // 无人时让中心打开完整世界，相当于把同一存档交给另一套服务端。逐个比较实际解析到的
         // 模组 ID、版本和内容，包括内嵌依赖。仅渲染或中转端使用的模块两边都为空，不影响演算。
+        this.simulation = profile;
         boolean compared = validate.contains(SERVER) && validate.contains(PRIMARY_CLIENT);
         var different = new ArrayList<String>();
         for (var entry : versions.entrySet()) {
@@ -302,6 +306,7 @@ public final class PackPlan {
 
     /** 仅表示解析出的服务端模组一致。外部服务、自建配置和脚本的语义仍需服主验证。 */
     public boolean canSimulateAtCenter() { return canSimulateAtCenter; }
+    public SimulationProfile simulation() { return simulation; }
 
     public Map<String, Artifact> artifacts() { return Collections.unmodifiableMap(artifacts); }
     public Map<String, Pin> pins(Target role) { return pins.getOrDefault(role, Map.of()); }

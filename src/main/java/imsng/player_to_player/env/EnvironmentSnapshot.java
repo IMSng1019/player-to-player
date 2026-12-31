@@ -49,6 +49,12 @@ public final class EnvironmentSnapshot {
         return plan != null && plan.canSimulateAtCenter();
     }
 
+    /** 无法证明计算角色的历史快照只在显式启用自动兼容时回退，不能依据中转的副本推断。 */
+    public String simulationRestriction(boolean automatic, boolean sharedDocuments) {
+        return plan == null || plan.simulation() == null ? (automatic ? "missing_profile" : "")
+                : plan.simulation().restriction(automatic, sharedDocuments);
+    }
+
     public String snapshotId() {
         return snapshotId;
     }

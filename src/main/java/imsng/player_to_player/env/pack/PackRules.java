@@ -17,7 +17,8 @@ import java.util.*;
  */
 public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Target>> pathRoles,
                         Map<String, String> pathOwners, Map<String, String> packOwners,
-                        Set<String> lockstepMods, boolean shareUnknownConfigs) {
+                        Set<String> lockstepMods, boolean shareUnknownConfigs,
+                        Map<String, SimulationProfile.Scope> simulationScopes) {
     public static final String FILE = "environment-rules.json";
 
     public static PackRules load(Path file) throws IOException {
@@ -33,6 +34,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
         Map<String, Set<Target>> mods = new TreeMap<>(), paths = new TreeMap<>();
         Map<String, String> owners = new TreeMap<>(), packs = new TreeMap<>();
         Set<String> pins = new TreeSet<>(), fields = new HashSet<>();
+        Map<String, SimulationProfile.Scope> scopes = new TreeMap<>();
         // 兼容未编写规则的旧整合包。已识别的私有归属和全局排除始终优先于此开关。
         boolean share = true;
         try (var reader = new JsonReader(new StringReader(body))) {
@@ -77,6 +79,18 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
                         while (reader.hasNext()) pins.add(validateId(string(reader)));
                         reader.endArray();
                     }
+                    case "simulationScopes" -> {
+                        reader.beginObject();
+                        while (reader.hasNext()) {
+                            String key = reader.nextName();
+                            // 相同的模组版本号也可能对应多份不同的 JAR。更新后必须重新评估。
+                            if (!key.matches("[a-z][a-z0-9_-]{1,63}@[0-9a-f]{64}"))
+                                throw new IOException("计算范围必须绑定 模组ID@SHA-256");
+                            if (scopes.putIfAbsent(key, SimulationProfile.Scope.parse(string(reader))) != null)
+                                throw new IOException("重复的计算范围 " + key);
+                        }
+                        reader.endObject();
+                    }
                     case "shareUnknownConfigs" -> share = reader.nextBoolean();
                     default -> throw new IOException(FILE + " 未知字段 " + field);
                 }
@@ -87,7 +101,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
             throw new IOException(FILE + " 字段格式错误", invalid);
         }
         return new PackRules(Map.copyOf(mods), Map.copyOf(paths), Map.copyOf(owners), Map.copyOf(packs),
-                Set.copyOf(pins), share);
+                Set.copyOf(pins), share, Map.copyOf(scopes));
     }
 
     private static String string(JsonReader in) throws IOException {

@@ -18,7 +18,7 @@ import static imsng.player_to_player.env.ModPrefixResolver.Target.*;
  * 本机宿主和分发源分离。启动工具在 Fabric 发现前选择 JAR，preLaunch 只做二次核验。
  * 不在运行中卸载容器或修改 Loader 内部集合，不给已应用的 Mixin 制造虚假的卸载状态。
  */
-record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPolicy policy) {
+record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPolicy policy, String simulationReason) {
     private static volatile Map<String, ClientEnvironmentCompatibility.LoadedMod> centerMods;
 
     static HostEnvironment inspect(Path game, String loader, boolean allRoles) throws IOException {
@@ -29,10 +29,15 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         Path settings = paths.globalConfig();
         ManagedPath.check(settings);
         Target role = SERVER;
+        // 无配置时预览新建中心的默认值；现有文件缺字段则保留旧版策略。检查工具始终只读总配置。
+        boolean automatic = true, single = false, shared = false;
         var exclusions = new ArrayList<String>();
         if (!Files.notExists(settings, LinkOption.NOFOLLOW_LINKS)) {
             try {
                 var config = JsonUtil.parseObject(Files.readString(settings));
+                automatic = JsonUtil.getBoolean(config, "automaticCompatibility", false);
+                single = JsonUtil.getBoolean(config, "singleComputeGroup", false);
+                shared = JsonUtil.getBoolean(config, "sharedWorldDocuments", false);
                 String mode = JsonUtil.getString(config, "mode", "");
                 if (mode.equalsIgnoreCase("proxy_server")) role = PROXY_SERVER;
                 else if (!mode.equalsIgnoreCase("server")) throw new IOException("专用服务器模式必须是 server 或 proxy_server");
@@ -57,7 +62,9 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         var plan = PackPlan.inspect(root, rules, policy, Set.of(), roles, loader);
         writeReport(paths.environmentReport(), plan);
         plan.requireValid();
-        return new HostEnvironment(root, role, plan, policy);
+        String reason = single ? "configured" : plan.simulation() == null ? ""
+                : plan.simulation().restriction(automatic, shared);
+        return new HostEnvironment(root, role, plan, policy, reason);
     }
 
     /** 服主主动检查时列出将参与分端的路径，不复制 JAR、配置和世界数据，也不新建正式快照。 */
@@ -91,8 +98,12 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         ManagedPath.check(report.getParent());
         ManagedPath.check(report);
         ManagedPath.check(report.resolveSibling(report.getFileName() + ".tmp"));
-        JsonUtil.writeFileAtomic(report, Map.of("artifacts", plan.artifacts(),
-                "errors", plan.errors(), "warnings", plan.warnings()));
+        Map<String, Object> result = new TreeMap<>();
+        result.put("artifacts", plan.artifacts());
+        result.put("errors", plan.errors());
+        result.put("warnings", plan.warnings());
+        if (plan.simulation() != null) result.put("simulation", plan.simulation());
+        JsonUtil.writeFileAtomic(report, result);
     }
 
     /**

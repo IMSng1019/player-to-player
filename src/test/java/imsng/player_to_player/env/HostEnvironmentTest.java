@@ -26,6 +26,19 @@ class HostEnvironmentTest {
         PackPlanTest.mod(root,"base","base","*","");
     }
 
+    @Test void effectivePolicyMatchesFreshAndExistingServerConfigWithoutEditingIt() throws Exception {
+        var fresh = HostEnvironment.inspect(root, "0.19.3", false);
+        assertEquals("base=UNKNOWN", fresh.simulationReason());
+        assertFalse(Files.exists(paths.globalConfig()));
+        var report = JsonUtil.parseObject(Files.readString(paths.environmentReport()));
+        var modules = report.getAsJsonObject("simulation").getAsJsonObject("modules");
+        assertEquals(Set.of("base", "sim"), modules.keySet());
+        Files.writeString(paths.globalConfig(), "{\"mode\":\"server\"}");
+        assertEquals("", HostEnvironment.inspect(root, "0.19.3", false).simulationReason());
+        Files.writeString(paths.globalConfig(), "{\"mode\":\"server\",\"singleComputeGroup\":true}");
+        assertEquals("configured", HostEnvironment.inspect(root, "0.19.3", false).simulationReason());
+    }
+
     @Test void separateImmutableDirectoriesArePreparedWithoutTouchingSource() throws Exception {
         var env = HostEnvironment.inspect(root, "0.19.3", true);
         assertEquals(SERVER,env.role());

@@ -51,7 +51,7 @@ public final class EnvironmentPublisher {
         fingerprint = Sha256.hex(JsonUtil.GSON.toJson(List.of(new TreeMap<>(rules.pathOwners()),
                 sorted(rules.pathRoles()), sorted(rules.modRoles()), new TreeMap<>(rules.packOwners()),
                 new TreeSet<>(rules.lockstepMods()),
-                rules.shareUnknownConfigs(), policy.exclusions(), plan.artifacts().entrySet().stream().map(
+                rules.shareUnknownConfigs(), new TreeMap<>(rules.simulationScopes()), policy.exclusions(), plan.artifacts().entrySet().stream().map(
                 item -> List.of(item.getKey(), item.getValue().sha256(), new TreeSet<>(item.getValue().roles()))).toList())));
         checked = plan;
         return plan;

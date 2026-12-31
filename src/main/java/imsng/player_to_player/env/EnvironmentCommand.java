@@ -22,6 +22,15 @@ public final class EnvironmentCommand {
             long count = env.plan().artifacts().values().stream().filter(item -> item.roles().contains(role)).count();
             System.out.println(role + " 顶层 JAR 数 " + count);
         }
+        if (env.role() == ModPrefixResolver.Target.SERVER && env.plan().simulation() != null) {
+            var scopes = env.plan().simulation().modules();
+            long unknown = scopes.values().stream().filter(scope ->
+                    scope == imsng.player_to_player.env.pack.SimulationProfile.Scope.UNKNOWN).count();
+            System.out.println("按当前文件启动预计" + (env.simulationReason().isEmpty() ? "允许多组演算"
+                    : "限制单组演算，原因 " + env.simulationReason()) + "，未声明的计算组件数 " + unknown);
+            if (unknown != 0 && env.simulationReason().isEmpty())
+                System.out.println("沿用旧版分组策略。请查看报告中的 simulation，或启用 automaticCompatibility。");
+        }
         if (args[0].equals("check")) {
             env.preview();
             System.out.println("文件分发预览 " + new P2PPaths(game).environmentFilesReport());
