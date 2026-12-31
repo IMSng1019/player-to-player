@@ -8,6 +8,7 @@ import net.minecraft.server.MinecraftServer;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -71,6 +72,16 @@ public final class GlobalData {
 
     public static Snapshot snapshot(MinecraftServer server, ResourceLocation id) {
         return GlobalTransactions.current(server, id);
+    }
+
+    /**
+     * 供受管服主线程在每刻读取一组相关文档。下线、切换任期或暂停演算时返回空 Optional，
+     * 调用方应留到下一刻重试。返回的 Map 中即使文档尚未创建也有对应的零修订号快照。
+     * 读取成功不代表后续提交一定有效，写入时仍独立校验版本和组归属。
+     */
+    public static Optional<Map<ResourceLocation, Snapshot>> snapshotsIfReady(
+            MinecraftServer server, Set<ResourceLocation> ids) {
+        return GlobalTransactions.snapshotsIfReady(server, ids);
     }
 
     /**

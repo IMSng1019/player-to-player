@@ -46,6 +46,20 @@ public final class TeamBudget {
 - `COMMITTED` 表示已写入中心元数据日志。网络中断时，使用同一操作号、预期版本和目标值重试。`REPLAYED` 返回原始回执，即使其他组已经修改过数据，也不会把旧值重新应用。`CONFLICT` 返回当时的权威状态，重新计算后用新操作号提交。
 - 每份值按 NBT 内存估算上限为 128 KiB。最多 128 份文档，总预算 2 MiB，仍受元数据快照总额限制。文档随元数据补丁、重连和任期变更传播，备份时保留完整世界和中心元数据目录。
 
+## 同一刻读取相关文档
+
+计算服收到新任期时，即使上一次检查仍可演算，下一次调用也可能已进入同步等待。对每刻运行的读者，可以在受管计算服主线程直接使用 `snapshotsIfReady` 读取 1 至 16 个已注册通道，免去先查询就绪标志再逐一调用 `snapshot` 的竞争窗口。
+
+```java
+var batch = GlobalData.snapshotsIfReady(server, java.util.Set.of(quest, receipt));
+if (batch.isEmpty()) return; // 本刻没有可消费的镜像，输入仍留在队列里。
+var snapshots = batch.orElseThrow();
+var progress = snapshots.get(quest);
+var claimed = snapshots.get(receipt);
+```
+
+外层 `Optional.empty()` 表示当下暂停演算、正在应用补丁或退出。成功返回时，所有文档来自同一个已应用的镜像。未创建的文档仍有修订号为 0 的条目，已删除的文档保留修订号，两者的 `value()` 都可能为空。非受管实例和非主线程调用仍会报错。单份 `snapshot` 沿用严格校验。成功读取后，提交仍须使用正确的版本和操作号。
+
 ## 多份文档的一次性提交
 
 `compareAndSetAll` 支持同时更新 1 至 16 份已注册文档。例如先以所在组的身份检查任务能否完成，再同时登记任务状态和模组自己的奖励发放记录。示例假定 `quest` 和 `receipt` 都已注册，数据由调用方准备。

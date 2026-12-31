@@ -1391,13 +1391,16 @@ class MetadataProcessSmokeTest {
 
                     private void ledgerTick(net.minecraft.server.MinecraftServer server, java.nio.file.Path root)
                             throws Exception {
-                        if (!imsng.player_to_player.group.GroupRuntime.isManagedServer(server)
-                                || !imsng.player_to_player.group.GroupRuntime.canSimulate()
-                                || imsng.player_to_player.group.GroupRuntime.isExitDraining()) return;
-                        var snapshot = imsng.player_to_player.api.GlobalData.snapshot(server, ledger);
+                        if (!imsng.player_to_player.group.GroupRuntime.isManagedServer(server)) return;
+                        // 元数据确认与换任期通知可能夹在同一个主线程回调中的两次读取之间。
+                        // 暂停时不消费待提交文件；恢复后两份文档必须来自同一个已应用的镜像。
+                        var batch = imsng.player_to_player.api.GlobalData.snapshotsIfReady(
+                                server, java.util.Set.of(ledger, payout));
+                        if (batch.isEmpty()) return;
+                        var snapshot = batch.get().get(ledger);
                         if (snapshot.value().isPresent()) {
                             int value = snapshot.value().orElseThrow().getInt("balance");
-                            var paired = imsng.player_to_player.api.GlobalData.snapshot(server, payout);
+                            var paired = batch.get().get(payout);
                             if (value == 61 ? (paired.revision() != 1
                                     || paired.value().orElseThrow().getInt("paid") != 39) : paired.value().isPresent())
                                 throw new IllegalStateException("模组文档没有在同一补丁中传播");

@@ -157,7 +157,7 @@ public final class GlobalTransactions {
     }
 
     private static void checkCount(int count) {
-        if (count < 1 || count > MAX_BATCH) throw new IllegalArgumentException("批量提交应包含 1 至 16 份文档");
+        if (count < 1 || count > MAX_BATCH) throw new IllegalArgumentException("批量操作应包含 1 至 16 份文档");
     }
 
     static CompoundTag encodeAll(Map<ResourceLocation, Snapshot> values) {
@@ -191,11 +191,34 @@ public final class GlobalTransactions {
         return INSTANCE.commitAll(store, group, operation, values);
     }
 
-    private static MetadataSnapshot mirror(MinecraftServer server) {
-        if (server == null || !server.isSameThread() || !GroupRuntime.isManagedServer(server)
-                || !GroupRuntime.canSimulate() || MetadataRuntime.isApplying() || GroupRuntime.isExitDraining())
+    private static MetadataSnapshot activeMirror(MinecraftServer server) {
+        if (server == null || !server.isSameThread() || !GroupRuntime.isManagedServer(server))
             throw new IllegalStateException("需要在活跃计算服主线程访问共享文档");
+        if (!GroupRuntime.canSimulate() || MetadataRuntime.isApplying() || GroupRuntime.isExitDraining())
+            return null;
         return Objects.requireNonNull(MetadataClient.snapshot());
+    }
+
+    private static MetadataSnapshot mirror(MinecraftServer server) {
+        var snapshot = activeMirror(server);
+        if (snapshot == null) throw new IllegalStateException("需要在活跃计算服主线程访问共享文档");
+        return snapshot;
+    }
+
+    /**
+     * 网络线程随时可能因换任期关闭演算，因此不能先在调用方检查就绪、再多次严格读取。
+     * 实际应用镜像只在计算服主线程发生。这里一次取得不可变镜像，只复制一次 NBT，
+     * 不阻塞元数据确认，也不为读操作延长写入窗口。
+     */
+    public static Optional<Map<ResourceLocation, Snapshot>> snapshotsIfReady(
+            MinecraftServer server, Set<ResourceLocation> ids) {
+        checkCount(ids.size());
+        var snapshot = activeMirror(server);
+        if (snapshot == null) return Optional.empty();
+        var data = snapshot.data();
+        var result = new HashMap<ResourceLocation, Snapshot>();
+        for (var id : ids) result.put(id, INSTANCE.read(data, id));
+        return Optional.of(Map.copyOf(result));
     }
 
     public static Snapshot current(MinecraftServer server, ResourceLocation id) {
