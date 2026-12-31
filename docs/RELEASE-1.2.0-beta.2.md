@@ -2,7 +2,23 @@
 
 > 当前兼容性修复构建沿用 v15。升级前请阅读[实际适用范围与风险](PROJECT_REVIEW.md)和[分端部署指南](ENVIRONMENT_ROLES.md)。请全员退出，正常关闭进程，备份世界和金织数据后再统一更新。
 
-| 2026-12-31 本机联测构建 | 当前文件 |
+| 2026-12-31 演算兼容性构建 | 当前文件 |
+| --- | --- |
+| JAR | `player_to_player-1.2.0-beta.2.jar` |
+| SHA-256 | `574d813ac39ededf04ccd92244d2f2900f1f14f6a432a1d2bfa2ce5e3cee3312` |
+
+本次增加[演算兼容策略](SIMULATION_COMPATIBILITY.md)、跨区域设备观察、[通用区块文档](CHUNK_ADAPTERS.md#通用区块文档)和[多文档联合校验](GLOBAL_DATA.md#多份文档的联合约束)。[运行与验证记录](verification/2026-12-31-simulation.md)列出了多组和保守单组的真实结果。版本号沿用 `1.2.0-beta.2`，以本表摘要区分构建。
+
+Java 17 全量构建通过 1,596 项检查，无跳过。另在正式启动器与 25 个计算服附加模组的组合中完成 115 项检查。实机两端跨维度合并时，交权用时 208 ms，包含停服保存的完整冻结为 470 ms。三人设备链测试验证了单人迁出、两人共同迁出和原地合并。
+
+- 新建中心默认开启 `automaticCompatibility`。老配置缺少此项时保持原有策略。显式 `singleComputeGroup=true` 优先。按实际 JAR 审核的可选规则放在中心的 `environment-rules.json` 中，字段为 `simulationScopes`。
+- `Protocol.VERSION` 保持 15，既有编号不变。新增可选消息 `SIMULATION_LINKS(122)`，经 `HELLO` 和 `HELLO_ACK` 的 `simulationLinks=1` 协商。机器触发的合并使用 `dependencyFrom`，全局联合校验拒绝返回 `global_invariant`。若两端未协商，仍依靠原有区块冲突机制。
+- 公共 Mixin 配置的物理服务端列表增加 `MachineTickerMixin`、`MachineLookupMixin`、`MachineTargetMixin`。它们观察方块实体演算与区块访问，不替换第三方模组逻辑。本轮没有修改金织的 `fabric.mod.json`，其它模组可以使用可选的 `custom.player_to_player:simulation` 声明。
+- 原有区块适配器格式与世界日志格式不变。备份时务必保留世界和整个 `player-to-player/`，只复制 MCA 无法恢复全部附加数据。回退需一并恢复旧规则和之前的配套备份。
+
+## 2026-12-31 前一轮混合模组修复
+
+| 2026-12-31 本机联测构建 | 历史文件 |
 | --- | --- |
 | JAR | `player_to_player-1.2.0-beta.2.jar` |
 | SHA-256 | `ca7855c2170c5c605b5dfc115771bbbfa0fb210ec3bd764f50a49098b5bb7fb0` |

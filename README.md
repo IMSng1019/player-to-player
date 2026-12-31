@@ -16,6 +16,8 @@
 
 ## 特性
 
+- **[按演算范围选择分组](docs/SIMULATION_COMPATIBILITY.md)**。新中心可对未知计算模组自动保持单组。多组模式会追踪方块实体跨列访问，设备可在玩家相隔很远或跨维度时保持同组，也能触发正常预同步。见[实机验证](docs/verification/2026-12-31-simulation.md)。
+
 - **整合包可选单组运行**。中心设置 `singleComputeGroup` 后，所有维度的在线玩家共用一台计算服，适用于必须看到全体玩家或依赖进程内全局缓存的玩法。见[适用边界与双端验证](docs/verification/2026-12-29-single-group.md)。
 - **多端角色模型**：服务端、中转服务端、主客户端、副客户端按职责运行；主副角色可在合并、分离和玩家离开时重新分配。
 - **客户端承担世界 tick**。在线时由各组主客户端演算。最后一组退出并完成写回后，中心服和计算服模组清单一致时，中心可临时接管仍有效的传送门和 `/forceload` 区块，玩家回来后交还。默认禁用出生点常加载。
@@ -31,7 +33,7 @@
 - **跨组协作**：支持指令逐级路由、聊天广播/私聊、传送门预加载、末影珍珠交接，以及主客户端日志上传。
 - **算力选主**。沿用本地单核基准与可用内存门槛，结合计算服实测 Tick 耗时、区块写入积压和到中心的控制连接延迟。并列时按 UUID 稳定决胜。
 - **注册表持久化**：默认使用 JSON；可选用服务端已有的 MySQL JDBC 驱动保存区块注册表。
-- **模组数据接口**。第三方模组可通过 [ChunkDataAdapter](docs/CHUNK_ADAPTERS.md) 保存区块状态，或通过 [GlobalData](docs/GLOBAL_DATA.md) 让多个组按版本更新共享文档。
+- **模组数据接口**。可用 [ChunkDocument](docs/CHUNK_ADAPTERS.md#通用区块文档) 存取列内 NBT，或通过 [ChunkDataAdapter](docs/CHUNK_ADAPTERS.md) 接入自定义加载与计时逻辑。[GlobalData](docs/GLOBAL_DATA.md) 支持按版本原子更新多份共享文档和联合校验。
 - **[世界存档与跨组共享](docs/WORLD_DOCUMENTS.md)**。受管文件覆盖存档根和各维度扩展数据。中心确认更新后会阻止旧缓存覆盖。服主可按需开启 `sharedWorldDocuments`，让计算组共享地图编号与内容、计分板、命令存储以及已授权的标准 SavedData。默认关闭。
 - **跨组自然生成**。中心按维度和生物类别分配额度，原版的局部密度和生成条件照常生效。见[自然生成上限](docs/GLOBAL_SPAWNING.md)。
 - **跨区块红石**在一轮维度演算完成后交权。在线接管保留计划刻、方块事件、运动活塞、漏斗、火把和部分机器实体的运行状态。普通卸载仍按原版读档。见[原版逐刻对照](docs/REDSTONE_TRANSFERS.md)与[跨组传送门和实体测试](docs/verification/2026-12-28-redstone-machines.md)。
@@ -143,6 +145,7 @@
   "p2pLan": false,
   "requirePlayBindingOffline": false,
   "singleComputeGroup": false,
+  "automaticCompatibility": true,
   "chunkClaimRetrySeconds": 10,
   "chunkJournalSegmentMiB": 64,
   "minFreeMemoryBytes": 536870912,
@@ -191,6 +194,7 @@
 - `primaryScoreMarginPercent` 控制玩家加入在线组时主动换主需要的额外优势，默认 15%。现任不满足内存门槛时优先考虑能达标者。备用副本选址和异常接管也会用这个值，在分数接近时优先使用预热进程和本组已有副本。设为 0 恢复按分数和 UUID 决胜。合并、分离和正常退出不使用这个门槛。
 - 登录时采集可用物理内存，进入组世界后约每 5 秒刷新一次。计算服平均 Tick 超过 40 ms、控制往返超过 60 ms、待确认区块超过 16 个时按超额扣分，三项分别最多扣基础分的 30%、15%、10%。动态报告超过 20 秒视为失效。数据由客户端报告，仅用于调度和诊断。
 - `workerPrewarmMinFreeBytes` 控制副客户端的本地预热。默认在可用内存达到 4 GiB 时启动，设为 0 关闭。预热消耗额外 CPU 和内存，数值只规定启动门槛。已有配置可手动添加此字段。
+- `automaticCompatibility` 在首次生成中心配置时开启，已有文件缺少此项时沿用旧策略并补为 `false`。启用后，只要计算服存在无法判断演算范围的模组，就保守使用单组。在 `environment-report.json` 查看 `simulation.modules`。审核单个构建的方法见[兼容指南](docs/SIMULATION_COMPATIBILITY.md)。
 - `singleComputeGroup` 只由中心决定，默认关闭。开启后首个玩家主持计算，后来的玩家不因算力、落点或维度另建组，离得再远也不自动分离。主端正常退出与断线接替仍走原流程。需要在换主后保留的世界文档请单独配置。
 - `chunkClaimRetrySeconds`：区块申请被其他组占用后的重试间隔。
 - `chunkJournalSegmentMiB` 为中心服活动区块日志的封段门槛，默认 64 MiB。设为 0 停止封段。**首次封段后旧版本无法直接打开存档**，升级前请阅读[区块日志分段与恢复](docs/CHUNK_JOURNAL.md)并备份。

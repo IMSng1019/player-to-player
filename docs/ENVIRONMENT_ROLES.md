@@ -39,6 +39,10 @@ java -Xmx4G -jar mods/player_to_player-1.2.0-beta.2.jar launch nogui
 
 中心、独立中转和计算服均属于物理 SERVER。[Fabric 模组描述](https://wiki.fabricmc.net/documentation:fabric_mod_json)只能反映物理兼容性。仅凭 `environment: server` 无法判断一款管理模组是否应该运行在玩家电脑上。每个玩家会准备两套环境，所以能下发到计算服的内容应视为所有玩家可读。
 
+### 分端之后的演算范围
+
+角色解决哪些文件由哪些节点加载。演算范围独立决定同一世界能否同时交给多个计算进程。运行 `check` 查看预计模式，再核对本地报告的 `simulation.modules`。可选的 `simulationScopes` 使用精确的 `ID@SHA-256` 绑定构建，和 `modRoles` 的版本选择器分别处理。见[兼容指南](SIMULATION_COMPATIBILITY.md)。旧版不会识别此键，回退前要恢复对应版本的规则文件。
+
 ### 可选角色规则
 
 在宿主的 `player-to-player/environment-rules.json` 写入需要的字段。文件不存在时沿用前缀与自动判断。示例中的 ID 和目录都是占位示例，请按实际整合包替换。

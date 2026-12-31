@@ -483,8 +483,14 @@ MC 原版 TCP 协议字节
 
 ### 12.1 协议扩展（80-89 段）
 
+v15 增加了可协商的设备依赖路径。详见[演算兼容指南](SIMULATION_COMPATIBILITY.md)。`HELLO` 和 `HELLO_ACK` 交换 `simulationLinks=1`，只有双方支持且未固定单组的计算端会发送 `SIMULATION_LINKS(122)`。中心在登录准入时固定计算角色策略，`singleComputeGroup` 应答、角色选择与中心分离拒绝使用同一个有效值。最新发布的候选版不能改变活跃组的决定。
+
+- `SIMULATION_LINKS` 使用有请求号的控制帧。报告包含 `saturated` 以及 `links` 数组，每边是一对规范区块键。响应的 `contacts` 最多 64 项，每一项包含目标组和两端坐标。它不改变组表、票据、授权或世界日志。
+- 依赖触发的 `MERGE_REQUEST` 与复核项增加 `dependencyFrom`。源列必须属于申请者，`requestedChunk` 与 `blockingChunk` 都是相同的目标列。普通五格拒绝、探测以及机器依赖不能互相冒充。中心在登记计划和启动预同步时分别核对会话、组代次和两列的授权对象。
+- 分离将局部依赖的连通分量纳入玩家分组。对离组区域、全组重载和排空中的新边再次复核。准备后首次发现跨界即令原预约失效，需按原分离协议取消。合并、退出和故障接替仍使用原来的持久化屏障。
+
 ```
-MERGE_REQUEST(80)   C→S 合并申请（区块被拒触发；targetGroupId + blockingChunk）
+MERGE_REQUEST(80)   C→S 合并申请（真实区块阻塞或跨组设备依赖）
 MERGE_PLAN(81)      S→C 合并计划（算力分配选出 newPrimary；双方主客户端各一份）
 MERGE_PROGRESS(82)  C→S 阶段回报（presync_started/snapshot_done/caught_up/switched/failed）
 MERGE_ABORT(83)     S→C 中止（任一方失败/掉线/超时；A 继续运行）

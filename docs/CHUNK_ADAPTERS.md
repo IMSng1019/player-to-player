@@ -1,6 +1,32 @@
 # 第三方模组的区块附加数据
 
-从控制协议 v14 开始，计算服可以使用 `imsng.player_to_player.api.ChunkDataAdapter`。它适用于按维度和区块独占的状态，例如机器的额外计数器。已由原版方块实体 NBT 保存的数据无需重复注册。多组需要合写的经济与任务状态可接入 [GlobalData](GLOBAL_DATA.md)。跨区块电网的实时模拟和外部数据库仍需相应的协调方案。
+从控制协议 v14 开始，计算服可以使用 `imsng.player_to_player.api.ChunkDataAdapter`。它适用于按维度和区块独占的状态，例如机器的额外计数器。已由原版方块实体 NBT 保存的数据无需重复注册。多组需要合写的经济与任务状态可接入 [GlobalData](GLOBAL_DATA.md)。跨区块设备可借助[演算依赖](SIMULATION_COMPATIBILITY.md)请求同组处理。外部数据库仍需独立协调。
+
+## 通用区块文档
+
+只需保存一个小型 NBT 文档时，可以用 `imsng.player_to_player.api.ChunkDocument`。它负责按世界、维度与区块隔离记录，自动标记待保存的列。备份时应包含中心的[区块日志](CHUNK_JOURNAL.md)，仅复制原版 MCA 不含完整附加状态。数据与地形使用同一份区块快照，正常存盘、卸载、预同步及退出交接共用既有的读写链。每份内容按 NBT 内存估算最多 16 KiB，仍受后文的整列总预算限制。
+
+在公共初始化时注册一次。这里假设 `buffer` 是调用方保存的句柄。
+
+```java
+var buffer = ChunkDocument.register(new ResourceLocation("example", "buffer"));
+```
+
+在受管计算服主线程里按需读取与写入。下例的 `pos` 为 `ChunkPos`。
+
+```java
+var reading = buffer.readIfReady(level, pos);
+if (reading.isEmpty()) return;
+var old = reading.orElseThrow();
+var data = old.value().orElseGet(CompoundTag::new);
+data.putLong("joules", Math.addExact(data.getLong("joules"), 1));
+var status = buffer.compareAndSet(level, pos, old.revision(), Optional.of(data));
+```
+
+- `readIfReady` 外层为空时，这一刻尚无安全的访问条件。它不会隐式加载地形。已加载但从未写入的文档修订号为 0，内容为空。
+- `APPLIED` 表示本地标脏成功，实际落盘时机与方块相同。`CONFLICT` 需要重新读取并计算。`UNAVAILABLE` 应保留输入，在后续演算刻重试。
+- 传 `Optional.empty()` 表示删除，修订号继续递增。写入值和返回值是独立副本。注册标识与 `ChunkDataAdapter` 共用，不能重复使用。
+- 文档只负责一列的状态。需要检查两端是否已在同一组时使用 [SimulationDependencies](SIMULATION_COMPATIBILITY.md#模组主动检查远端)。跨文档原子写入使用 [GlobalData](GLOBAL_DATA.md)。不要用这个接口保存外部系统的密码或访问凭证。
 
 ## 注册示例
 
