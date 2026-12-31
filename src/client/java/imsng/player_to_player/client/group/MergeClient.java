@@ -134,7 +134,8 @@ public final class MergeClient {
                 || !"check_contact".equals(JsonUtil.getString(msg.json(), "phase", ""))
                 || !WorldSession.isCurrentConnection(conn) || !(merge.yielding || merge.receiving)) return;
         UUID other = merge.yielding ? merge.target : merge.source;
-        WorkerProcess.mergeContacts(conn, other).whenComplete((contacts, error) -> {
+        JsonObject check = msg.json().get("networkCheck") instanceof JsonObject data ? data : null;
+        WorkerProcess.mergeContacts(conn, other, check).whenComplete((contacts, error) -> {
             if (active != merge || merge.aborted.get() || merge.commitReceived
                     || !WorldSession.isCurrentConnection(conn)) return;
             JsonObject reply = new JsonObject();

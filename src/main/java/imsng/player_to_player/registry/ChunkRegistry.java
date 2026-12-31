@@ -1017,12 +1017,27 @@ public final class ChunkRegistry {
      * 这里不执行网络调用，不持锁等待任何客户端回复。
      */
     public MergeContact beginMergeIfBlocked(MergeDecision plan, UUID requester, UUID target, MergeContact request) {
+        PendingContact pending = planContact(plan, requester, target, request);
+        return pending == null ? null : pending.contact();
+    }
+
+    public PendingContact planContact(MergeDecision plan, UUID requester, UUID target, MergeContact request) {
         synchronized (claimLock) {
             MergeContact verified = currentContact(requester, target, List.of(request));
-            if (verified != null) beginMerge(plan);
-            return verified;
+            if (verified == null) return null;
+            beginMerge(plan);
+            if (verified.network() == null) return new PendingContact(verified, () -> false);
+            // 传输准备可能跨多个心跳。撤销再登记和释放再重领都会改变成员身份，须重新发起。
+            var continuous = dependencies.continuous(requester, target, verified);
+            return new PendingContact(verified, () -> {
+                synchronized (claimLock) {
+                    return continuous.getAsBoolean() && currentContact(requester, target, List.of(verified)) != null;
+                }
+            });
         }
     }
+
+    public record PendingContact(MergeContact contact, BooleanSupplier networkCurrent) { }
 
     /** 与分离预约、区块释放共用一把写锁。网络线程只做有界内存核对，不写 WAL 或读地形。 */
     Map<UUID, MergeContact> observeDependencies(UUID source, SimulationLinks report, BooleanSupplier authority) {

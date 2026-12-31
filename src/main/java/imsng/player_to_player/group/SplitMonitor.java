@@ -307,7 +307,7 @@ public final class SplitMonitor {
         if (claims != null) {
             SimulationLinks links = claims.machines.local();
             if (links.saturated()) return List.of(players);
-            if (!links.edges().isEmpty()) unionDependencies(parent, players.stream()
+            if (!links.edges().isEmpty() || !links.networks().isEmpty()) unionDependencies(parent, players.stream()
                     .map(p -> playerDemand(p, viewDistance + RELOAD_EDGE_CHUNKS)).toList(), links);
         }
         Map<Integer, List<ServerPlayer>> byRoot = new HashMap<>();
@@ -323,7 +323,7 @@ public final class SplitMonitor {
      */
     static void unionDependencies(int[] parent, List<SplitRegion> demands, SimulationLinks links) {
         Map<ChunkKey, List<ChunkKey>> adjacent = new HashMap<>();
-        for (var edge : links.edges()) {
+        for (var edge : links.connections()) {
             adjacent.computeIfAbsent(edge.source(), ignored -> new ArrayList<>()).add(edge.target());
             adjacent.computeIfAbsent(edge.target(), ignored -> new ArrayList<>()).add(edge.source());
         }

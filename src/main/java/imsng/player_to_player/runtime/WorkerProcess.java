@@ -45,7 +45,17 @@ public final class WorkerProcess {
     private static volatile JsonObject permissions;
     /** 把本次 HELLO 收到的服务端策略与控制连接一起发布。换服时不能混用前后两次协商结果。 */
     public record SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks,
-                                 boolean singleComputeGroup, boolean simulationLinks) {
+                                 boolean singleComputeGroup, boolean simulationLinks, boolean simulationNetworks) {
+        public SessionOptions {
+            simulationLinks = !singleComputeGroup && simulationLinks;
+            simulationNetworks = simulationLinks && simulationNetworks;
+        }
+
+        public SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks,
+                              boolean singleComputeGroup, boolean simulationLinks) {
+            this(recover, earlyCheckpoints, durableTicks, singleComputeGroup, simulationLinks, false);
+        }
+
         public SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks, boolean singleComputeGroup) {
             this(recover, earlyCheckpoints, durableTicks, singleComputeGroup, false);
         }
@@ -58,7 +68,8 @@ public final class WorkerProcess {
                     local.prestageMergeCheckpoints && JsonUtil.getBoolean(ack, "prestageMergeCheckpoints", false),
                     JsonUtil.getBoolean(ack, "durableTickCommits", false),
                     JsonUtil.getBoolean(ack, "singleComputeGroup", false),
-                    JsonUtil.getInt(ack, "simulationLinks", 0) == Protocol.SIMULATION_LINKS_VERSION);
+                    JsonUtil.getInt(ack, "simulationLinks", 0) == Protocol.SIMULATION_LINKS_VERSION,
+                    JsonUtil.getInt(ack, "simulationNetworks", 0) == Protocol.SIMULATION_NETWORKS_VERSION);
         }
     }
 
@@ -519,6 +530,7 @@ public final class WorkerProcess {
             spec.addProperty("durableTickCommits", options.durableTicks());
             spec.addProperty("singleComputeGroup", options.singleComputeGroup());
             spec.addProperty("simulationLinks", options.simulationLinks());
+            spec.addProperty("simulationNetworks", options.simulationNetworks());
             spec.addProperty("runtimeHash", runtimeHash);
             if (refreshed != null && refreshed.documentSession() != null)
                 spec.addProperty("worldDocuments", refreshed.documentSession().toString());
@@ -883,11 +895,16 @@ public final class WorkerProcess {
 
     /** 只信任本次运行的子服。复查期间进程被替换或退役，旧答复不能继续触发冻结。 */
     public static CompletableFuture<JsonArray> mergeContacts(ControlConnection conn, UUID group) {
+        return mergeContacts(conn, group, null);
+    }
+
+    public static CompletableFuture<JsonArray> mergeContacts(ControlConnection conn, UUID group, JsonObject networkCheck) {
         Session session = current;
         if (session == null || session.remote != conn || session.exiting || session.closing || session.retired)
             return CompletableFuture.failedFuture(new IllegalStateException("原计算进程已失效"));
         JsonObject json = new JsonObject();
         json.addProperty("groupId", group.toString());
+        if (networkCheck != null && optionsFor(conn).simulationNetworks()) json.add("networkCheck", networkCheck.deepCopy());
         return session.rpc.request("merge_contacts", json).orTimeout(5, TimeUnit.SECONDS).thenApply(reply -> {
             if (current != session || session.exiting || session.closing || session.retired)
                 throw new IllegalStateException("复核区块需求时计算进程已切换");

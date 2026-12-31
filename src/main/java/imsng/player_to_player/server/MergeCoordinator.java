@@ -33,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -108,6 +109,13 @@ public final class MergeCoordinator {
         boolean boundarySync;
         MergeRetry retry;
         final Set<UUID> awaitingContacts = new HashSet<>();
+        final Set<UUID> networkConfirmed = new HashSet<>();
+        BooleanSupplier networkCurrent;
+
+        MergeContact networkCheck(UUID group) {
+            if (initialContact.network() == null) return null;
+            return group.equals(groupA) ? initialContact : initialContact.reverseNetwork();
+        }
         ScheduledFuture<?> contactTimeout;
         volatile MergeCheckpointBuffer checkpoint;
         String sourceDigest;
@@ -422,7 +430,11 @@ public final class MergeCoordinator {
             return;
         }
         try {
-            session.initialContact = registry.beginMergeIfBlocked(session.plan, requesterGroup, targetGroup, request);
+            var verified = registry.planContact(session.plan, requesterGroup, targetGroup, request);
+            if (verified != null) {
+                session.initialContact = verified.contact();
+                session.networkCurrent = verified.networkCurrent();
+            }
         } catch (RuntimeException failure) {
             LOGGER.error("合并计划未能耐久登记", failure);
             conn.send(error(msg, "merge_unavailable", "合并计划登记失败，保留原组"));
@@ -439,7 +451,8 @@ public final class MergeCoordinator {
                 && JsonUtil.getBoolean(msg.json(), "recheckContact", false);
         if (session.initialContact.dependencyFrom() != null) {
             dependencyPlans++;
-            LOGGER.info("[P2P-DIAG] event=dependency_merge tx={} from={} to={}", session.mergeId,
+            LOGGER.info("[P2P-DIAG] event=dependency_merge tx={} kind={} from={} to={}", session.mergeId,
+                    session.initialContact.network() != null ? "network" : "coordinate",
                     session.initialContact.dependencyFrom().asString(), session.initialContact.requested().asString());
         } else if (session.initialContact.requested().equals(session.initialContact.blocker())) directPlans++;
         else neighborPlans++;
@@ -620,6 +633,7 @@ public final class MergeCoordinator {
                     }
                     session.state = State.RECHECKING;
                     session.awaitingContacts.add(session.groupA);
+                    if (session.initialContact.network() != null) session.awaitingContacts.add(session.groupB);
                     session.contactTimeout = ThreadPools.scheduler().schedule(() -> {
                         synchronized (MergeCoordinator.this) {
                             if (session.state == State.RECHECKING) abort(session, "复查区块申请超时");
@@ -629,7 +643,10 @@ public final class MergeCoordinator {
                     check.addProperty("mergeId", session.mergeId.toString());
                     check.addProperty("phase", "check_contact");
                     for (UUID primary : Set.copyOf(session.awaitingContacts)) {
-                        session.participants.get(primary).send(ControlMessage.of(MessageType.MERGE_PROGRESS, check.deepCopy()));
+                        JsonObject challenge = check.deepCopy();
+                        var expected = session.networkCheck(primary);
+                        if (expected != null) challenge.add("networkCheck", expected.toJson());
+                        session.participants.get(primary).send(ControlMessage.of(MessageType.MERGE_PROGRESS, challenge));
                     }
                 }
             }
@@ -667,7 +684,15 @@ public final class MergeCoordinator {
      * 必须同时核对计算进程和中心的两份证据。进入 PRESYNCING 后沿用既有冻结与提交协议。 */
     private void startIfNeeded(MergeSession session, UUID reporter, List<MergeContact> candidates) {
         UUID other = reporter.equals(session.groupA) ? session.groupB : session.groupA;
-        MergeContact current = registry.currentContact(reporter, other, candidates);
+        // 真实区块冲突、指向确定坐标的访问仍可独立证明接触。命名网络没有坐标访问，
+        // 必须分别确认本次计划的两个本地端点，而且整个准备期间两者均未撤销、换主或重领。
+        MergeContact current = registry.currentContact(reporter, other, candidates.stream()
+                .filter(candidate -> candidate.network() == null).toList());
+        var expected = session.networkCheck(reporter);
+        if (current == null && expected != null && candidates.contains(expected) && session.networkCurrent.getAsBoolean()) {
+            session.networkConfirmed.add(reporter);
+            if (session.networkConfirmed.size() == 2) current = expected;
+        }
         if (current == null) {
             if (!session.awaitingContacts.isEmpty()) return;
             abort(session, "原版加载需求或区块占用冲突已消失", true);

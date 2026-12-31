@@ -18,7 +18,7 @@ import java.util.*;
 public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Target>> pathRoles,
                         Map<String, String> pathOwners, Map<String, String> packOwners,
                         Set<String> lockstepMods, boolean shareUnknownConfigs,
-                        Map<String, SimulationProfile.Scope> simulationScopes) {
+                        Map<String, SimulationProfile.Scope> simulationScopes, SimulationNetworks simulationNetworks) {
     public static final String FILE = "environment-rules.json";
 
     public static PackRules load(Path file) throws IOException {
@@ -37,6 +37,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
         Map<String, SimulationProfile.Scope> scopes = new TreeMap<>();
         // 兼容未编写规则的旧整合包。已识别的私有归属和全局排除始终优先于此开关。
         boolean share = true;
+        SimulationNetworks networks = SimulationNetworks.EMPTY;
         try (var reader = new JsonReader(new StringReader(body))) {
             reader.beginObject();
             while (reader.hasNext()) {
@@ -79,6 +80,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
                         while (reader.hasNext()) pins.add(validateId(string(reader)));
                         reader.endArray();
                     }
+                    case "simulationNetworks" -> networks = SimulationNetworks.parse(reader);
                     case "simulationScopes" -> {
                         reader.beginObject();
                         while (reader.hasNext()) {
@@ -101,7 +103,7 @@ public record PackRules(Map<String, Set<Target>> modRoles, Map<String, Set<Targe
             throw new IOException(FILE + " 字段格式错误", invalid);
         }
         return new PackRules(Map.copyOf(mods), Map.copyOf(paths), Map.copyOf(owners), Map.copyOf(packs),
-                Set.copyOf(pins), share, Map.copyOf(scopes));
+                Set.copyOf(pins), share, Map.copyOf(scopes), networks);
     }
 
     private static String string(JsonReader in) throws IOException {

@@ -73,6 +73,47 @@ class HelloSessionGuardTest {
         assertTrue(HelloHandler.withCurrentSession(active, () -> true));
     }
 
+    @Test void publishedNetworkRulesRequireBothCapabilitiesBeforeReplacingALiveSession() throws Exception {
+        var root = java.nio.file.Files.createDirectories(temporary.resolve("source"));
+        var publisher = new imsng.player_to_player.env.EnvironmentPublisher(
+                imsng.player_to_player.env.pack.PackRules.parse("""
+                        {"simulationNetworks":{"test:color":{"minecraft:chest":["CustomName"]}}}
+                        """), Set.of(), "0.19.3", null);
+        var snapshots = new EnvironmentSnapshotManager(root, temporary.resolve("store"), List.of(), 10, publisher);
+        var config = new GlobalConfig();
+        var groups = new GroupTable();
+        try {
+            snapshots.start();
+            snapshots.publishedAfterUpdates().get(10, TimeUnit.SECONDS);
+            EnvironmentPreflightServer.install((type, route) -> { }, snapshots, "world", "world",
+                    java.util.Map.of(), () -> 25580, groups, config);
+            assertTrue(EnvironmentPreflightServer.currentInfo().ready());
+            var sessions = new HelloHandler(config, new ComputeTable(), snapshots, "world", players, null);
+            var active = new FakeConnection();
+            var proposal = hello();
+            proposal.json().addProperty("simulationLinks", 1);
+            proposal.json().addProperty("simulationNetworks", 1);
+            sessions.handle(active, proposal);
+            assertTrue(ConnectionIdentity.supportsSimulationNetworks(CLIENT));
+            for (String flag : List.of("simulationLinks", "simulationNetworks")) {
+                var partial = hello();
+                partial.json().addProperty(flag, 1);
+                var old = new FakeConnection();
+                sessions.handle(old, partial);
+                assertNull(old.peerId());
+                assertTrue(HelloHandler.withCurrentSession(active, () -> true));
+            }
+            config.singleComputeGroup = true;
+            var fallback = new FakeConnection();
+            sessions.handle(fallback, hello());
+            assertEquals(CLIENT, fallback.peerId());
+            assertFalse(ConnectionIdentity.supportsSimulationNetworks(CLIENT));
+        } finally {
+            EnvironmentPreflightServer.clear();
+            snapshots.stop();
+        }
+    }
+
     @Test
     void runtimeSamplesMustBelongToTheCurrentAuthenticatedConnection() {
         var sessions = handler();

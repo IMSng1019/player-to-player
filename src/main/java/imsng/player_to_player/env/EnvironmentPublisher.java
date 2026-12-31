@@ -48,11 +48,15 @@ public final class EnvironmentPublisher {
         HostEnvironment.verifyRunningCenter(plan);
         if (!unchanged(source, plan)) throw new IOException("分析期间模组目录发生变化，等待稳定版本");
         // 仅在本地仓库保存策略指纹。权限缩紧或模组归属变化后，不能通过旧快照继续读取已撤回文件。
-        fingerprint = Sha256.hex(JsonUtil.GSON.toJson(List.of(new TreeMap<>(rules.pathOwners()),
+        var scope = new ArrayList<Object>(List.of(new TreeMap<>(rules.pathOwners()),
                 sorted(rules.pathRoles()), sorted(rules.modRoles()), new TreeMap<>(rules.packOwners()),
                 new TreeSet<>(rules.lockstepMods()),
-                rules.shareUnknownConfigs(), new TreeMap<>(rules.simulationScopes()), policy.exclusions(), plan.artifacts().entrySet().stream().map(
-                item -> List.of(item.getKey(), item.getValue().sha256(), new TreeSet<>(item.getValue().roles()))).toList())));
+                rules.shareUnknownConfigs(), new TreeMap<>(rules.simulationScopes()), policy.exclusions(),
+                plan.artifacts().entrySet().stream().map(item -> List.of(item.getKey(), item.getValue().sha256(),
+                        new TreeSet<>(item.getValue().roles()))).toList()));
+        // 没有启用设备网络的世界继续沿用旧指纹，避免升级空规则后失去旧快照的复用资格。
+        if (!rules.simulationNetworks().isEmpty()) scope.add(rules.simulationNetworks().definitions());
+        fingerprint = Sha256.hex(JsonUtil.GSON.toJson(scope));
         checked = plan;
         return plan;
     }

@@ -640,8 +640,13 @@ public final class ChunkClaimClient {
 
     /** 优先复核原版真实等待的加载；剩余名额才用于和该组之间仍有活动的计算依赖。 */
     public JsonArray mergeContacts(UUID target) {
+        return mergeContacts(target, null);
+    }
+
+    public JsonArray mergeContacts(UUID target, MergeContact check) {
         var result = MergeContact.encode(blockedBy(target, MergeContact.MAX_CONTACTS));
         if (shutdown || exitPreparing || exitFrozen) return new JsonArray();
+        if (result.size() < MergeContact.MAX_CONTACTS && machines.confirm(check)) result.add(check.toJson());
         for (var contact : machines.contacts(target)) {
             if (result.size() == MergeContact.MAX_CONTACTS) break;
             result.add(contact.toJson());

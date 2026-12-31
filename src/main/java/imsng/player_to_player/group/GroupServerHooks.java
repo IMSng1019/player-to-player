@@ -2,6 +2,8 @@ package imsng.player_to_player.group;
 
 import com.google.gson.JsonObject;
 import imsng.player_to_player.core.NodeContext;
+import imsng.player_to_player.env.pack.SimulationNetworks;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
@@ -50,6 +52,7 @@ public final class GroupServerHooks {
 
     /** END_SERVER_TICK 计数器（仅服务器主线程读写）。 */
     private static int tickCounter;
+    private static MachineNetworkHooks networks;
     private static RecoveryAnchorSampler recovery = new RecoveryAnchorSampler();
 
     private GroupServerHooks() {
@@ -57,6 +60,11 @@ public final class GroupServerHooks {
 
     /** 注册全部钩子（模组初始化时调用一次；回调自身按接管状态门控）。 */
     public static void register() {
+        register(SimulationNetworks.EMPTY);
+    }
+
+    public static void register(SimulationNetworks rules) {
+        if (!rules.isEmpty()) networks = new MachineNetworkHooks(rules);
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             // 只有客户端节点可能预置组计划；tryAttach 对未预置场景是廉价 no-op
             if (NodeContext.get().isClient()) {
@@ -219,6 +227,16 @@ public final class GroupServerHooks {
         LoginLoadGuard.endLogin(player.getUUID(), "JOIN");
     }
 
+    /** 只从受管计算服主线程复核当前成员。IPC 回调本身不能读取方块实体。 */
+    public static void recheckNetwork(ChunkClaimClient claims, MergeContact check) {
+        var server = GroupRuntime.server();
+        if (server == null || !server.isSameThread() || claims != GroupRuntime.claims()
+                || GroupRuntime.writerRetired() || GroupRuntime.isExitDraining() || SplitMonitor.draining()
+                || GroupRuntime.isTickFrozen())
+            throw new IllegalStateException("设备网络所属计算实例已失效");
+        if (networks != null) networks.recheck(claims, check);
+    }
+
     /** 周期位置上报 + 分离检测（服务器主线程；纯 JSON 组装 + 异步发送，微秒级）。 */
     private static void reportPositions(MinecraftServer server) {
         if (!GroupRuntime.isManagedServer(server)) {
@@ -229,6 +247,8 @@ public final class GroupServerHooks {
             // 使用服务端接受的最终位置，包含副客户端和鞘翅飞行。没有预测包，不读取世界区块。
             MovementForecast forecast = claims.movement;
             if (GroupRuntime.canSimulate() && !GroupRuntime.isExitDraining()) {
+                // 在分离检测前完成预算内的设备观察。没有规则时没有实体扫描。
+                if (networks != null) networks.tick(claims);
                 // 仅演算推进时让观察到的计算依赖过期，报告不读取世界，也不消耗区块票。
                 claims.machines.tick();
                 int view = server.getPlayerList().getViewDistance();

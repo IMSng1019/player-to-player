@@ -196,7 +196,13 @@ public final class RoleAssignHandler implements MessageHandler {
         // 此处已经持有准入事务的组表锁。单组模式必须先看组表，首个主端可能尚未申请任何区块。
         // 冷启动、半开连接、退出交接都占用名额，绝不能把“暂时无法接待”解释为空世界。
         UUID memberOf = groups.groupOf(peer);
-        boolean singleGroup = EnvironmentPreflightServer.singleComputeGroup(config);
+        var simulation = EnvironmentPreflightServer.simulationPolicy(config);
+        // 第一组的入场可能恰好跨过一次快照切换，准入锁内再确认旧会话能执行当前规则。
+        if (simulation.requiresNetworks() && !ConnectionIdentity.supportsSimulationNetworks(peer)) {
+            conn.send(error(msg, "assign_failed", "当前世界要求设备网络复核，请更新模组后重新连接"));
+            return;
+        }
+        boolean singleGroup = simulation.single();
         boolean repeatSecondary = memberOf != null && !peer.equals(memberOf);
         UUID owningGroup;
         if (singleGroup) {

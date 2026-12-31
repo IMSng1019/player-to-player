@@ -38,7 +38,7 @@ public final class ConnectionIdentity {
 
     /** playSession 标识连续登录期间的临时游戏状态，不是认证凭证，不复用登录配对或退出令牌。 */
     private record Declaration(String playerName, int commandRouting, boolean directChat, UUID playSession,
-                               boolean simulationLinks) {
+                               boolean simulationLinks, boolean simulationNetworks) {
     }
 
     /** clientId → HELLO 声明（断连即清）。 */
@@ -66,6 +66,11 @@ public final class ConnectionIdentity {
 
     static void declare(UUID clientId, String playerName, int commandRouting, boolean directChat, UUID playSession,
                         boolean simulationLinks) {
+        declare(clientId, playerName, commandRouting, directChat, playSession, simulationLinks, false);
+    }
+
+    static void declare(UUID clientId, String playerName, int commandRouting, boolean directChat, UUID playSession,
+                        boolean simulationLinks, boolean simulationNetworks) {
         if (clientId == null) return;
         if (playerName == null || playerName.isBlank()) {
             if (commandRouting < 1) {
@@ -74,13 +79,19 @@ public final class ConnectionIdentity {
             }
             playerName = "?";
         }
-        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting, directChat, playSession, simulationLinks));
+        DECLARATIONS.put(clientId, new Declaration(playerName, commandRouting, directChat, playSession,
+                simulationLinks, simulationLinks && simulationNetworks));
     }
 
     /** 必须在 withCurrentSession 内复核，重连不能继承旧会话协商结果。 */
     public static boolean supportsSimulationLinks(UUID player) {
         Declaration declaration = player == null ? null : DECLARATIONS.get(player);
         return declaration != null && declaration.playSession() != null && declaration.simulationLinks();
+    }
+
+    public static boolean supportsSimulationNetworks(UUID player) {
+        Declaration declaration = player == null ? null : DECLARATIONS.get(player);
+        return declaration != null && declaration.playSession() != null && declaration.simulationNetworks();
     }
 
     static UUID playSession(UUID player) {

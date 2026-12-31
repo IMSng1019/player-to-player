@@ -5,9 +5,11 @@ import com.google.gson.JsonArray;
 import imsng.player_to_player.config.*;
 import imsng.player_to_player.core.*;
 import imsng.player_to_player.group.*;
+import imsng.player_to_player.env.pack.SimulationNetworks;
 import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.mixin.ServerConnectionListenerAccess;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
@@ -29,6 +31,8 @@ import java.util.concurrent.*;
 public final class WorkerBootstrap {
     private static volatile boolean worker;
     private static volatile boolean simulationLinks;
+    private static volatile boolean simulationNetworks;
+    public static boolean simulationNetworksEnabled() { return simulationNetworks; }
     public static boolean simulationLinksEnabled() { return simulationLinks; }
     private static volatile TickFrame.Mirror shadow;
     private static final ReplicaCache.Usage SHADOW_USE = new ReplicaCache.Usage();
@@ -90,6 +94,7 @@ public final class WorkerBootstrap {
             context.config().durableTickCommits = JsonUtil.getBoolean(spec, "durableTickCommits", false);
             context.config().singleComputeGroup = JsonUtil.getBoolean(spec, "singleComputeGroup", false);
             simulationLinks = !context.config().singleComputeGroup && JsonUtil.getBoolean(spec, "simulationLinks", false);
+            simulationNetworks = simulationLinks && JsonUtil.getBoolean(spec, "simulationNetworks", false);
             if (!context.config().durableTickCommits || !context.config().automaticPrimaryRecovery) shadow = null;
             if (shadow != null) {
                 org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
@@ -181,7 +186,10 @@ public final class WorkerBootstrap {
             var problems = imsng.player_to_player.env.ClientEnvironmentCompatibility.check(
                     FabricLoader.getInstance().getGameDir(), manifest, loaded.mods(), "server");
             if (!problems.isEmpty()) throw new IOException("实际服务端模组不匹配: " + String.join("; ", problems));
-            GroupServerHooks.register();
+            var devices = context.config().singleComputeGroup ? SimulationNetworks.EMPTY
+                    : SimulationNetworks.installed(FabricLoader.getInstance().getGameDir(), manifest);
+            if (!devices.isEmpty() && !simulationNetworks) throw new IOException("中心或客户端未协商设备网络复核");
+            GroupServerHooks.register(devices);
             // 只有计算进程需要这个空回执。Fabric 类型化处理器在游戏线程回调，绑定当前玩家实例，
             // 不能通过迟到的旧连接修改同 UUID 的新实体。普通单人或中心登录不声明此频道。
             net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.registerGlobalReceiver(
@@ -411,7 +419,20 @@ public final class WorkerBootstrap {
                         throw new IllegalStateException("计算世界已停止接收合并请求");
                     UUID target = UUID.fromString(message.json().get("groupId").getAsString());
                     JsonObject result = new JsonObject();
-                    result.add("contacts", claims.mergeContacts(target));
+                    MergeContact check = simulationNetworks && message.json().get("networkCheck") instanceof JsonObject row
+                            ? MergeContact.fromRequest(row) : null;
+                    if (check != null && check.network() != null) {
+                        MinecraftServer server = GroupRuntime.server();
+                        if (server == null) throw new IllegalStateException("设备网络所属计算实例已停止");
+                        // 定向复核需要读取当前 NBT。排回服务端主线程，IPC 线程不等待、不触碰世界对象。
+                        return CompletableFuture.supplyAsync(() -> {
+                            if (stopping || retired || !remoteConnected) throw new IllegalStateException("计算实例已退役");
+                            GroupServerHooks.recheckNetwork(claims, check);
+                            result.add("contacts", claims.mergeContacts(target, check));
+                            return ControlMessage.of(MessageType.WORKER_EVENT, result);
+                        }, server);
+                    }
+                    result.add("contacts", claims.mergeContacts(target, null));
                     return CompletableFuture.completedFuture(ControlMessage.of(MessageType.WORKER_EVENT, result));
                 }
                 case "wake" -> { if (GroupRuntime.claims() != null) GroupRuntime.claims().wakeBlockedClaims(UUID.fromString(message.json().get("groupId").getAsString())); }

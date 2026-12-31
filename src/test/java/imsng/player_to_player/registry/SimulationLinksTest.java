@@ -105,6 +105,78 @@ class SimulationLinksTest {
         assertTrue(committed.get());
     }
 
+    private static SimulationLinks membership(ChunkKey key, String name) {
+        return new SimulationLinks(List.of(), false, List.of(new SimulationLinks.Endpoint(key, name)));
+    }
+
+    @Test void matchingRequiresTwoOwnersAndExactChannelIncludingOnRecheck() {
+        registry.tryClaim(source, a);
+        registry.tryClaim(target, b);
+        String first = "a".repeat(64), second = "b".repeat(64);
+        var reportA = membership(source, first);
+        var reportB = membership(target, first);
+        assertTrue(registry.observeDependencies(a, reportA, () -> true).isEmpty());
+        assertTrue(registry.observeDependencies(a, reportB, () -> true).isEmpty(), "不能代报别人的端点");
+        assertTrue(registry.observeDependencies(b, reportB, () -> true).isEmpty());
+        assertTrue(registry.observeDependencies(a, membership(source, second), () -> true).isEmpty());
+        var active = new AtomicBoolean(true);
+        var candidate = registry.observeDependencies(a, reportA, active::get).get(b);
+        assertEquals(new MergeContact(target, target, source, first), candidate);
+        assertEquals(candidate, MergeContact.fromRequest(candidate.toJson()));
+        assertEquals(candidate, registry.currentContact(a, b, List.of(candidate)));
+        assertEquals(candidate.reverseNetwork(), registry.currentContact(b, a, List.of(candidate.reverseNetwork())));
+        assertNull(registry.currentContact(a, b, List.of(edge.contact())), "共享网络不能冒充直接访问");
+        assertFalse(registry.uploadAuthority(a).test(target));
+        assertTrue(registry.release(target, b));
+        registry.tryClaim(target, b);
+        assertNull(registry.currentContact(a, b, List.of(candidate)));
+        assertTrue(registry.observeDependencies(a, reportA, active::get).isEmpty());
+        assertEquals(candidate.reverseNetwork(), registry.observeDependencies(b, reportB, () -> true).get(a));
+        active.set(false);
+        assertNull(registry.currentContact(a, b, List.of(candidate)));
+        assertTrue(registry.observeDependencies(b, reportB, () -> true).isEmpty());
+    }
+
+    @Test void wirelessPartitionsAreCheckedAfterTheOriginalRepresentativeLeaves() {
+        var third = new ChunkKey("test:third", 1, 3);
+        for (var key : List.of(source, target, third)) registry.tryClaim(key, a);
+        var members = List.of(source, target, third).stream()
+                .map(key -> new SimulationLinks.Endpoint(key, "d".repeat(64))).toList();
+        var wireless = new SimulationLinks(List.of(), false, members);
+        assertEquals(2, wireless.connections().size());
+        registry.observeDependencies(a, wireless, () -> true);
+        assertTrue(registry.release(source, a));
+        assertFalse(registry.reserveSplit(UUID.randomUUID(), a, List.of(region)));
+        registry.observeDependencies(a, membership(third, "d".repeat(64)), () -> true);
+        var split = UUID.randomUUID();
+        assertTrue(registry.reserveSplit(split, a, List.of(region)));
+        registry.observeDependencies(a, wireless, () -> true);
+        registry.release(target, a);
+        registry.observeDependencies(a, SimulationLinks.EMPTY, () -> true);
+        assertFalse(registry.finishSplit(split, a, () -> fail("排空中重接，不能提交")));
+        assertTrue(registry.cancelSplit(split, a));
+    }
+
+    @Test void namedReportsCannotMasqueradeAsOrdinaryLinksOrBeSilentlyDropped() {
+        var json = report.encode();
+        var rows = new JsonArray();
+        var member = new JsonArray();
+        member.add(source.asString());
+        member.add("a".repeat(64));
+        rows.add(member);
+        json.add("networks", rows);
+        assertEquals(json, SimulationLinks.decode(json).encode(), "网络成员必须随完整快照往返");
+        rows.add(member);
+        assertThrows(IllegalArgumentException.class, () -> SimulationLinks.decode(json));
+        rows.remove(1);
+        member.remove(1);
+        member.add("raw-network-name");
+        assertThrows(IllegalArgumentException.class, () -> SimulationLinks.decode(json));
+        var fake = new MergeContact(target, target).toJson();
+        fake.addProperty("network", "a".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> MergeContact.fromRequest(fake));
+    }
+
     @Test void invalidWireFormsFailBeforeProcessingAnyObservation() {
         assertEquals(report, SimulationLinks.decode(report.encode()));
         assertEquals(edge.contact(), MergeContact.fromRequest(edge.contact().toJson()));

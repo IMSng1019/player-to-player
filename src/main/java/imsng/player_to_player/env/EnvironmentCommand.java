@@ -28,6 +28,12 @@ public final class EnvironmentCommand {
                     scope == imsng.player_to_player.env.pack.SimulationProfile.Scope.UNKNOWN).count();
             System.out.println("按当前文件启动预计" + (env.simulationReason().isEmpty() ? "允许多组演算"
                     : "限制单组演算，原因 " + env.simulationReason()) + "，未声明的计算组件数 " + unknown);
+            if (!env.plan().networks().isEmpty()) {
+                var definitions = env.plan().networks().definitions();
+                int bindings = definitions.values().stream().mapToInt(Map::size).sum();
+                System.out.println("设备网络族数 " + definitions.size() + "，类型映射数 " + bindings
+                        + (env.simulationReason().isEmpty() ? "，计算服启动时核对类型" : "，单组运行时无需扫描"));
+            }
             if (unknown != 0 && env.simulationReason().isEmpty())
                 System.out.println("沿用旧版分组策略。请查看报告中的 simulation，或启用 automaticCompatibility。");
         }

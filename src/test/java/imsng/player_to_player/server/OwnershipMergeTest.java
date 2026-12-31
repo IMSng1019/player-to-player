@@ -63,7 +63,10 @@ class OwnershipMergeTest {
             request.addProperty("clientId", peer.id.toString());
             request.addProperty("playerName", peer == source ? "Source" : "Target");
             request.addProperty("mode", "client");
-            if (peer == source) request.addProperty("simulationLinks", 1);
+            if (peer == source) {
+                request.addProperty("simulationLinks", 1);
+                request.addProperty("simulationNetworks", 1);
+            }
             hello.handle(peer, ControlMessage.of(MessageType.HELLO, request));
             String environment = "a".repeat(64);
             assertEquals("", EnvironmentAdmissionGate.SERVER.admit(groups, peer.id, environment,
@@ -523,6 +526,86 @@ class OwnershipMergeTest {
         contacts.add(row);
         body.add("contacts", contacts);
         handlers.get(MessageType.MERGE_PROGRESS).handle(source, ControlMessage.of(MessageType.MERGE_PROGRESS, body));
+        assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertEquals(0, coordinator.contactStats().presyncStarts());
+    }
+
+    private MergeContact networkChallenge() {
+        RegistryHandlers.register(handlers::put, registry, new PlayerTable(), null, null, groups);
+        assertEquals(1, source.message(MessageType.HELLO_ACK).get("simulationNetworks").getAsInt());
+        assertFalse(target.message(MessageType.HELLO_ACK).has("simulationNetworks"));
+        String channel = "c".repeat(64);
+        var remote = new SimulationLinks(List.of(), false, List.of(new SimulationLinks.Endpoint(blocker, channel)));
+        ConnectionIdentity.declare(target.id, "Target", 1, false, UUID.randomUUID(), true, false);
+        sendLinks(target, remote);
+        assertEquals("links_unavailable", target.message(MessageType.ERROR).get("code").getAsString());
+        ConnectionIdentity.declare(target.id, "Target", 1, false, UUID.randomUUID(), true, true);
+        sendLinks(target, remote);
+        sendLinks(source, new SimulationLinks(List.of(), false, List.of(new SimulationLinks.Endpoint(key, channel))));
+        var row = source.message(MessageType.SIMULATION_LINKS).getAsJsonArray("contacts").get(0).getAsJsonObject();
+        var expected = new MergeContact(blocker, blocker, key, channel);
+        assertEquals(expected, MergeContact.fromRequest(row));
+        requestMerge(row);
+        plan = source.message(MessageType.MERGE_PLAN);
+        progress(source, "transport_ready");
+        progress(target, "transport_ready");
+        assertEquals(expected.toJson(), source.message(MessageType.MERGE_PROGRESS).get("networkCheck"));
+        assertEquals(expected.reverseNetwork().toJson(), target.message(MessageType.MERGE_PROGRESS).get("networkCheck"));
+        return expected;
+    }
+
+    private void confirmNetwork(Peer peer, MergeContact contact) {
+        var reply = new JsonObject();
+        reply.add("mergeId", plan.get("mergeId"));
+        reply.addProperty("phase", "contact_checked");
+        reply.addProperty("success", true);
+        var rows = new com.google.gson.JsonArray();
+        rows.add(contact.toJson());
+        reply.add("contacts", rows);
+        handlers.get(MessageType.MERGE_PROGRESS).handle(peer, ControlMessage.of(MessageType.MERGE_PROGRESS, reply));
+    }
+
+    @Test void networkNeedsTwoIndependentAnswersBeforePresyncAndCommit() throws Exception {
+        var check = networkChallenge();
+        confirmNetwork(target, check.reverseNetwork());
+        sendLinks(source, new SimulationLinks(List.of(), false, List.of(new SimulationLinks.Endpoint(key, check.network()))));
+        confirmNetwork(target, check);
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+        assertFalse(registry.uploadAuthority(source.id).test(blocker));
+        confirmNetwork(source, check);
+        assertNotNull(source.message(MessageType.MERGE_START));
+        assertNotNull(target.message(MessageType.MERGE_START));
+        fragment("player", source.id.toString(), new byte[]{1, 2, 3});
+        progress(target, "caught_up");
+        stageChunk();
+        progress(source, "switched");
+        assertEquals(target.id, registry.ownerOf(key));
+        assertEquals(target.id, registry.ownerOf(blocker));
+    }
+
+    @Test void networkWithdrawalBetweenAnswersStopsPresync() {
+        var check = networkChallenge();
+        confirmNetwork(source, check);
+        sendLinks(source, SimulationLinks.EMPTY);
+        confirmNetwork(target, check.reverseNetwork());
+        assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertEquals(0, coordinator.contactStats().presyncStarts());
+    }
+
+    @Test void recreatingTheSameEndpointCannotResurrectAnEarlierPlan() {
+        var check = networkChallenge();
+        confirmNetwork(source, check);
+        sendLinks(source, SimulationLinks.EMPTY);
+        sendLinks(source, new SimulationLinks(List.of(), false, List.of(new SimulationLinks.Endpoint(key, check.network()))));
+        confirmNetwork(target, check.reverseNetwork());
+        assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertEquals(0, coordinator.contactStats().presyncStarts());
+    }
+
+    @Test void aSingleNetworkAnswerOrAReplayFromTheOtherSideCannotStartPresync() {
+        var check = networkChallenge();
+        confirmNetwork(source, check);
+        confirmNetwork(target, check);
         assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
         assertEquals(0, coordinator.contactStats().presyncStarts());
     }

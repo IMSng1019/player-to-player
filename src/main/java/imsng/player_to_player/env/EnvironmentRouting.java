@@ -2,6 +2,7 @@ package imsng.player_to_player.env;
 
 import imsng.player_to_player.env.ModPrefixResolver.Target;
 import imsng.player_to_player.env.pack.PackPlan;
+import imsng.player_to_player.env.pack.SimulationNetworks;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.Sha256;
 
@@ -26,7 +27,8 @@ record EnvironmentRouting(Set<String> primaryOnly, Set<String> renderOnly) {
     static boolean reserved(String name) {
         int slash = name.indexOf('/');
         String root = slash < 0 ? name : name.substring(0, slash);
-        return root.equalsIgnoreCase(INDEX) || root.equalsIgnoreCase(LOCKS);
+        return root.equalsIgnoreCase(INDEX) || root.equalsIgnoreCase(LOCKS)
+                || root.equalsIgnoreCase(SimulationNetworks.FILE);
     }
 
     static EnvironmentRouting project(PackPlan plan, Set<String> files, Set<String> dirs) throws IOException {
@@ -85,6 +87,7 @@ record EnvironmentRouting(Set<String> primaryOnly, Set<String> renderOnly) {
     boolean accepts(String name, Target target) {
         if (target == null) return true;
         if (INDEX.equals(name)) return false;
+        if (SimulationNetworks.FILE.equals(name)) return target == PRIMARY_CLIENT;
         return switch (target) {
             case PRIMARY_CLIENT -> !renderOnly.contains(name);
             case SECONDARY_CLIENT -> !primaryOnly.contains(name);
@@ -94,6 +97,7 @@ record EnvironmentRouting(Set<String> primaryOnly, Set<String> renderOnly) {
 
     static boolean ordinary(String path, Target target) {
         if (target != null && target != PRIMARY_CLIENT && target != SECONDARY_CLIENT) return false;
+        if (SimulationNetworks.FILE.equals(path)) return target == null || target == PRIMARY_CLIENT;
         if (!path.startsWith("mods/")) return true;
         var roles = ModPrefixResolver.targetsOf(path.substring(path.lastIndexOf('/') + 1));
         return target == null ? roles.contains(PRIMARY_CLIENT) || roles.contains(SECONDARY_CLIENT) : roles.contains(target);

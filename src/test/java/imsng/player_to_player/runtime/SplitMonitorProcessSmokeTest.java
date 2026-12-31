@@ -42,12 +42,16 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
     private enum Scene {
-        NORMAL, SINGLE_GROUP, MACHINE_LINK, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
+        NORMAL, SINGLE_GROUP, MACHINE_LINK, MACHINE_NETWORK, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
         MATERIAL_CONTROL, MATERIAL_SOURCE, MATERIAL_TARGET, MATERIAL_COLD, END_HOT, END_COLD, END_REOPEN;
 
         boolean redstone() {
             return this == REDSTONE || this == REDSTONE_RECEIVE || this == REDSTONE_LIVE || this == TURN
                     || machine() || endMachine();
+        }
+
+        boolean observesMachines() {
+            return this == MACHINE_LINK || this == MACHINE_NETWORK;
         }
 
         boolean endMachine() {
@@ -85,6 +89,11 @@ class SplitMonitorProcessSmokeTest {
     @Test
     void singleGroupKeepsDistantPlayersTogetherInARealWorker() throws Exception {
         runProbe(false, false, new Scenario(2, 2, 0, 0, 400, 0, false, 45, false, Scene.SINGLE_GROUP));
+    }
+
+    @Test
+    void namedNetworkRetuningAllowsSplitOfSleepingDevicesWithoutAnAdapter() throws Exception {
+        runProbe(true, false, new Scenario(2, 2, 0, 0, 400, 0, false, 100, false, Scene.MACHINE_NETWORK));
     }
 
     @Test
@@ -330,7 +339,14 @@ class SplitMonitorProcessSmokeTest {
                         var links = imsng.player_to_player.registry.SimulationLinks.decode(message.json());
                         var edge = new imsng.player_to_player.registry.SimulationLinks.Edge(
                                 new ChunkKey("minecraft:overworld", 0, 0), new ChunkKey("minecraft:overworld", 400, 0));
-                        if (links.edges().contains(edge)) linked.complete(System.nanoTime());
+                        if (scenario.scene() == Scene.MACHINE_NETWORK) {
+                            // 区块相隔 400 列，休眠容器没有访问对方。只有声明的网络端点能将它们相连。
+                            var ends = links.networks();
+                            if (ends.size() == 2 && links.edges().isEmpty() && !links.saturated()) {
+                                if (ends.get(0).network().equals(ends.get(1).network())) linked.complete(System.nanoTime());
+                                else if (linked.isDone()) cleared.complete(System.nanoTime());
+                            }
+                        } else if (links.edges().contains(edge)) linked.complete(System.nanoTime());
                         else if (linked.isDone() && links.edges().isEmpty()) cleared.complete(System.nanoTime());
                         type = MessageType.SIMULATION_LINKS;
                         response.add("contacts", new com.google.gson.JsonArray());
@@ -400,6 +416,11 @@ class SplitMonitorProcessSmokeTest {
         };
         WorkerProcess.setStopListener(() -> { });
         WorkerProcess.setStoppedFlush(path -> CompletableFuture.completedFuture(null));
+        if (scenario.scene() == Scene.MACHINE_NETWORK) {
+            Files.writeString(environment.resolve(imsng.player_to_player.env.pack.SimulationNetworks.FILE), """
+                    {"test:radio":{"minecraft:chest":["CustomName"],"minecraft:barrel":["CustomName"]}}
+                    """);
+        }
         var manifest = EnvironmentScanner.scan(environment, java.util.List.of());
         Path folder = root.resolve("session");
         Files.createDirectories(folder);
@@ -409,10 +430,11 @@ class SplitMonitorProcessSmokeTest {
         try {
             // 与实际渲染父进程走同一条预热/采样配置通路。测试不连接任何外部服务器。
             if (checkRecovery) WorkerProcess.registerForwarders(hooks, remote, true);
-            if (scenario.scene() == Scene.SINGLE_GROUP || scenario.scene() == Scene.MACHINE_LINK) {
+            if (scenario.scene() == Scene.SINGLE_GROUP || scenario.scene().observesMachines()) {
                 var hello = new JsonObject();
                 hello.addProperty("singleComputeGroup", scenario.scene() == Scene.SINGLE_GROUP);
-                if (scenario.scene() == Scene.MACHINE_LINK) hello.addProperty("simulationLinks", 1);
+                if (scenario.scene().observesMachines()) hello.addProperty("simulationLinks", 1);
+                if (scenario.scene() == Scene.MACHINE_NETWORK) hello.addProperty("simulationNetworks", 1);
                 WorkerProcess.registerForwarders(hooks, remote, WorkerProcess.SessionOptions.negotiate(context.config(), hello));
             }
             WorkerProcess.start(folder, environment, "world", folder.resolve("data"), "world", metadata.worldId(),
@@ -448,7 +470,7 @@ class SplitMonitorProcessSmokeTest {
                 if (warmDeparture) verifyLastPlayerExit(context.clientId(), scenario.scene() == Scene.REDSTONE_LIVE);
                 return;
             }
-            if (scenario.scene() == Scene.MACHINE_LINK) {
+            if (scenario.scene().observesMachines()) {
                 // 设备在线时两人应继续演算，不能靠卡住主线程、改成单组或短暂停留来通过。
                 long first = linked.get(75, TimeUnit.SECONDS);
                 while (System.nanoTime() - first < TimeUnit.SECONDS.toNanos(16)) {
@@ -841,6 +863,16 @@ class SplitMonitorProcessSmokeTest {
                     private static final String SCENE = "%s";
                     private boolean installed;
                     private boolean deviceRemoved;
+                    private boolean networkInstalled;
+
+                    private void device(net.minecraft.server.level.ServerLevel level, int x, String name) {
+                        var pos = new net.minecraft.core.BlockPos(x * 16 + 2, 112, 2);
+                        var type = x == 0 ? net.minecraft.world.level.block.Blocks.BARREL : net.minecraft.world.level.block.Blocks.CHEST;
+                        if (!level.getBlockState(pos).is(type)) level.setBlockAndUpdate(pos, type.defaultBlockState());
+                        var entity = (net.minecraft.world.level.block.entity.BaseContainerBlockEntity) level.getBlockEntity(pos);
+                        entity.setCustomName(net.minecraft.network.chat.Component.literal(name));
+                        entity.setChanged();
+                    }
                     private boolean moved;
                     private boolean removed;
                     private boolean sawFreeze;
@@ -1047,6 +1079,17 @@ class SplitMonitorProcessSmokeTest {
                                 if (SCENE.equals("RESPAWN")) { verifyRespawn(server); return; }
                                 if (!REAL_CHUNKS) verifyDirection();
                                 var working = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
+                                if (SCENE.equals("MACHINE_NETWORK") && moved && !deviceRemoved) {
+                                    var level = server.overworld();
+                                    if (!networkInstalled && level.getChunkSource().getChunkNow(DESTINATION_X, 0) != null) {
+                                        device(level, 0, "first");
+                                        device(level, DESTINATION_X, "first");
+                                        networkInstalled = true;
+                                    } else if (networkInstalled && java.nio.file.Files.exists(working.resolve("unlink-machine"))) {
+                                        device(level, DESTINATION_X, "second");
+                                        deviceRemoved = true;
+                                    }
+                                }
                                 if (SCENE.equals("MACHINE_LINK") && moved && !deviceRemoved
                                         && java.nio.file.Files.exists(working.resolve("unlink-machine"))) {
                                     server.overworld().removeBlock(new net.minecraft.core.BlockPos(2, 112, 2), false);

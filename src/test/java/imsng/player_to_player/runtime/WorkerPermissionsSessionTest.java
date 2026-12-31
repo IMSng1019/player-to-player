@@ -44,6 +44,20 @@ class WorkerPermissionsSessionTest {
         }
     }
 
+    @Test void namedNetworksAreSubordinateToThisWorldAndTheLinkProtocol() {
+        var config = new imsng.player_to_player.config.GlobalConfig();
+        var ack = new JsonObject();
+        ack.addProperty("simulationNetworks", 1);
+        assertFalse(WorkerProcess.SessionOptions.negotiate(config, ack).simulationNetworks());
+        ack.addProperty("simulationLinks", 1);
+        assertTrue(WorkerProcess.SessionOptions.negotiate(config, ack).simulationNetworks());
+        ack.addProperty("simulationNetworks", 2);
+        assertFalse(WorkerProcess.SessionOptions.negotiate(config, ack).simulationNetworks());
+        ack.addProperty("simulationNetworks", 1);
+        ack.addProperty("singleComputeGroup", true);
+        assertFalse(WorkerProcess.SessionOptions.negotiate(config, ack).simulationNetworks());
+    }
+
     @Test void oldPermissionPushCannotCommitAfterNewControlSessionReset() throws Exception {
         ControlClient oldClient = new ControlClient("127.0.0.1", 1);
         ControlClient newClient = new ControlClient("127.0.0.1", 1);

@@ -8,6 +8,7 @@ import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.registry.SimulationLinks;
 import imsng.player_to_player.registry.SplitRegion;
+import imsng.player_to_player.registry.SimulationLinks.Endpoint;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -42,13 +43,95 @@ class MachineLinksTest {
     }
 
     private ControlMessage answer() {
+        return answer(new SimulationLinks.Edge(a, b).contact());
+    }
+
+    private ControlMessage answer(MergeContact contact) {
         var body = new JsonObject();
         JsonArray candidates = new JsonArray();
-        var row = new SimulationLinks.Edge(a, b).contact().toJson();
+        var row = contact.toJson();
         row.addProperty("targetGroupId", remote.toString());
         candidates.add(row);
         body.add("contacts", candidates);
         return ControlMessage.of(MessageType.SIMULATION_LINKS, body);
+    }
+
+    @Test void radioNetworksChainAcrossDimensionsAndDetachOnRetune() {
+        String red = "a".repeat(64), blue = "b".repeat(64);
+        var left = new Endpoint(a, red);
+        var middle = new Endpoint(b, red);
+        var bridge = new Endpoint(b, blue);
+        var right = new Endpoint(c, blue);
+        links.synchronizeNetworks(Set.of(left, middle, bridge, right), false);
+        int[] parents = {0, 1, 2};
+        SplitMonitor.unionDependencies(parents, List.of(range(a), range(c), range(d)), links.local());
+        assertEquals(parents[0], parents[1]);
+        assertNotEquals(parents[1], parents[2]);
+        for (int i = 0; i <= MachineLinks.HOLD_TICKS; i++) links.tick();
+        assertTrue(links.preventsSplit(List.of(range(a)), false), "休眠机器不会因没有 tick 而消失");
+        links.synchronizeNetworks(Set.of(left, bridge, right), false);
+        assertFalse(links.preventsSplit(List.of(range(a)), false));
+        assertTrue(links.preventsSplit(List.of(range(c)), false));
+        links.forget(b);
+        assertFalse(links.preventsSplit(List.of(range(c)), false));
+        links.synchronizeNetworks(Set.of(), true);
+        assertTrue(links.local().saturated());
+        links.synchronizeNetworks(Set.of(), false);
+        assertEquals(SimulationLinks.EMPTY, links.local());
+    }
+
+    @Test void compatibleReportsMustReferToTheSameLiveLocalMembership() {
+        String red = "c".repeat(64);
+        var left = new Endpoint(a, red);
+        var check = new MergeContact(b, b, a, red);
+        claimed.remove(b);
+        assertFalse(links.confirm(check));
+        links.synchronizeNetworks(Set.of(left, new Endpoint(b, red)), false);
+        assertTrue(links.confirm(check));
+        assertFalse(links.confirm(check.reverseNetwork()));
+        links.tick();
+        assertEquals(List.of(left), SimulationLinks.decode(reports.get(0).json()).networks());
+        links.synchronizeNetworks(Set.of(), false);
+        links.synchronizeNetworks(Set.of(left), false);
+        response.complete(answer(check));
+        assertTrue(proposed.isEmpty(), "撤销前的回包不能触发重建后的网络");
+        response = new CompletableFuture<>();
+        for (int i = 0; i < 20; i++) links.tick();
+        response.complete(answer(check));
+        assertEquals(List.of(check), proposed);
+        assertTrue(links.contacts(remote).isEmpty(), "同网依赖要按中心发来的双向挑战单独确认");
+        claimed.add(b);
+        assertFalse(links.confirm(check));
+        links.close();
+        assertTrue(links.local().networks().isEmpty());
+    }
+
+    @Test void unboundEndpointsDoNotKeepTheHeartbeatAlive() {
+        var ack = new JsonObject();
+        ack.add("contacts", new JsonArray());
+        response.complete(ControlMessage.of(MessageType.SIMULATION_LINKS, ack));
+        links.synchronizeNetworks(Set.of(new Endpoint(a, "c".repeat(64))), false);
+        links.tick();
+        links.synchronizeNetworks(Set.of(), false);
+        for (int i = 0; i < 200; i++) links.tick();
+        assertEquals(2, reports.size());
+        assertEquals(SimulationLinks.EMPTY, SimulationLinks.decode(reports.get(1).json()));
+    }
+
+    @Test void explicitObservationExpiresSeparatelyAndCannotConfirmAnUnrelatedDigest() {
+        var member = new Endpoint(a, "c".repeat(64));
+        claimed.remove(b);
+        links.synchronizeNetworks(Set.of(member), false);
+        links.observe(member);
+        links.synchronizeNetworks(Set.of(), false);
+        assertEquals(List.of(member), links.local().networks());
+        links.tick();
+        var forged = new MergeContact(b, b, a, "d".repeat(64));
+        assertFalse(links.confirm(forged));
+        response.complete(answer(forged));
+        assertTrue(proposed.isEmpty());
+        for (int i = 0; i < MachineLinks.HOLD_TICKS; i++) links.tick();
+        assertTrue(links.local().networks().isEmpty());
     }
 
     @Test void transitiveBridgeUnitesPlayersButLeavesIndependentRegionsAlone() {

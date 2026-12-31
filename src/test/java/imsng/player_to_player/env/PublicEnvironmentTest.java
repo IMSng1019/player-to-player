@@ -13,6 +13,38 @@ import static org.junit.jupiter.api.Assertions.*;
 class PublicEnvironmentTest {
     @TempDir Path temp;
 
+    @Test void networkRulesBelongOnlyToTheCheckedWorkerAndAffectAdmission() throws Exception {
+        var root = Files.createDirectories(temp.resolve("source"));
+        String path = ".p2p-simulation-networks.json";
+        String raw = """
+                {"simulationNetworks":{"demo:power":{"demo:reader":["Link.Code","Link.Owner"],
+                                                       "demo:writer":["Id","Owner"]}}}
+                """;
+        var previous = publishing(root, "{}").buildSnapshot();
+        var store = publishing(root, raw);
+        var next = store.buildSnapshot();
+        assertNotEquals(previous.runtimeHash("world", Map.of()), next.runtimeHash("world", Map.of()));
+        assertTrue(next.view(PRIMARY_CLIENT).files().containsKey(path));
+        assertFalse(next.view(SECONDARY_CLIENT).files().containsKey(path));
+        assertFalse(next.allowsUpload(path), "托管规则不得由计算端反向改写");
+        String payload = new String(store.readAllBytes(next, path), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(payload.contains("demo:reader") && payload.contains("Link.Code"));
+        assertFalse(payload.contains("simulationScopes"));
+        assertNotEquals(next.runtimeHash("world", Map.of()), publishing(root, raw.replace("Link.Code", "Link.ID"))
+                .buildSnapshot().runtimeHash("world", Map.of()));
+        // 不允许预热目录的旧文件，或被同长度替换的本地文件影响新进程。
+        Path work = Files.createDirectory(temp.resolve("worker"));
+        var manifest = next.view(PRIMARY_CLIENT);
+        assertThrows(IOException.class, () -> imsng.player_to_player.env.pack.SimulationNetworks.installed(work, manifest));
+        Files.writeString(work.resolve(path), payload);
+        assertFalse(imsng.player_to_player.env.pack.SimulationNetworks.installed(work, manifest).isEmpty());
+        assertTrue(imsng.player_to_player.env.pack.SimulationNetworks.installed(work, previous.view(PRIMARY_CLIENT)).isEmpty());
+        Files.writeString(work.resolve(path), payload.replace("Link.Code", "Link.Fake"));
+        assertThrows(IOException.class, () -> imsng.player_to_player.env.pack.SimulationNetworks.installed(work, manifest));
+        Files.writeString(root.resolve(path), "{}");
+        assertThrows(IOException.class, store::buildSnapshot);
+    }
+
     @Test void worldProgressAndRoutingAreDynamicButRoleChangesForStartupFilesAreNot() throws Exception {
         Path source = temp.resolve("source");
         Files.createDirectories(source.resolve("config"));

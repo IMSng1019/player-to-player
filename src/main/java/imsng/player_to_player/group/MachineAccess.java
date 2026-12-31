@@ -1,8 +1,11 @@
 package imsng.player_to_player.group;
 
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.SimulationLinks;
 import imsng.player_to_player.runtime.WorkerBootstrap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -63,6 +66,20 @@ public final class MachineAccess {
         if (WorkerBootstrap.simulationLinksEnabled())
             GroupRuntime.claims().machines.observe(key(from, a.x, a.z), key(to, b.x, b.z));
         return loaded(to, b) != null;
+    }
+
+    public static String networkKey(ResourceLocation family, Tag... fields) {
+        String key = NetworkKeys.digest(family.toString(), fields);
+        if (key == null) throw new IllegalArgumentException("未绑定的频道不能生成设备网络标识");
+        return key;
+    }
+
+    /** 只续期当前已授权且已加载的源列，不推断其他端点归属或远端操作结果。 */
+    public static void observeNetwork(ServerLevel level, BlockPos origin, String key) {
+        if (!WorkerBootstrap.simulationNetworksEnabled()) return;
+        var column = new ChunkPos(origin);
+        if (loaded(level, column) != null) GroupRuntime.claims().machines.observe(
+                new SimulationLinks.Endpoint(key(level, column.x, column.z), key));
     }
 
     /** 文档和设备访问的列必须已经授权、可演算、未进入释放。此处只读 FULL 缓存，不产生新票。 */

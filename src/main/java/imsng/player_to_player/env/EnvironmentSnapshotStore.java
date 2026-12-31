@@ -180,6 +180,11 @@ public final class EnvironmentSnapshotStore {
         if (plan != null) {
             EnvironmentPublisher.verify(plan, entries);
             entries.put(EnvironmentRouting.INDEX, generated(routing.encode(), verified, buffer));
+            // 只发布网络所需的类型和字段选择器。其摘要进入主角色版本，安装工具不下发整份服主规则。
+            if (!plan.networks().isEmpty()) {
+                entries.put(imsng.player_to_player.env.pack.SimulationNetworks.FILE,
+                        generated(plan.networks().encode(), verified, buffer));
+            }
             var locks = EnvironmentModLocks.encode(plan);
             if (locks != null) entries.put(EnvironmentRouting.LOCKS, generated(locks, verified, buffer));
         }

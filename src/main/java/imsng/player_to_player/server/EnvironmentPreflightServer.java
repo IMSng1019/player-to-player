@@ -47,7 +47,12 @@ public final class EnvironmentPreflightServer {
     /** 仅在组表锁内操作，和 ROLE_REQUEST 选择版本、发布首个组共用一个事务。 */
     private EnvironmentPreflightInfo admitted;
     // 必须随准入快照固定。否则在线时发布下一版模组会让同一次分离同时看到两套规则。
-    private volatile boolean pinnedSingle;
+    record SimulationPolicy(boolean single, boolean requiresNetworks) {
+        private static final SimulationPolicy SINGLE = new SimulationPolicy(true, false);
+        private static final SimulationPolicy DEFAULT = new SimulationPolicy(false, false);
+    }
+
+    private volatile SimulationPolicy pinnedPolicy = SimulationPolicy.DEFAULT;
     private volatile EnvironmentSnapshot cachedSnapshot;
     private volatile String cachedRuntimeHash = "";
 
@@ -130,8 +135,14 @@ public final class EnvironmentPreflightServer {
 
     /** HELLO、选主与中心分离复核读取同一决定。显式单组始终优先，不改写服主配置。 */
     static boolean singleComputeGroup(GlobalConfig config) {
+        return simulationPolicy(config).single();
+    }
+
+    /** 设备能力和单组决策须来自同一份不可变快照，不能让在线组看到刚发布的候选规则。 */
+    static SimulationPolicy simulationPolicy(GlobalConfig config) {
+        if (config.singleComputeGroup) return SimulationPolicy.SINGLE;
         var current = published;
-        return config.singleComputeGroup || current != null && current.config == config && current.pinnedSingle;
+        return current != null && current.config == config ? current.pinnedPolicy : SimulationPolicy.DEFAULT;
     }
 
     public static EnvironmentPreflightInfo currentInfo() {
@@ -167,12 +178,14 @@ public final class EnvironmentPreflightServer {
                 EnvironmentSnapshot selected = snapshots.find(candidate.snapshotId());
                 if (selected == null) throw new IllegalStateException("无法核验准入版本的计算角色");
                 String cause = selected.simulationRestriction(config.automaticCompatibility, config.sharedWorldDocuments);
-                pinnedSingle = !cause.isEmpty();
+                boolean networks = selected.manifest().files()
+                        .containsKey(imsng.player_to_player.env.pack.SimulationNetworks.FILE);
+                pinnedPolicy = cause.isEmpty() ? new SimulationPolicy(false, networks) : SimulationPolicy.SINGLE;
                 org.slf4j.LoggerFactory.getLogger("player_to_player/compatibility").info(
                         "[P2P-DIAG] event=simulation_policy runtime={} automatic={} single={} reason={}",
                         candidate.runtimeHash().substring(0, 12), config.automaticCompatibility,
-                        config.singleComputeGroup || pinnedSingle,
-                        config.singleComputeGroup ? "configured" : pinnedSingle ? cause : "distributed");
+                        config.singleComputeGroup || pinnedPolicy.single(),
+                        config.singleComputeGroup ? "configured" : pinnedPolicy.single() ? cause : "distributed");
                 admitted = candidate;
             }
             return candidate;

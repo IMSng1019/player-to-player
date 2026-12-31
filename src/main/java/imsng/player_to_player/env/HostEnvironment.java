@@ -103,6 +103,7 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         result.put("errors", plan.errors());
         result.put("warnings", plan.warnings());
         if (plan.simulation() != null) result.put("simulation", plan.simulation());
+        if (!plan.networks().isEmpty()) result.put("simulationNetworks", plan.networks().definitions());
         JsonUtil.writeFileAtomic(report, result);
     }
 

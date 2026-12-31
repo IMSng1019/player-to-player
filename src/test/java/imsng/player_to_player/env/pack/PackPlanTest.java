@@ -93,6 +93,22 @@ public class PackPlanTest {
         return PackPlan.inspect(root, PackRules.parse(rules), EnvironmentPathPolicy.create(List.of()), Set.of());
     }
 
+    @Test void noCodeNetworkKeyPathsAreExplicitBoundedAndFreeOfAmbiguity() throws Exception {
+        String valid = """
+                {"simulationNetworks":{"test:grid":{"test:relay":["Config.Owner","Frequency"]}}}
+                """;
+        assertDoesNotThrow(() -> PackRules.parse(valid));
+        for (var malformed : List.of(valid.replace("test:grid", "frequency"),
+                valid.replace("test:relay", "test:Relay"), valid.replace("Frequency", "Config.Owner"),
+                valid.replace("Config.Owner", "Config..Owner"), valid.replace("Config.Owner", "Owner[*]"),
+                valid.replace("Config.Owner", "a.b.c.d.e.f.g.h.i"),
+                valid.replace("[\"Config.Owner\",\"Frequency\"]", "[]"),
+                valid.replace("[\"Config.Owner\",\"Frequency\"]", "[101]"),
+                valid.replace("[\"Config.Owner\",\"Frequency\"]", "[\"a\"],\"test:relay\":[\"b\"]"))) {
+            assertThrows(IOException.class, () -> PackRules.parse(malformed), malformed);
+        }
+    }
+
     @Test void unknownWorkersDefaultToOneHostOnlyOnNewCenters() throws Exception {
         var fresh = root.resolve("new.json");
         var server = imsng.player_to_player.core.NodeMode.SERVER;

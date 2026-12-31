@@ -8,6 +8,7 @@ import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.registry.SimulationLinks;
 import imsng.player_to_player.registry.SimulationLinks.Edge;
+import imsng.player_to_player.registry.SimulationLinks.Endpoint;
 import imsng.player_to_player.registry.SplitRegion;
 import imsng.player_to_player.util.JsonUtil;
 import org.slf4j.LoggerFactory;
@@ -15,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +38,14 @@ final class MachineLinks {
         UUID remote;
         boolean active;
     }
+    /** 自动扫描的设备直到解绑才消失。显式 API 由模组续期，同一列并用两种来源时分别撤销。 */
+    private static final class Membership {
+        long expires;
+        boolean bound;
+    }
     private final Map<Edge, Observation> seen = new LinkedHashMap<>();
+    private final Map<Endpoint, Membership> members = new LinkedHashMap<>();
+    private boolean incomplete;
     private final UUID group;
     private final Predicate<ChunkKey> owned;
     private final Function<ControlMessage, CompletableFuture<ControlMessage>> send;
@@ -79,14 +88,56 @@ final class MachineLinks {
         usage.lastTick = tick;
     }
 
+    /** 只处理此计算实例已经拥有的列。失去占用的成员不能复用旧身份。 */
+    private Membership membership(Endpoint endpoint) {
+        if (closed || !owned.test(endpoint.source())) return null;
+        var entry = members.get(endpoint);
+        if (entry == null && members.size() >= SimulationLinks.LIMIT) {
+            if (tick >= fullUntil) LOGGER.warn("[P2P-DIAG] event=network_overflow limit={} 暂停分离", SimulationLinks.LIMIT);
+            fullUntil = tick + HOLD_TICKS;
+            return null;
+        }
+        return entry != null ? entry : members.computeIfAbsent(endpoint, ignored -> new Membership());
+    }
+
+    synchronized void observe(Endpoint endpoint) {
+        var member = membership(endpoint);
+        if (member != null) member.expires = tick + HOLD_TICKS;
+    }
+
+    /** 同一列可能有多台同频设备。先由扫描器去重后整体替换，避免一台卸载就拆散整条网络。 */
+    synchronized void synchronizeNetworks(Set<Endpoint> current, boolean partial) {
+        if (closed) return;
+        incomplete = partial;
+        members.entrySet().removeIf(entry -> {
+            var item = entry.getValue();
+            if (!current.contains(entry.getKey())) item.bound = false;
+            return !item.bound && tick >= item.expires || !owned.test(entry.getKey().source());
+        });
+        for (var endpoint : current) {
+            var member = membership(endpoint);
+            if (member != null) member.bound = true;
+        }
+    }
+
+    /** 仅确认被询问的这一端。挑战本身不能新增成员，也不会续期。 */
+    synchronized boolean confirm(MergeContact check) {
+        return !closed && check != null && check.network() != null
+                && members.containsKey(new Endpoint(check.dependencyFrom(), check.network()))
+                && owned.test(check.dependencyFrom()) && !owned.test(check.requested());
+    }
+
     /** 生命周期回调先撤销本地证据。晚到的回包还会比较 Observation 对象身份，防止同坐标重领。 */
     synchronized void forget(ChunkKey key) {
+        if (!members.isEmpty()) members.keySet().removeIf(endpoint -> endpoint.source().equals(key));
         if (!seen.isEmpty()) seen.keySet().removeIf(edge -> edge.source().equals(key) || edge.target().equals(key));
     }
 
     synchronized void close() {
         closed = true;
         seen.clear();
+        members.clear();
+        incomplete = false;
         fullUntil = 0;
     }
 
@@ -95,13 +146,14 @@ final class MachineLinks {
     }
 
     synchronized SimulationLinks local() {
-        if (seen.isEmpty() && tick >= fullUntil) return SimulationLinks.EMPTY;
-        return new SimulationLinks(seen.keySet().stream().filter(this::bothOwned).toList(), tick < fullUntil);
+        if (seen.isEmpty() && members.isEmpty() && !incomplete && tick >= fullUntil) return SimulationLinks.EMPTY;
+        return new SimulationLinks(seen.keySet().stream().filter(this::bothOwned).toList(), incomplete || tick < fullUntil,
+                members.keySet().stream().filter(member -> owned.test(member.source())).toList());
     }
 
     synchronized boolean preventsSplit(List<SplitRegion> regions, boolean reload) {
-        if (tick < fullUntil) return true;
-        for (Edge edge : seen.keySet()) if (bothOwned(edge) && (reload || edge.crosses(regions))) return true;
+        if (incomplete || tick < fullUntil) return true;
+        for (Edge edge : local().connections()) if (reload || edge.crosses(regions)) return true;
         return false;
     }
 
@@ -114,6 +166,7 @@ final class MachineLinks {
 
     void tick() {
         Map<Edge, Observation> sent;
+        Map<Endpoint, Membership> reported;
         boolean full;
         synchronized (this) {
             if (closed) return;
@@ -122,26 +175,30 @@ final class MachineLinks {
                 seen.values().removeIf(item -> tick - item.lastTick >= HOLD_TICKS);
                 if (seen.isEmpty()) LOGGER.info("[P2P-DIAG] event=dependency_idle group={}", group);
             }
-            full = tick < fullUntil;
-            if (inFlight || tick < nextReport || seen.isEmpty() && !full && !published) return;
+            if (!members.isEmpty()) members.entrySet().removeIf(entry ->
+                    !entry.getValue().bound && tick >= entry.getValue().expires || !owned.test(entry.getKey().source()));
+            full = incomplete || tick < fullUntil;
+            if (inFlight || tick < nextReport || seen.isEmpty() && members.isEmpty() && !full && !published) return;
             sent = new LinkedHashMap<>();
             seen.forEach((edge, item) -> { if (item.active) sent.put(edge, item); });
-            if (sent.isEmpty() && !full && !published) return;
+            if (sent.isEmpty() && members.isEmpty() && !full && !published) return;
+            reported = new LinkedHashMap<>(members);
             inFlight = true;
             published = true;
             nextReport = tick + HEARTBEAT;
         }
         try {
-            var body = new SimulationLinks(List.copyOf(sent.keySet()), full).encode();
+            var body = new SimulationLinks(List.copyOf(sent.keySet()), full, List.copyOf(reported.keySet())).encode();
             send.apply(ControlMessage.of(MessageType.SIMULATION_LINKS, body))
                     .orTimeout(Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-                    .whenComplete((reply, failure) -> receive(sent, full, reply, failure));
+                    .whenComplete((reply, failure) -> receive(sent, reported, full, reply, failure));
         } catch (RuntimeException failure) {
-            receive(sent, full, null, failure);
+            receive(sent, reported, full, null, failure);
         }
     }
 
-    private void receive(Map<Edge, Observation> sent, boolean full, ControlMessage reply, Throwable failure) {
+    private void receive(Map<Edge, Observation> sent, Map<Endpoint, Membership> reported, boolean full,
+                         ControlMessage reply, Throwable failure) {
         var candidates = new LinkedHashMap<UUID, MergeContact>();
         try {
             if (failure != null || reply == null || reply.type() != MessageType.SIMULATION_LINKS
@@ -152,7 +209,9 @@ final class MachineLinks {
                 var id = UUID.fromString(JsonUtil.getString(data, "targetGroupId", ""));
                 var contact = MergeContact.fromRequest(data);
                 if (id.equals(group) || contact.dependencyFrom() == null
-                        || !sent.containsKey(new Edge(contact.dependencyFrom(), contact.requested())))
+                        || (contact.network() == null
+                            ? !sent.containsKey(new Edge(contact.dependencyFrom(), contact.requested()))
+                            : !reported.containsKey(new Endpoint(contact.dependencyFrom(), contact.network()))))
                     throw new IllegalArgumentException("未上报的依赖端点");
                 candidates.putIfAbsent(id, contact);
             }
@@ -167,10 +226,14 @@ final class MachineLinks {
         synchronized (this) {
             if (closed) return;
             inFlight = false;
-            published = full || !sent.isEmpty();
+            published = full || !sent.isEmpty() || !reported.isEmpty();
             seen.values().forEach(item -> item.remote = null);
             candidates.entrySet().removeIf(item -> {
                 MergeContact contact = item.getValue();
+                if (contact.network() != null) {
+                    var member = new Endpoint(contact.dependencyFrom(), contact.network());
+                    return reported.get(member) != members.get(member) || !confirm(contact);
+                }
                 Edge edge = new Edge(contact.dependencyFrom(), contact.requested());
                 Observation observation = sent.get(edge);
                 if (seen.get(edge) != observation || !owned.test(edge.source()) || owned.test(edge.target())) return true;

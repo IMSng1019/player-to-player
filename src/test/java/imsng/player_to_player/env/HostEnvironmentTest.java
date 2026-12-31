@@ -39,6 +39,18 @@ class HostEnvironmentTest {
         assertEquals("configured", HostEnvironment.inspect(root, "0.19.3", false).simulationReason());
     }
 
+    @Test void serverReportShowsDeviceBindingsEvenWhenAutomaticFallbackIsActive() throws Exception {
+        Files.writeString(paths.environmentRules(), """
+                {"simulationNetworks":{"lab:relay":{"lab:reader":["Channel.Number"],"lab:writer":["Freq"]}}}
+                """);
+        HostEnvironment.inspect(root, "0.19.3", false);
+        var report = JsonUtil.parseObject(Files.readString(paths.environmentReport()));
+        var families = report.getAsJsonObject("simulationNetworks");
+        assertNotNull(families);
+        assertEquals("Channel.Number", families.getAsJsonObject("lab:relay").getAsJsonArray("lab:reader")
+                .get(0).getAsString());
+    }
+
     @Test void separateImmutableDirectoriesArePreparedWithoutTouchingSource() throws Exception {
         var env = HostEnvironment.inspect(root, "0.19.3", true);
         assertEquals(SERVER,env.role());

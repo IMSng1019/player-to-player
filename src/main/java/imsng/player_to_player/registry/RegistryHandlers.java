@@ -423,10 +423,15 @@ public final class RegistryHandlers {
         }
         try {
             var links = SimulationLinks.decode(msg.json());
+            if (!links.networks().isEmpty() && !ConnectionIdentity.supportsSimulationNetworks(source)) {
+                conn.send(error(msg, "links_unavailable", "当前会话没有协商设备网络复核"));
+                return;
+            }
             var permission = groups.primaryAuthority(source);
             var result = new LinkedHashMap<UUID, MergeContact>();
             if (!HelloHandler.withCurrentSession(conn, () -> {
-                if (!ConnectionIdentity.supportsSimulationLinks(source)) return false;
+                if (!ConnectionIdentity.supportsSimulationLinks(source)
+                        || !links.networks().isEmpty() && !ConnectionIdentity.supportsSimulationNetworks(source)) return false;
                 // 长期持有的资格只做无锁连接比对和组代次检查，不能在 claimLock 里反向申请登录锁。
                 result.putAll(registry.observeDependencies(source, links, () ->
                         conn == HelloHandler.connectionOf(source) && conn.isOpen() && permission.getAsBoolean()));

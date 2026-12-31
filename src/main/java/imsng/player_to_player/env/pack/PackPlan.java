@@ -307,6 +307,7 @@ public final class PackPlan {
     /** 仅表示解析出的服务端模组一致。外部服务、自建配置和脚本的语义仍需服主验证。 */
     public boolean canSimulateAtCenter() { return canSimulateAtCenter; }
     public SimulationProfile simulation() { return simulation; }
+    public SimulationNetworks networks() { return rules.simulationNetworks(); }
 
     public Map<String, Artifact> artifacts() { return Collections.unmodifiableMap(artifacts); }
     public Map<String, Pin> pins(Target role) { return pins.getOrDefault(role, Map.of()); }
