@@ -46,6 +46,18 @@ public final class GlobalData {
 
     public enum Status { COMMITTED, REPLAYED, CONFLICT }
 
+    /** 中心明确拒绝了本次写入，和网络中断造成的结果未知分开处理。 */
+    public static final class InvariantViolation extends IllegalArgumentException {
+        private final ResourceLocation rule;
+
+        public InvariantViolation(ResourceLocation rule) {
+            super("全局文档联合校验未通过 " + rule);
+            this.rule = Objects.requireNonNull(rule);
+        }
+
+        public ResourceLocation rule() { return rule; }
+    }
+
     /** 冲突时带回本次涉及的全部权威版本，便于在同一时点的快照上重算。 */
     public record BatchResult(Status status, Map<ResourceLocation, Snapshot> snapshots) {
         public BatchResult {
@@ -64,6 +76,21 @@ public final class GlobalData {
     @FunctionalInterface
     public interface Validator {
         boolean allow(UUID group, Snapshot current, Optional<CompoundTag> replacement);
+    }
+
+    /**
+     * 在中心的一次写入中联合校验多份文档。只要本次写入涉及任何受保护通道，单文档请求也要
+     * 经过联合校验。前后两份映射均包含规则的全部通道，未修改的通道取同一时点的权威值。
+     * 回调必须是纯函数，禁止等待网络、读取可变世界或嵌套提交。重放成功回执不再次执行。
+     */
+    @FunctionalInterface
+    public interface Invariant {
+        boolean allow(UUID writer, Map<ResourceLocation, Snapshot> before, Map<ResourceLocation, Snapshot> after);
+    }
+
+    /** 在公共初始化阶段、关联的通道全部注册后调用。规则只由中心已安装的代码提供。 */
+    public static void registerInvariant(ResourceLocation id, Set<ResourceLocation> channels, Invariant invariant) {
+        GlobalTransactions.registerInvariant(id, channels, invariant);
     }
 
     public static void register(ResourceLocation id, int schema, Validator validator) {
@@ -86,7 +113,7 @@ public final class GlobalData {
 
     /**
      * 一次提交 1 至 16 份已注册文档。只要一份修订号冲突，整批不写。
-     * 各通道校验依然生效。跨字段的业务约束应由同一份文档的校验器统一检查。
+     * 各通道校验依然生效。跨文档业务约束可通过 registerInvariant 在中心统一检查。
      */
     public static CompletableFuture<BatchResult> compareAndSetAll(MinecraftServer server, UUID operationId,
                                                                     Map<ResourceLocation, Update> updates) {

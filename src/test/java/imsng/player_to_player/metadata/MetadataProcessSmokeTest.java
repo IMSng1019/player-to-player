@@ -414,6 +414,14 @@ class MetadataProcessSmokeTest {
             assertEquals("CONFLICT", globalResult(winner, globalOperation(winner, UUID.randomUUID(), 1, 59)));
             assertEquals(61, globalBalance(a));
             assertEquals(61, globalBalance(b));
+            // 最新修订号正确且单份金额非负，但 62 + 已支付的 39 不守恒。
+            // 只发一份文档也必须走中心登记的联合校验，随后仍能原样重放之前的成功事务。
+            String invalid = globalResult(winner, globalOperation(winner, UUID.randomUUID(), 2, 62));
+            assertTrue(invalid.contains("InvariantViolation") && invalid.contains("testmod:conservation"), invalid);
+            assertEquals("REPLAYED", globalResult(loser, globalOperation(loser, combined, 1, 61)));
+            assertEquals(61, globalBalance(a));
+            assertEquals(61, globalBalance(b));
+            report.addProperty("modInvariantChecked", true);
             report.addProperty("modBatchChecked", true);
             report.addProperty("modLedgerBalance", 61);
 
@@ -1427,7 +1435,7 @@ class MetadataProcessSmokeTest {
                         var revision = req.get("revision").getAsLong();
                         var operation = java.util.UUID.fromString(req.get("operation").getAsString());
                         java.util.concurrent.CompletableFuture<imsng.player_to_player.api.GlobalData.Status> response;
-                        if (revision == 0) {
+                        if (revision == 0 || revision == 2) {
                             response = imsng.player_to_player.api.GlobalData.compareAndSet(server, ledger, revision,
                                     operation, java.util.Optional.of(value)).thenApply(result -> result.status());
                         } else {
@@ -1462,6 +1470,13 @@ class MetadataProcessSmokeTest {
                                 after.isPresent() && after.get().getInt("balance") >= 0);
                         imsng.player_to_player.api.GlobalData.register(payout, 2, (group, before, after) ->
                                 after.isPresent() && after.get().getInt("paid") >= 0);
+                        imsng.player_to_player.api.GlobalData.registerInvariant(
+                                new net.minecraft.resources.ResourceLocation("testmod", "conservation"),
+                                java.util.Set.of(ledger, payout), (group, before, after) -> {
+                                    var paid = after.get(payout).value();
+                                    return paid.isEmpty() || after.get(ledger).value().orElseThrow().getInt("balance")
+                                            + paid.get().getInt("paid") == 100;
+                                });
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_SERVER_TICK.register(this::loginColumn);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(this::prepareSpawnSample);
                         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {

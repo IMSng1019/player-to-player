@@ -148,7 +148,17 @@ public final class MetadataService implements AutoCloseable {
                 reply.addProperty("accepted", false);
                 reply.addProperty("message", error.getMessage());
                 reply.addProperty("result", 0);
-                reply.addProperty("code", error instanceof StaleTerm ? "metadata_stale_term" : "metadata_rejected");
+                if (error instanceof imsng.player_to_player.api.GlobalData.InvariantViolation rejected
+                        && message.type() == MessageType.METADATA_CHANGE
+                        && "global".equals(JsonUtil.getString(message.json(), "action", ""))) {
+                    // 只对中心联合检查明确拒绝的操作提供确定结果。超时、换任期等不能据此另起一笔。
+                    reply.addProperty("code", "global_invariant");
+                    reply.addProperty("rule", rejected.rule().toString());
+                    reply.addProperty("operationId", JsonUtil.getString(message.json(), "operationId", ""));
+                    publishedSnapshot.lineage().putInto(reply);
+                } else {
+                    reply.addProperty("code", error instanceof StaleTerm ? "metadata_stale_term" : "metadata_rejected");
+                }
                 connection.send(message.reply(MessageType.ERROR, reply, null));
                 LOGGER.warn("元数据请求被拒绝 {}: {}", message.type(), error.toString());
             }

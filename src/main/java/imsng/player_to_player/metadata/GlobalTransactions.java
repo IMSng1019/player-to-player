@@ -40,7 +40,29 @@ public final class GlobalTransactions {
     record BatchOutcome(BatchResult result, MetadataPatch patch) { }
     private final Map<ResourceLocation, Channel> channels = new ConcurrentHashMap<>();
 
+    private record Rule(Set<ResourceLocation> channels, GlobalData.Invariant check) { }
+    private volatile Map<ResourceLocation, Rule> rules = Map.of();
+
     GlobalTransactions() { }
+
+    public static void registerInvariant(ResourceLocation id, Set<ResourceLocation> channels,
+                                         GlobalData.Invariant check) {
+        INSTANCE.addRule(id, channels, check);
+    }
+
+    synchronized void addRule(ResourceLocation id, Set<ResourceLocation> members, GlobalData.Invariant check) {
+        Objects.requireNonNull(id);
+        checkCount(members.size());
+        var keys = Set.copyOf(members);
+        keys.forEach(this::require);
+        if (id.toString().length() > 160 || id.getNamespace().equals("minecraft")
+                || rules.size() >= MAX_KEYS || rules.containsKey(id))
+            throw new IllegalArgumentException("全局文档联合校验标识不合法、重复或超限: " + id);
+        // 只在注册时复制，在提交路径上无需获取注册锁，规则顺序也不受模组初始化顺序影响。
+        var next = new java.util.TreeMap<>(rules);
+        next.put(id, new Rule(keys, Objects.requireNonNull(check)));
+        rules = java.util.Collections.unmodifiableMap(next);
+    }
 
     public static void registerChannel(ResourceLocation id, int schema, GlobalData.Validator validator) {
         INSTANCE.register(id, schema, validator);
@@ -143,6 +165,7 @@ public final class GlobalTransactions {
                 if (!require(id).validator().allow(group, current.get(id), entry.getValue().value()))
                     throw new IllegalArgumentException("中心模组拒绝本次全局数据变更");
             }
+            validateInvariants(group, data, current, desired);
             long bytes = set.sizeInBytes();
             int count = set.size();
             for (String field : data.getAllKeys()) {
@@ -153,6 +176,28 @@ public final class GlobalTransactions {
             if (bytes > MAX_TOTAL || count > MAX_KEYS) throw new IllegalStateException("本世界的全局文档总量过大");
             var committed = store.commit(base.worldId(), base.version(), base.term(), receipt, set, Set.of());
             return new BatchOutcome(new BatchResult(Status.COMMITTED, desired), committed);
+        }
+    }
+
+    /**
+     * 持有同一个世界日志写锁，不能用上一刻的客户端镜像补齐关联文档。一次请求只写 A 时，
+     * 仍检查本次 A 和中心当前 B 的组合。未触及键只参与检查，不递增修订号、不进入回执。
+     */
+    private void validateInvariants(UUID writer, CompoundTag data, Map<ResourceLocation, Snapshot> current,
+                                    Map<ResourceLocation, Snapshot> desired) {
+        for (var entry : rules.entrySet()) {
+            var rule = entry.getValue();
+            if (java.util.Collections.disjoint(rule.channels(), desired.keySet())) continue;
+            var before = new HashMap<ResourceLocation, Snapshot>();
+            var after = new HashMap<ResourceLocation, Snapshot>();
+            for (var key : rule.channels()) {
+                var prior = current.get(key);
+                if (prior == null) prior = read(data, key);
+                before.put(key, prior);
+                after.put(key, desired.getOrDefault(key, prior));
+            }
+            if (!rule.check().allow(writer, Map.copyOf(before), Map.copyOf(after)))
+                throw new GlobalData.InvariantViolation(entry.getKey());
         }
     }
 
@@ -260,9 +305,16 @@ public final class GlobalTransactions {
             var message = ControlMessage.of(MessageType.METADATA_CHANGE, json, MetadataWire.encode(body));
             var connection = GroupRuntime.conn();
             return connection.request(message).thenApplyAsync(reply -> {
-                if (reply.type() != MessageType.METADATA_CHANGE || GroupRuntime.conn() != connection
-                        || !GroupRuntime.isManagedServer(server) || !current.lineage().matches(reply.json())
-                        || !operation.toString().equals(JsonUtil.getString(reply.json(), "operationId", ""))
+                boolean currentReceipt = GroupRuntime.conn() == connection && GroupRuntime.isManagedServer(server)
+                        && current.lineage().matches(reply.json())
+                        && operation.toString().equals(JsonUtil.getString(reply.json(), "operationId", ""));
+                if (currentReceipt && reply.type() == MessageType.ERROR
+                        && "global_invariant".equals(JsonUtil.getString(reply.json(), "code", ""))) {
+                    String rule = JsonUtil.getString(reply.json(), "rule", "");
+                    var id = rule.length() <= 160 ? ResourceLocation.tryParse(rule) : null;
+                    if (id != null && id.toString().equals(rule)) throw new GlobalData.InvariantViolation(id);
+                }
+                if (!currentReceipt || reply.type() != MessageType.METADATA_CHANGE
                         || (single == null) != JsonUtil.getBoolean(reply.json(), "batch", false)
                         || (single != null && !single.toString().equals(JsonUtil.getString(reply.json(), "channel", ""))))
                     throw new IllegalStateException("全局变更未获本次会话的有效确认");
