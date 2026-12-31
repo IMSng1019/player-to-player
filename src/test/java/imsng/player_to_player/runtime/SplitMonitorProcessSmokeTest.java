@@ -23,6 +23,7 @@ import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -42,7 +43,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
     private enum Scene {
-        NORMAL, SINGLE_GROUP, MACHINE_LINK, MACHINE_NETWORK, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
+        NORMAL, SINGLE_GROUP, MACHINE_LINK, MACHINE_NETWORK, MACHINE_SOURCES, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
         MATERIAL_CONTROL, MATERIAL_SOURCE, MATERIAL_TARGET, MATERIAL_COLD, END_HOT, END_COLD, END_REOPEN;
 
         boolean redstone() {
@@ -51,7 +52,7 @@ class SplitMonitorProcessSmokeTest {
         }
 
         boolean observesMachines() {
-            return this == MACHINE_LINK || this == MACHINE_NETWORK;
+            return this == MACHINE_LINK || this == MACHINE_NETWORK || this == MACHINE_SOURCES;
         }
 
         boolean endMachine() {
@@ -89,6 +90,11 @@ class SplitMonitorProcessSmokeTest {
     @Test
     void singleGroupKeepsDistantPlayersTogetherInARealWorker() throws Exception {
         runProbe(false, false, new Scenario(2, 2, 0, 0, 400, 0, false, 45, false, Scene.SINGLE_GROUP));
+    }
+
+    @Test
+    void scheduledBlocksFluidsAndRidingDevicesKeepTheirRemoteColumnsTogether() throws Exception {
+        runProbe(true, false, new Scenario(2, 2, 0, 0, 400, 0, false, 100, false, Scene.MACHINE_SOURCES));
     }
 
     @Test
@@ -195,6 +201,7 @@ class SplitMonitorProcessSmokeTest {
             net.minecraft.nbt.NbtIo.writeCompressed(bad, bytes);
             chunkData.put(invalid, bytes.toByteArray());
         }
+        var machineTargets = java.util.concurrent.ConcurrentHashMap.<ChunkKey>newKeySet();
         var linked = new CompletableFuture<Long>();
         var cleared = new CompletableFuture<Long>();
         var collisions = new java.util.concurrent.CopyOnWriteArrayList<String>();
@@ -339,7 +346,16 @@ class SplitMonitorProcessSmokeTest {
                         var links = imsng.player_to_player.registry.SimulationLinks.decode(message.json());
                         var edge = new imsng.player_to_player.registry.SimulationLinks.Edge(
                                 new ChunkKey("minecraft:overworld", 0, 0), new ChunkKey("minecraft:overworld", 400, 0));
-                        if (scenario.scene() == Scene.MACHINE_NETWORK) {
+                        if (scenario.scene() == Scene.MACHINE_SOURCES) {
+                            var targets = links.edges().stream().filter(item -> item.source().equals(edge.source()))
+                                    .map(imsng.player_to_player.registry.SimulationLinks.Edge::target).toList();
+                            machineTargets.addAll(targets);
+                            if (targets.containsAll(List.of(edge.target(),
+                                    new ChunkKey("minecraft:overworld", 401, 0),
+                                    new ChunkKey("minecraft:overworld", 400, 1),
+                                    new ChunkKey("minecraft:overworld", 400, -1)))) linked.complete(System.nanoTime());
+                            else if (linked.isDone() && links.edges().isEmpty()) cleared.complete(System.nanoTime());
+                        } else if (scenario.scene() == Scene.MACHINE_NETWORK) {
                             // 区块相隔 400 列，休眠容器没有访问对方。只有声明的网络端点能将它们相连。
                             var ends = links.networks();
                             if (ends.size() == 2 && links.edges().isEmpty() && !links.saturated()) {
@@ -472,7 +488,12 @@ class SplitMonitorProcessSmokeTest {
             }
             if (scenario.scene().observesMachines()) {
                 // 设备在线时两人应继续演算，不能靠卡住主线程、改成单组或短暂停留来通过。
-                long first = linked.get(75, TimeUnit.SECONDS);
+                long first;
+                try {
+                    first = linked.get(75, TimeUnit.SECONDS);
+                } catch (java.util.concurrent.TimeoutException failure) {
+                    throw new AssertionError("未观测到完整设备依赖，已收到 " + machineTargets, failure);
+                }
                 while (System.nanoTime() - first < TimeUnit.SECONDS.toNanos(16)) {
                     assertFalse(prepared.isDone(), "实际互访期间不能发出分离准备");
                     assertTrue(WorkerProcess.isRunning());
@@ -486,6 +507,10 @@ class SplitMonitorProcessSmokeTest {
                 assertEquals(2, rows.size());
                 assertEquals(400, Math.abs(rows.get(0).getAsJsonObject().get("chunkX").getAsInt()
                         - rows.get(1).getAsJsonObject().get("chunkX").getAsInt()));
+                if (scenario.scene() == Scene.MACHINE_SOURCES) {
+                    assertFalse(machineTargets.contains(new ChunkKey("minecraft:overworld", 2, 0)),
+                            "原版生物检查栖息地不能长期牵住两个区域");
+                }
                 assertFalse(cleared.isDone());
                 long stop = System.nanoTime();
                 Files.writeString(WorkerProcess.currentDirectory().resolve("unlink-machine"), "remove");
@@ -857,6 +882,7 @@ class SplitMonitorProcessSmokeTest {
                     /* INVENTORY_PROBE */
                     /* MINECART_PROBE */
                     /* COMBAT_PROBE */
+                    /* MACHINE_SOURCES */
                     private static final boolean REAL_CHUNKS = %s, MOVE_HOST = %s;
                     private static final int INITIAL_X = %d, INITIAL_Z = %d, DESTINATION_X = %d, DESTINATION_Z = %d;
                     private static final int CLIENT_VIEW = %d;
@@ -1079,6 +1105,11 @@ class SplitMonitorProcessSmokeTest {
                                 if (SCENE.equals("RESPAWN")) { verifyRespawn(server); return; }
                                 if (!REAL_CHUNKS) verifyDirection();
                                 var working = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir();
+                                if (SCENE.equals("MACHINE_SOURCES") && moved && !deviceRemoved
+                                        && java.nio.file.Files.exists(working.resolve("unlink-machine"))) {
+                                    removeScheduledDevices(server.overworld());
+                                    deviceRemoved = true;
+                                }
                                 if (SCENE.equals("MACHINE_NETWORK") && moved && !deviceRemoved) {
                                     var level = server.overworld();
                                     if (!networkInstalled && level.getChunkSource().getChunkNow(DESTINATION_X, 0) != null) {
@@ -1211,6 +1242,7 @@ class SplitMonitorProcessSmokeTest {
                                             throw new IllegalStateException("工作站票据未被成功占用");
                                         verifyTransfer(server.overworld());
                                     }
+                                    if (SCENE.equals("MACHINE_SOURCES")) installScheduledDevices(server.overworld());
                                     if (SCENE.equals("MACHINE_LINK"))
                                         server.overworld().setBlockAndUpdate(new net.minecraft.core.BlockPos(2, 112, 2),
                                                 net.minecraft.world.level.block.Blocks.BEACON.defaultBlockState());
@@ -1558,7 +1590,8 @@ class SplitMonitorProcessSmokeTest {
                         .replace("/* DIRECTION_PROBE */", DirectionProbe.SOURCE)
                         .replace("/* RESPAWN_PROBE */", RespawnProbe.SOURCE)
                         .replace("/* INVENTORY_PROBE */", InventoryProbe.SOURCE)
-                        .replace("/* COMBAT_PROBE */", CombatProbe.SOURCE)
+                        .replace("/* MACHINE_SOURCES */", MachineSourcesFixture.SOURCE)
+                .replace("/* COMBAT_PROBE */", CombatProbe.SOURCE)
                         .replace("/* MINECART_PROBE */", MinecartBoundaryProbe.SOURCE), StandardCharsets.UTF_8);
         RuntimeLaunchCommand.DevelopmentSpec development = JsonUtil.readFile(
                 Path.of(System.getProperty("p2p.worker.developmentSpec")), RuntimeLaunchCommand.DevelopmentSpec.class);
@@ -1566,27 +1599,34 @@ class SplitMonitorProcessSmokeTest {
         Files.createDirectories(classes);
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "17", "-encoding", "UTF-8",
                 "-classpath", development.classpath(), "-d", classes.toString(), source.toString()));
+        List<String> deviceMixins = switch (scenario.scene()) {
+            case MACHINE_LINK -> List.of("RemoteMachineProbe");
+            case MACHINE_SOURCES -> List.of("ScheduledDeviceProbe", "FluidDeviceProbe", "MobileDeviceProbe", "BeeLookupProbe");
+            default -> List.of();
+        };
         try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jar))) {
             output.putNextEntry(new JarEntry("fabric.mod.json"));
             output.write("""
                     {"schemaVersion":1,"id":"p2p_split_probe","version":"1.0.0","environment":"server",
                      "entrypoints":{"main":["splitfixture.SplitProbe"]},"depends":{"fabricloader":">=0.15.0"}%s}
-                    """.formatted(scenario.scene() == Scene.MACHINE_LINK
+                    """.formatted(!deviceMixins.isEmpty()
                     ? ",\"mixins\":[\"test-device.mixins.json\"]" : "").getBytes(StandardCharsets.UTF_8));
             output.closeEntry();
-            if (scenario.scene() == Scene.MACHINE_LINK) {
+            if (!deviceMixins.isEmpty()) {
                 output.putNextEntry(new JarEntry("test-device.mixins.json"));
                 output.write("""
                         {"required":true,"package":"imsng.player_to_player.runtime.probe","compatibilityLevel":"JAVA_17",
-                         "mixins":["RemoteMachineProbe"],"injectors":{"defaultRequire":1}}
-                        """.getBytes(StandardCharsets.UTF_8));
+                         "mixins":%s,"injectors":{"defaultRequire":1}}
+                        """.formatted(JsonUtil.GSON.toJson(deviceMixins)).getBytes(StandardCharsets.UTF_8));
                 output.closeEntry();
-                String path = "imsng/player_to_player/runtime/probe/RemoteMachineProbe.class";
-                output.putNextEntry(new JarEntry(path));
-                try (var probe = SplitMonitorProcessSmokeTest.class.getResourceAsStream("/" + path)) {
-                    java.util.Objects.requireNonNull(probe).transferTo(output);
+                for (String mixin : deviceMixins) {
+                    String path = "imsng/player_to_player/runtime/probe/" + mixin + ".class";
+                    output.putNextEntry(new JarEntry(path));
+                    try (var probe = SplitMonitorProcessSmokeTest.class.getResourceAsStream("/" + path)) {
+                        java.util.Objects.requireNonNull(probe).transferTo(output);
+                    }
+                    output.closeEntry();
                 }
-                output.closeEntry();
             }
             output.putNextEntry(new JarEntry("splitfixture/SplitProbe.class"));
             output.write(Files.readAllBytes(classes.resolve("splitfixture/SplitProbe.class")));

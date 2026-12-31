@@ -10,8 +10,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 
+import java.util.function.Supplier;
+
 /**
- * 只追踪受管计算服主线程正在执行的方块实体。一次 tick 结束后立即撤销来源，
+ * 只追踪受管计算服主线程正在执行的设备、方块、流体和非玩家实体。回调结束后立即撤销来源，
  * 异步渲染、区块生成、玩家交互及其它服务器的读取都不能误算为这台机器的依赖。
  */
 public final class MachineAccess {
@@ -19,23 +21,33 @@ public final class MachineAccess {
     private ServerLevel level;
     private int x;
     private int z;
+    private boolean sampleLookups;
 
     private MachineAccess() { }
 
-    /** 同一线程复用上下文。某些模组会嵌套调用 ticker，异常退出也必须恢复外层来源。 */
-    public static void ticking(ServerLevel source, BlockPos pos, Runnable tick) {
+    /** 在构造回调之前检查，普通专用服、单组世界及异步线程不分配观察对象。 */
+    public static boolean observing(ServerLevel level) {
+        return WorkerBootstrap.simulationLinksEnabled() && GroupRuntime.isManagedLevel(level)
+                && level.getServer().isSameThread();
+    }
+
+    /** 同一线程复用上下文。某些模组会嵌套调用 ticker 或方块事件，异常退出也必须恢复外层来源。 */
+    public static <T> T during(ServerLevel source, BlockPos pos, boolean sample, Supplier<T> operation) {
         MachineAccess state = CURRENT.get();
         ServerLevel previous = state.level;
         int previousX = state.x, previousZ = state.z;
+        boolean previousSample = state.sampleLookups;
+        state.sampleLookups = sample;
         state.level = source;
         state.x = pos.getX() >> 4;
         state.z = pos.getZ() >> 4;
         try {
-            tick.run();
+            return operation.get();
         } finally {
             state.level = previous;
             state.x = previousX;
             state.z = previousZ;
+            state.sampleLookups = previousSample;
         }
     }
 
@@ -45,7 +57,7 @@ public final class MachineAccess {
         MachineAccess state = CURRENT.get();
         ServerLevel source = state.level;
         // 同列和紧邻机器已受区块独占、四邻缓冲和完整加载岛约束。跳过漏斗等常见短距离查询。
-        if (source == null || source == destination && Math.abs((long) x - state.x) <= 1
+        if (source == null || !direct && !state.sampleLookups || source == destination && Math.abs((long) x - state.x) <= 1
                 && Math.abs((long) z - state.z) <= 1) return;
         if (source.getServer() != destination.getServer() || !GroupRuntime.isManagedLevel(source)) return;
         ChunkClaimClient claims = GroupRuntime.claims();

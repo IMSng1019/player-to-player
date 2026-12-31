@@ -70,6 +70,7 @@
 		"MetadataStartupMixin",
 		"MetadataStorageMixin",
 		"MachineTickerMixin",
+		"MachineSourceMixin",
 		"MachineTargetMixin",
 		"MachineLookupMixin"
 	],
