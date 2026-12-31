@@ -35,6 +35,8 @@ public final class Protocol {
 
     /** HELLO 的独立指令能力等级。1 支持集中路由，2 还能在换组后接收本次传送的单人回执。 */
     public static final int COMMAND_ROUTING = 2;
+    /** 只在本次 HELLO/ACK 双方明确协商时发送 SIMULATION_LINKS，旧会话继续只用地理冲突。 */
+    public static final int SIMULATION_LINKS_VERSION = 1;
 
     /** 单帧最大长度（16 MB）：超限视为恶意/损坏连接，立即断开。环境文件按块传输不会超过它。 */
     public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;

@@ -9,7 +9,6 @@ import imsng.player_to_player.metadata.*;
 import imsng.player_to_player.netproto.*;
 import imsng.player_to_player.registry.ChunkKey;
 import imsng.player_to_player.mixin.ServerConnectionListenerAccess;
-import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
 import net.fabricmc.loader.api.FabricLoader;
@@ -29,6 +28,8 @@ import java.util.concurrent.*;
  */
 public final class WorkerBootstrap {
     private static volatile boolean worker;
+    private static volatile boolean simulationLinks;
+    public static boolean simulationLinksEnabled() { return simulationLinks; }
     private static volatile TickFrame.Mirror shadow;
     private static final ReplicaCache.Usage SHADOW_USE = new ReplicaCache.Usage();
     private static WorkerRpc rpc;
@@ -88,6 +89,7 @@ public final class WorkerBootstrap {
             context.config().prestageMergeCheckpoints = JsonUtil.getBoolean(spec, "prestageMergeCheckpoints", false);
             context.config().durableTickCommits = JsonUtil.getBoolean(spec, "durableTickCommits", false);
             context.config().singleComputeGroup = JsonUtil.getBoolean(spec, "singleComputeGroup", false);
+            simulationLinks = !context.config().singleComputeGroup && JsonUtil.getBoolean(spec, "simulationLinks", false);
             if (!context.config().durableTickCommits || !context.config().automaticPrimaryRecovery) shadow = null;
             if (shadow != null) {
                 org.slf4j.LoggerFactory.getLogger("player_to_player/worker").info(
@@ -409,7 +411,7 @@ public final class WorkerBootstrap {
                         throw new IllegalStateException("计算世界已停止接收合并请求");
                     UUID target = UUID.fromString(message.json().get("groupId").getAsString());
                     JsonObject result = new JsonObject();
-                    result.add("contacts", MergeContact.encode(claims.blockedBy(target, MergeContact.MAX_CONTACTS)));
+                    result.add("contacts", claims.mergeContacts(target));
                     return CompletableFuture.completedFuture(ControlMessage.of(MessageType.WORKER_EVENT, result));
                 }
                 case "wake" -> { if (GroupRuntime.claims() != null) GroupRuntime.claims().wakeBlockedClaims(UUID.fromString(message.json().get("groupId").getAsString())); }

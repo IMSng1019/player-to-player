@@ -68,7 +68,10 @@
 	],
 	"server": [
 		"MetadataStartupMixin",
-		"MetadataStorageMixin"
+		"MetadataStorageMixin",
+		"MachineTickerMixin",
+		"MachineTargetMixin",
+		"MachineLookupMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

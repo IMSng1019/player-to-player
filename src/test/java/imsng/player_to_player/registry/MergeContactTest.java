@@ -58,6 +58,18 @@ class MergeContactTest {
     }
 
     @Test
+    void plainClaimConflictCannotBeRelabelledAsADependency() {
+        assertTrue(registry.tryClaim(key, b).granted());
+        assertTrue(registry.tryClaim(key, a).mergeable());
+        var json = direct.toJson();
+        json.addProperty("dependencyFrom", "minecraft:the_nether;12;-50");
+        assertNull(registry.currentContact(a, b, List.of(MergeContact.fromRequest(json))),
+                "普通拒绝记录不能给没有源区块的依赖复核背书");
+        json.addProperty("dependencyFrom", "overworld;1;2");
+        assertThrows(IllegalArgumentException.class, () -> MergeContact.fromRequest(json));
+    }
+
+    @Test
     void contactRequiresCorrectNeighborAndDimension() {
         ChunkKey east = key.neighbors4().get(0);
         ChunkKey west = key.neighbors4().get(1);

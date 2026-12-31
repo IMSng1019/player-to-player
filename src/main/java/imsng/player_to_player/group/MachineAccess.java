@@ -1,0 +1,83 @@
+package imsng.player_to_player.group;
+
+import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.runtime.WorkerBootstrap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
+
+/**
+ * 只追踪受管计算服主线程正在执行的方块实体。一次 tick 结束后立即撤销来源，
+ * 异步渲染、区块生成、玩家交互及其它服务器的读取都不能误算为这台机器的依赖。
+ */
+public final class MachineAccess {
+    private static final ThreadLocal<MachineAccess> CURRENT = ThreadLocal.withInitial(MachineAccess::new);
+    private ServerLevel level;
+    private int x;
+    private int z;
+
+    private MachineAccess() { }
+
+    /** 同一线程复用上下文。某些模组会嵌套调用 ticker，异常退出也必须恢复外层来源。 */
+    public static void ticking(ServerLevel source, BlockPos pos, Runnable tick) {
+        MachineAccess state = CURRENT.get();
+        ServerLevel previous = state.level;
+        int previousX = state.x, previousZ = state.z;
+        state.level = source;
+        state.x = pos.getX() >> 4;
+        state.z = pos.getZ() >> 4;
+        try {
+            tick.run();
+        } finally {
+            state.level = previous;
+            state.x = previousX;
+            state.z = previousZ;
+        }
+    }
+
+    /** 高频读路径只查坐标。绝不在探针里再次 getChunk、等待网络或改变原版方法返回值。 */
+    public static void accessed(ServerLevel destination, int x, int z, boolean direct) {
+        if (!WorkerBootstrap.simulationLinksEnabled() || destination == null || !destination.getServer().isSameThread()) return;
+        MachineAccess state = CURRENT.get();
+        ServerLevel source = state.level;
+        // 同列和紧邻机器已受区块独占、四邻缓冲和完整加载岛约束。跳过漏斗等常见短距离查询。
+        if (source == null || source == destination && Math.abs((long) x - state.x) <= 1
+                && Math.abs((long) z - state.z) <= 1) return;
+        if (source.getServer() != destination.getServer() || !GroupRuntime.isManagedLevel(source)) return;
+        ChunkClaimClient claims = GroupRuntime.claims();
+        if (claims == null || GroupRuntime.writerRetired() || GroupRuntime.isExitDraining()) return;
+        var from = key(source, state.x, state.z);
+        var to = key(destination, x, z);
+        if (direct) claims.machines.observe(from, to);
+        else claims.machines.sample(from, to);
+    }
+
+    /** 显式依赖也可用于非方块实体的网络调度器。返回 true 仅在两个实际加载的端点都可用时。 */
+    public static boolean ready(ServerLevel from, BlockPos origin, ServerLevel to, BlockPos destination) {
+        if (from.getServer() != to.getServer() || !from.getServer().isSameThread())
+            throw new IllegalStateException("计算依赖只能在同一台服务端的主线程检查");
+        var a = new ChunkPos(origin);
+        var b = new ChunkPos(destination);
+        if (loaded(from, a) == null) return false;
+        if (WorkerBootstrap.simulationLinksEnabled())
+            GroupRuntime.claims().machines.observe(key(from, a.x, a.z), key(to, b.x, b.z));
+        return loaded(to, b) != null;
+    }
+
+    /** 文档和设备访问的列必须已经授权、可演算、未进入释放。此处只读 FULL 缓存，不产生新票。 */
+    public static LevelChunk loaded(ServerLevel level, ChunkPos pos) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("区块文档只能在计算服主线程访问");
+        if (!GroupRuntime.isManagedLevel(level) || !GroupRuntime.canSimulate() || GroupRuntime.writerRetired()
+                || GroupRuntime.isExitDraining() || SplitMonitor.draining()) return null;
+        var claims = GroupRuntime.claims();
+        var unloads = GroupRuntime.preUnloads();
+        var key = key(level, pos.x, pos.z);
+        if (claims == null || unloads == null || !claims.isClaimed(key) || unloads.isReleasing(key)) return null;
+        return level.getChunkSource().getChunkNow(pos.x, pos.z);
+    }
+
+    private static ChunkKey key(ServerLevel level, int x, int z) {
+        return new ChunkKey(level.dimension().location().toString(), x, z);
+    }
+}

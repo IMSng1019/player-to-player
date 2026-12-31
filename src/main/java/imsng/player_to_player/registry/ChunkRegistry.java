@@ -156,7 +156,10 @@ public final class ChunkRegistry {
     private volatile Consumer<UUID> ownershipChangeListener;
 
     /** 分离期间仅预约空间，不改写现有 owner；源仍可完成最终写回与正常释放。 */
-    private record SplitReservation(UUID source, List<SplitRegion> regions) { }
+    private record SplitReservation(UUID source, List<SplitRegion> regions, boolean reloadSource) { }
+    private final DependencyEvidence dependencies = new DependencyEvidence();
+    /** 准备期间发现新依赖即撤销本次分离资格。随后的卸载和报告消失不能使旧事务重新有效。 */
+    private final Set<UUID> invalidSplits = new HashSet<>();
     private final Map<UUID, SplitReservation> splitReservations = new HashMap<>();
 
     public ChunkRegistry(RegistryStore store, RegionFileProbe probe) {
@@ -247,6 +250,10 @@ public final class ChunkRegistry {
     }
 
     public boolean reserveSplit(UUID splitId, UUID source, List<SplitRegion> regions) {
+        return reserveSplit(splitId, source, regions, false);
+    }
+
+    public boolean reserveSplit(UUID splitId, UUID source, List<SplitRegion> regions, boolean reloadSource) {
         if (splitId == null || source == null || regions == null
                 || regions.isEmpty() || regions.size() > 64) return false;
         List<SplitRegion> immutable = List.copyOf(regions);
@@ -254,7 +261,8 @@ public final class ChunkRegistry {
             if (exitFrozenGroups.contains(source) || requestIdleStopLocked()) return false;
             SplitReservation previous = splitReservations.get(splitId);
             if (previous != null) {
-                return previous.source().equals(source) && previous.regions().equals(immutable);
+                return previous.source().equals(source) && previous.regions().equals(immutable)
+                        && previous.reloadSource() == reloadSource && !invalidSplits.contains(splitId);
             }
             for (SplitReservation other : splitReservations.values()) {
                 if (other.source().equals(source) || immutable.stream().anyMatch(region ->
@@ -270,7 +278,8 @@ public final class ChunkRegistry {
                     return false;
                 }
             }
-            splitReservations.put(splitId, new SplitReservation(source, immutable));
+            if (dependencies.preventsSplit(source, immutable, reloadSource, claims, System.nanoTime())) return false;
+            splitReservations.put(splitId, new SplitReservation(source, immutable, reloadSource));
             return true;
         }
     }
@@ -283,10 +292,13 @@ public final class ChunkRegistry {
         synchronized (claimLock) {
             SplitReservation reservation = splitReservations.get(splitId);
             if (reservation == null || !reservation.source().equals(source)) return false;
+            if (invalidSplits.contains(splitId) || dependencies.preventsSplit(source, reservation.regions(),
+                    reservation.reloadSource(), claims, System.nanoTime())) return false;
             if (claims.keySet().stream().anyMatch(key -> reservation.regions().stream()
                     .anyMatch(region -> region.protects(key)))) return false;
             commitGroups.run();
             splitReservations.remove(splitId);
+            invalidSplits.remove(splitId);
         }
         notifyOwnershipChanged(source);
         return true;
@@ -297,6 +309,7 @@ public final class ChunkRegistry {
             SplitReservation reservation = splitReservations.get(splitId);
             if (reservation == null || !reservation.source().equals(source)) return false;
             splitReservations.remove(splitId);
+            invalidSplits.remove(splitId);
         }
         notifyOwnershipChanged(source);
         return true;
@@ -560,6 +573,7 @@ public final class ChunkRegistry {
             if (exitFrozenGroups.contains(groupId)) {
                 return 0;
             }
+            dependencies.discard(groupId);
             boolean hasClaims = claims.values().stream()
                     .anyMatch(info -> groupId.equals(info.groupId()));
             boolean hasReceipts = releaseReceipts.values().stream()
@@ -623,6 +637,7 @@ public final class ChunkRegistry {
                 // 空释放不能覆盖上一次的区块与成员清单，也不能追加会在重放时覆盖它的 WAL。
                 released = owned.isEmpty() && disconnectRecoveries.containsKey(groupId)
                         ? 0 : disconnectLocked(groupId, owned, groupMembers);
+                dependencies.discard(groupId);
                 if (groups != null) groups.removeClient(groupId);
                 exitFrozenGroups.remove(groupId);
             }
@@ -654,6 +669,7 @@ public final class ChunkRegistry {
                     markDirtyLocked();
                 });
                 if (!committed) return false;
+                dependencies.discard(source);
                 exitFrozenGroups.remove(source);
             }
         }
@@ -910,6 +926,7 @@ public final class ChunkRegistry {
                     markDirtyLocked();
                 }
                 exitFrozenGroups.remove(groupId);
+                dependencies.discard(groupId);
                 released = removed.size();
             }
         }
@@ -990,6 +1007,7 @@ public final class ChunkRegistry {
             mergeDecisions.put(decision.mergeId(), decision);
         }
         claims = updated;
+        dependencies.discard(from);
         markDirtyLocked();
     }
 
@@ -1006,6 +1024,21 @@ public final class ChunkRegistry {
         }
     }
 
+    /** 与分离预约、区块释放共用一把写锁。网络线程只做有界内存核对，不写 WAL 或读地形。 */
+    Map<UUID, MergeContact> observeDependencies(UUID source, SimulationLinks report, BooleanSupplier authority) {
+        synchronized (claimLock) {
+            if (exitFrozenGroups.contains(source) || idleState != IdleState.INACTIVE)
+                throw new IllegalStateException("当前组不能上报计算依赖");
+            long now = System.nanoTime();
+            var result = dependencies.update(source, report, authority, claims, now);
+            splitReservations.forEach((id, split) -> {
+                if (source.equals(split.source()) && dependencies.preventsSplit(source, split.regions(),
+                        split.reloadSource(), claims, now)) invalidSplits.add(id);
+            });
+            return result;
+        }
+    }
+
     public MergeContact currentContact(UUID requester, UUID target, List<MergeContact> candidates) {
         synchronized (claimLock) {
             if (requester.equals(target) || idleState != IdleState.INACTIVE
@@ -1013,6 +1046,12 @@ public final class ChunkRegistry {
             long now = System.nanoTime();
             for (MergeContact candidate : candidates) {
                 ChunkKey key = candidate.requested();
+                if (candidate.dependencyFrom() != null) {
+                    if (dependencies.verifies(requester, target, candidate, claims, now)
+                            && splitReservations.values().stream().noneMatch(r -> r.source().equals(requester)
+                            || r.source().equals(target))) return candidate;
+                    continue;
+                }
                 Denial denial = deniedClaims.get(new Demand(requester, key));
                 if (denial == null || now - denial.nanos() >= DENIAL_TTL_NANOS
                         || !target.equals(denial.owner().groupId())

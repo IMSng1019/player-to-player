@@ -1,10 +1,12 @@
 package imsng.player_to_player.group;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.MergeContact;
 import imsng.player_to_player.util.DiagnosticThrottle;
 import imsng.player_to_player.util.JsonUtil;
 import imsng.player_to_player.util.ThreadPools;
@@ -86,6 +88,8 @@ public final class ChunkClaimClient {
 
     /** 仅服务器线程采样。本组实例被替换时，下一组从空轨迹开始。 */
     final MovementForecast movement = new MovementForecast();
+    /** 与本次认领会话同寿命，按坐标卸载和整组退休时一起撤销。 */
+    final MachineLinks machines;
 
     /** 只读诊断，并用于批量唤醒时挑出首个可优先发送的真实请求。 */
     public boolean isApproaching(ChunkKey key) {
@@ -367,6 +371,7 @@ public final class ChunkClaimClient {
                      Consumer<Runnable> retryScheduler) {
         this.conn = conn;
         this.groupId = groupId;
+        this.machines = new MachineLinks(groupId, this::isClaimed, conn::request, MergeTriggers::trigger);
         this.retrySeconds = Math.max(1, retrySeconds);
         this.retryScheduler = Objects.requireNonNull(retryScheduler, "retryScheduler");
     }
@@ -633,6 +638,17 @@ public final class ChunkClaimClient {
         return Map.copyOf(active);
     }
 
+    /** 优先复核原版真实等待的加载；剩余名额才用于和该组之间仍有活动的计算依赖。 */
+    public JsonArray mergeContacts(UUID target) {
+        var result = MergeContact.encode(blockedBy(target, MergeContact.MAX_CONTACTS));
+        if (shutdown || exitPreparing || exitFrozen) return new JsonArray();
+        for (var contact : machines.contacts(target)) {
+            if (result.size() == MergeContact.MAX_CONTACTS) break;
+            result.add(contact.toJson());
+        }
+        return result;
+    }
+
     /** 只在 lifecycleLock 内调用，不能让落点重试与合并前复核采用不同的准入条件。 */
     private boolean waitingForMerge(ChunkKey key, ClaimOperation op) {
         return op != null && op.blockingGroup != null && op.mergeBlocker != null
@@ -869,6 +885,7 @@ public final class ChunkClaimClient {
         ReleaseOperation release;
         synchronized (lifecycleLock) {
             claimed.remove(key);
+            machines.forget(key);
             forgetInherited(key);
             PresyncStore.take(key);
             retiringLoads.remove(key);
@@ -903,6 +920,7 @@ public final class ChunkClaimClient {
             fetches = new ArrayList<>(pendingFetches.keySet());
             pendingFetches.clear();
             claimed.clear();
+            machines.close();
             inherited.clear();
             uncheckedInherited.clear();
             idleInherited.clear();
@@ -1413,6 +1431,7 @@ public final class ChunkClaimClient {
                 // 先在同一临界区摘除 claim 与基线，再完成 future；任何后续上传都会看到
                 // “已释放”并被过滤，迟到的 markServerDataKnown 也只能 replace 现有项。
                 claimed.remove(key);
+                machines.forget(key);
                 forgetInherited(key);
                 PresyncStore.take(key);
                 retiringLoads.remove(key);
@@ -1580,6 +1599,7 @@ public final class ChunkClaimClient {
             releases.clear();
             clearReleaseQueues();
             claimed.clear();
+            machines.close();
             inherited.clear();
             uncheckedInherited.clear();
             idleInherited.clear();

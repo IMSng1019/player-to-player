@@ -196,9 +196,10 @@ public final class RoleAssignHandler implements MessageHandler {
         // 此处已经持有准入事务的组表锁。单组模式必须先看组表，首个主端可能尚未申请任何区块。
         // 冷启动、半开连接、退出交接都占用名额，绝不能把“暂时无法接待”解释为空世界。
         UUID memberOf = groups.groupOf(peer);
+        boolean singleGroup = EnvironmentPreflightServer.singleComputeGroup(config);
         boolean repeatSecondary = memberOf != null && !peer.equals(memberOf);
         UUID owningGroup;
-        if (config.singleComputeGroup) {
+        if (singleGroup) {
             var primaries = groups.primariesSnapshot();
             if (primaries.size() > 1) {
                 conn.send(error(msg, "assign_failed", "单组模式下检测到多个主端，停止新增成员"));
@@ -214,7 +215,7 @@ public final class RoleAssignHandler implements MessageHandler {
         // 组表仍确认是现任主端时，只重发当前分配。重建同名组会摘掉所有副端，令在途申请
         // 的组授权失效；改投其他主端还会留下无人负责的旧占用。换主必须走正式交接。
         var current = players.get(peer);
-        if ((config.singleComputeGroup || current != null && peer.equals(current.groupId()))
+        if ((singleGroup || current != null && peer.equals(current.groupId()))
                 && peer.equals(groups.primaryOf(peer))) {
             if (registry.isExitFrozen(peer) || groupExiting.test(peer)) {
                 conn.send(error(msg, "group_exiting", "当前组正在退出，请等待交接完成"));
@@ -224,7 +225,7 @@ public final class RoleAssignHandler implements MessageHandler {
             sendPrimaryRole(conn, msg, peer, target, out);
             return;
         }
-        if (!config.singleComputeGroup && owningGroup == null && nearLaunch(peer, target)) {
+        if (!singleGroup && owningGroup == null && nearLaunch(peer, target)) {
             conn.send(error(msg, "primary_starting", "附近计算组正在首次加载，稍后重新核对落点"));
             return;
         }
@@ -241,11 +242,11 @@ public final class RoleAssignHandler implements MessageHandler {
                 conn.send(error(msg, "primary_unresponsive", "目标主客户端暂未响应，正在核实连接"));
                 return;
             }
-            if (config.singleComputeGroup && !groups.worldReady(primary, host)) {
+            if (singleGroup && !groups.worldReady(primary, host)) {
                 conn.send(error(msg, "primary_starting", "正在等待本任主客户端开放游戏连接"));
                 return;
             }
-            if (repeatSecondary || config.singleComputeGroup || !joinerIsStronger(peer, primary)) {
+            if (repeatSecondary || singleGroup || !joinerIsStronger(peer, primary)) {
                 // 成员已有本任上传序号时只重发角色。不能根据可能过期的磁盘落点擅自分离。
                 if (repeatSecondary || groups.addSecondary(owningGroup, peer)) {
                     out.addProperty("role", "secondary");
@@ -284,7 +285,7 @@ public final class RoleAssignHandler implements MessageHandler {
                     config.minFreeMemoryBytes / (1024 * 1024));
         }
         groups.createGroup(peer);
-        if (!config.singleComputeGroup && owningGroup == null)
+        if (!singleGroup && owningGroup == null)
             starting.put(peer, new Starting(conn, target, groups.primaryAuthority(peer), System.nanoTime()));
         sendPrimaryRole(conn, msg, peer, target, out);
     }

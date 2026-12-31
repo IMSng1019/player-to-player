@@ -122,7 +122,7 @@ final class SplitCoordinator {
                 }
                 // 老计算端可能还在按距离发起分离。必须在占用边界和通知玩家断开之前拒绝。
                 // 正常退出、异常接替使用组表的独立交权流程，不经过这里。
-                if (config.singleComputeGroup) {
+                if (EnvironmentPreflightServer.singleComputeGroup(config)) {
                     reject(connection, request, "single_group", "中心已启用单计算组，不按距离分离");
                     return;
                 }
@@ -221,13 +221,13 @@ final class SplitCoordinator {
         List<SplitRegion> regions = new ArrayList<>();
         for (var value : request.json().getAsJsonArray("regions"))
             regions.add(SplitRegion.fromJson(value.getAsJsonObject()));
-        if (!registry.reserveSplit(id, source, regions)) {
-            reject(connection, request, "boundary_conflict", "分离边界与现有占用/预约冲突"); return;
+        boolean reloadSource = JsonUtil.getBoolean(request.json(), "reloadSource", false);
+        if (!registry.reserveSplit(id, source, regions, reloadSource)) {
+            reject(connection, request, "boundary_conflict", "分离边界与计算依赖、占用或预约冲突"); return;
         }
         var election = computes.selectPrimaryOrRelaxed(departing, config.minFreeMemoryBytes);
         UUID newPrimary = election != null ? election.clientId()
                 : departing.stream().min(UUID::compareTo).orElseThrow();
-        boolean reloadSource = JsonUtil.getBoolean(request.json(), "reloadSource", false);
         Transaction tx = new Transaction(id, source, newPrimary, connection, members, departing, metadata, reloadSource);
         transactions.put(id, tx);
         tx.timeout = ThreadPools.scheduler().schedule(() -> requestTimeout(id), 120, TimeUnit.SECONDS);

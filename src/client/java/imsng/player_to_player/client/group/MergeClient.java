@@ -109,7 +109,7 @@ public final class MergeClient {
                 || !WorldSession.isCurrentConnection(conn) || !requesting.add(blocking)) return;
         JsonObject request = contact.toJson();
         request.addProperty("targetGroupId", blocking.toString());
-        request.addProperty("reason", "chunk_blocked");
+        request.addProperty("reason", contact.dependencyFrom() == null ? "chunk_blocked" : "simulation_link");
         request.addProperty("recheckContact", true);
         try {
             conn.request(ControlMessage.of(MessageType.MERGE_REQUEST, request)).whenComplete((reply, error) -> {

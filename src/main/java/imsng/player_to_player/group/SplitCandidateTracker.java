@@ -53,6 +53,11 @@ final class SplitCandidateTracker {
         candidates.keySet().retainAll(signatures);
     }
 
+    /** 仅撤销跨越活动机器网络的这一分量，避免无关离组玩家被反复重置。 */
+    void forget(String signature) {
+        candidates.remove(signature);
+    }
+
     void clear() {
         candidates.clear();
     }

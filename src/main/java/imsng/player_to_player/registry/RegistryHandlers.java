@@ -1,5 +1,6 @@
 package imsng.player_to_player.registry;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
@@ -79,6 +80,7 @@ public final class RegistryHandlers {
                 (conn, msg) -> handleReleaseConfirmation(
                         conn, msg, registry, exits, releaseTracker));
         reg.on(MessageType.CHUNK_PROBE_REQUEST, (conn, msg) -> handleProbe(conn, msg, registry));
+        reg.on(MessageType.SIMULATION_LINKS, (conn, msg) -> handleLinks(conn, msg, registry, groups));
         reg.on(MessageType.PLAYER_POS_UPDATE,
                 (conn, msg) -> handlePosUpdate(conn, msg, players, groups));
     }
@@ -406,6 +408,45 @@ public final class RegistryHandlers {
             conn.send(msg.reply(
                     MessageType.CHUNK_RELEASE_RECEIPT_CONFIRM, out, null));
         });
+    }
+
+    /** 网络输入只描述两个端点，组号完全来自中心的会话与占用表。旧端无此消息，仍走五格申请。 */
+    private static void handleLinks(ControlConnection conn, ControlMessage msg, ChunkRegistry registry, GroupTable groups) {
+        UUID source = conn.peerId();
+        if (source == null || !msg.hasRid() || msg.binary().length != 0) {
+            conn.send(error(msg, "invalid_request", "无效的计算依赖请求"));
+            return;
+        }
+        if (!ConnectionIdentity.supportsSimulationLinks(source)) {
+            conn.send(error(msg, "links_unavailable", "当前会话没有协商计算依赖"));
+            return;
+        }
+        try {
+            var links = SimulationLinks.decode(msg.json());
+            var permission = groups.primaryAuthority(source);
+            var result = new LinkedHashMap<UUID, MergeContact>();
+            if (!HelloHandler.withCurrentSession(conn, () -> {
+                if (!ConnectionIdentity.supportsSimulationLinks(source)) return false;
+                // 长期持有的资格只做无锁连接比对和组代次检查，不能在 claimLock 里反向申请登录锁。
+                result.putAll(registry.observeDependencies(source, links, () ->
+                        conn == HelloHandler.connectionOf(source) && conn.isOpen() && permission.getAsBoolean()));
+                return true;
+            })) {
+                conn.send(error(msg, "stale_session", "观察来源已离线"));
+                return;
+            }
+            JsonObject reply = new JsonObject();
+            var contacts = new JsonArray();
+            result.forEach((id, contact) -> {
+                JsonObject row = contact.toJson();
+                row.addProperty("targetGroupId", id.toString());
+                contacts.add(row);
+            });
+            reply.add("contacts", contacts);
+            conn.send(msg.reply(MessageType.SIMULATION_LINKS, reply, null));
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            conn.send(error(msg, "links_rejected", "计算依赖格式错误或主端代次已变化"));
+        }
     }
 
     // ------------------------------------------------------------ 区块探测

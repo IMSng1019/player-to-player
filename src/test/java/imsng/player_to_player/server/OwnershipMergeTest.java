@@ -63,6 +63,7 @@ class OwnershipMergeTest {
             request.addProperty("clientId", peer.id.toString());
             request.addProperty("playerName", peer == source ? "Source" : "Target");
             request.addProperty("mode", "client");
+            if (peer == source) request.addProperty("simulationLinks", 1);
             hello.handle(peer, ControlMessage.of(MessageType.HELLO, request));
             String environment = "a".repeat(64);
             assertEquals("", EnvironmentAdmissionGate.SERVER.admit(groups, peer.id, environment,
@@ -481,6 +482,49 @@ class OwnershipMergeTest {
         assertEquals("secondary", secondary.get("role").getAsString());
         assertFalse(secondary.has("joinContact"));
         assertEquals(target.id, registry.ownerOf(blocker));
+    }
+
+    private void sendLinks(Peer peer, SimulationLinks links) {
+        var json = links.encode();
+        json.addProperty(Protocol.RID_FIELD, 77);
+        handlers.get(MessageType.SIMULATION_LINKS).handle(peer, ControlMessage.of(MessageType.SIMULATION_LINKS, json));
+    }
+
+    @Test
+    void linkReportsRequireNegotiationAndRecheckAndNeverActAsAClaim() throws Exception {
+        RegistryHandlers.register(handlers::put, registry, new PlayerTable(), null, null, groups);
+        assertEquals(1, source.message(MessageType.HELLO_ACK).get("simulationLinks").getAsInt());
+        assertFalse(target.message(MessageType.HELLO_ACK).has("simulationLinks"));
+        sendLinks(target, new SimulationLinks(List.of(new SimulationLinks.Edge(blocker, key)), false));
+        assertEquals("links_unavailable", target.message(MessageType.ERROR).get("code").getAsString());
+
+        var remote = new ChunkKey("test:factory", 640, 300);
+        assertTrue(registry.tryClaim(remote, target.id).granted());
+        var edge = new SimulationLinks.Edge(key, remote);
+        sendLinks(source, new SimulationLinks(List.of(edge), false));
+        var row = source.message(MessageType.SIMULATION_LINKS).getAsJsonArray("contacts").get(0).getAsJsonObject();
+        assertEquals(target.id.toString(), row.get("targetGroupId").getAsString());
+        assertEquals(edge.contact(), MergeContact.fromRequest(row));
+        requestMerge(row); // 请求者没有主动要求复核，中心也必须复核。
+        plan = source.message(MessageType.MERGE_PLAN);
+        progress(source, "transport_ready");
+        progress(target, "transport_ready");
+        assertEquals("check_contact", source.message(MessageType.MERGE_PROGRESS).get("phase").getAsString());
+        assertFalse(source.messages.containsKey(MessageType.MERGE_START));
+        assertEquals(1, coordinator.contactStats().dependencyPlans());
+        assertFalse(registry.uploadAuthority(source.id).test(remote));
+        assertTrue(registry.release(remote, target.id));
+        assertTrue(registry.tryClaim(remote, target.id).granted());
+        var body = new JsonObject();
+        body.add("mergeId", plan.get("mergeId"));
+        body.addProperty("phase", "contact_checked");
+        body.addProperty("success", true);
+        var contacts = new com.google.gson.JsonArray();
+        contacts.add(row);
+        body.add("contacts", contacts);
+        handlers.get(MessageType.MERGE_PROGRESS).handle(source, ControlMessage.of(MessageType.MERGE_PROGRESS, body));
+        assertTrue(source.message(MessageType.MERGE_ABORT).get("contactEnded").getAsBoolean());
+        assertEquals(0, coordinator.contactStats().presyncStarts());
     }
 
     @Test

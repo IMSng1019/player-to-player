@@ -12,6 +12,7 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import imsng.player_to_player.registry.SimulationLinks;
 import imsng.player_to_player.registry.SplitRegion;
 import imsng.player_to_player.mixin.ChunkMapSplitAccess;
 import imsng.player_to_player.mixin.DistanceManagerAccess;
@@ -300,11 +301,49 @@ public final class SplitMonitor {
                 }
             }
         }
+        // 物理范围之外，持续互访的两台机器也必须由同一组演算。先合并依赖分量，
+        // 让对应候选失去连续分离资格，不能在依赖刚消失的下一刻立刻拆开。
+        var claims = GroupRuntime.claims();
+        if (claims != null) {
+            SimulationLinks links = claims.machines.local();
+            if (links.saturated()) return List.of(players);
+            if (!links.edges().isEmpty()) unionDependencies(parent, players.stream()
+                    .map(p -> playerDemand(p, viewDistance + RELOAD_EDGE_CHUNKS)).toList(), links);
+        }
         Map<Integer, List<ServerPlayer>> byRoot = new HashMap<>();
         for (int i = 0; i < n; i++) {
             byRoot.computeIfAbsent(find(parent, i), r -> new ArrayList<>()).add(players.get(i));
         }
         return new ArrayList<>(byRoot.values());
+    }
+
+    /**
+     * 以区块为依赖端点。中间一列可能远离任何玩家，故须遍历整张连通图，不能只比较玩家对。
+     * 每条有向访问对共处约束都是双向的。只走内存快照，不会为远端或其他维度加载任何列。
+     */
+    static void unionDependencies(int[] parent, List<SplitRegion> demands, SimulationLinks links) {
+        Map<ChunkKey, List<ChunkKey>> adjacent = new HashMap<>();
+        for (var edge : links.edges()) {
+            adjacent.computeIfAbsent(edge.source(), ignored -> new ArrayList<>()).add(edge.target());
+            adjacent.computeIfAbsent(edge.target(), ignored -> new ArrayList<>()).add(edge.source());
+        }
+        var visited = new HashSet<ChunkKey>();
+        var queue = new java.util.ArrayDeque<ChunkKey>();
+        for (var seed : adjacent.keySet()) {
+            if (!visited.add(seed)) continue;
+            int first = -1;
+            queue.add(seed);
+            while (!queue.isEmpty()) {
+                var key = queue.removeFirst();
+                for (int i = 0; i < demands.size(); ++i) {
+                    if (!demands.get(i).contains(key)) continue;
+                    if (first < 0) first = i;
+                    else union(parent, first, i);
+                }
+                for (var next : adjacent.get(key)) if (visited.add(next)) queue.add(next);
+            }
+        }
+        for (int i = 0; i < parent.length; ++i) parent[i] = find(parent, i);
     }
 
     private static int find(int[] parent, int i) {
@@ -440,6 +479,13 @@ public final class SplitMonitor {
             logDeferred(signature, "完整加载岛尚不可交接", "tracked=" + tracked.size()
                     + " departing=" + describeRegions(departingDemand) + " remaining=" + describeRegions(remainingDemand)
                     + " specialTickets=" + describeRegions(specialTickets));
+            return;
+        }
+        // 玩家视距看不到的中间机器仍可能落在真实交接边界内，覆盖完整岛、收窄和全组重载。
+        if (claims.machines.preventsSplit(planned.get(), mode == SplitMode.RELOAD_SOURCE)) {
+            inFlight.remove(signature);
+            logDeferred(signature, "交接区域仍有跨区块计算依赖");
+            candidates.forget(signature);
             return;
         }
         SplitOperation operation = new SplitOperation(server, conn, claims, groupId,
@@ -616,6 +662,9 @@ public final class SplitMonitor {
         if (operation == null || operation.server != server) return;
         long now = System.currentTimeMillis();
         if (now - operation.started > DRAIN_TIMEOUT_MILLIS) operation.cancelRequested = true;
+        // 预约网络往返期间世界仍然可能推进。即使后来卸载使端点消失，本次撤销决定也不能反转。
+        if (operation.claims.machines.preventsSplit(operation.regions, operation.mode == SplitMode.RELOAD_SOURCE))
+            operation.cancelRequested = true;
         if (operation.requestInFlight || now < operation.nextRequestAt) return;
         if (operation.resolveStatus) { sendPhase(operation, "status"); return; }
         if (!operation.prepared) return;
@@ -805,7 +854,9 @@ public final class SplitMonitor {
                 boolean sameBarrier = operation.metadataWorldId.equals(JsonUtil.getString(reply.json(),
                         "metadataWorldId", operation.metadataWorldId))
                         && operation.metadataTerm == JsonUtil.getLong(reply.json(), "metadataTerm", operation.metadataTerm);
-                if (metadataProblem != null || !sameBarrier || "cancel_requested".equals(phase)
+                if (operation.cancelRequested || operation.claims.machines.preventsSplit(operation.regions,
+                        operation.mode == SplitMode.RELOAD_SOURCE)
+                        || metadataProblem != null || !sameBarrier || "cancel_requested".equals(phase)
                         || (operation.mode == SplitMode.RELOAD_SOURCE && !operation.sourceReloadConfirmed)) {
                     operation.cancelRequested = true;
                     operation.nextRequestAt = System.currentTimeMillis();
@@ -928,6 +979,8 @@ public final class SplitMonitor {
             // 预约请求发出到收到 prepared、冻结并提交尾部之间，红石机器仍可能送出物品，
             // 或有新票据进入待迁移区域。开始排空前最后复核，避免冻结后等待不会过期的票据。
             if (operation != null && !operation.drainStarted) {
+                if (operation.claims.machines.preventsSplit(operation.regions, operation.mode == SplitMode.RELOAD_SOURCE))
+                    return "分离准备期间出现新的跨区域计算依赖";
                 // 确认期间游戏仍在运行。成员新增、留组人员靠近或视距变化均使之前的
                 // 窄预约失去依据。离组者断开前的位置另由 onPlayerDisconnect 检查。
                 if (operation.mode.compactDeparture()) {

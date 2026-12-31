@@ -29,6 +29,44 @@ import static org.junit.jupiter.api.Assertions.*;
 class EnvironmentAdmissionSnapshotTest {
     @TempDir Path directory;
 
+    @Test void simulationPolicyIsPinnedWithThePlayingGeneration() throws Exception {
+        var source = Files.createDirectories(directory.resolve("server"));
+        var publisher = new imsng.player_to_player.env.EnvironmentPublisher(
+                imsng.player_to_player.env.pack.PackRules.parse("{}"), java.util.Set.of(), "0.19.3", null);
+        var manager = new EnvironmentSnapshotManager(source, directory.resolve("store"), List.of(), 10, publisher);
+        var config = new GlobalConfig();
+        config.automaticCompatibility = true;
+        var groups = new GroupTable();
+        UUID owner = UUID.randomUUID();
+        try {
+            manager.start();
+            manager.publishedAfterUpdates().get(10, TimeUnit.SECONDS);
+            EnvironmentPreflightServer.install((type, handler) -> { }, manager, "world", "world", Map.of(),
+                    () -> 25580, groups, config);
+            assertTrue(EnvironmentPreflightServer.currentInfo().ready());
+            assertFalse(EnvironmentPreflightServer.singleComputeGroup(config));
+            groups.createGroup(owner);
+            manager.applyFileBatch(changes -> {
+                try {
+                    imsng.player_to_player.env.pack.PackPlanTest.mod(source, "server_client-manufacture",
+                            "manufacture", "server", "");
+                } catch (IOException e) { throw new UncheckedIOException(e); }
+                changes.add("mods/server_client-manufacture.jar");
+            });
+            var next = manager.publishedAfterUpdates().get(10, TimeUnit.SECONDS);
+            assertEquals("manufacture=UNKNOWN", next.simulationRestriction(true, false));
+            assertNotEquals(next.snapshotId(), EnvironmentPreflightServer.currentInfo().snapshotId());
+            assertFalse(EnvironmentPreflightServer.singleComputeGroup(config), "不能当场把已有的多组改成单组");
+            groups.removeClient(owner);
+            assertEquals(next.snapshotId(), EnvironmentPreflightServer.currentInfo().snapshotId());
+            assertTrue(EnvironmentPreflightServer.singleComputeGroup(config));
+            assertFalse(config.singleComputeGroup, "临时兼容决定不得写回服主配置");
+        } finally {
+            EnvironmentPreflightServer.clear();
+            manager.stop();
+        }
+    }
+
     @Test void publishedUpdateStaysDownloadableWithoutExcludingNewPlayers() throws Exception {
         Path source = Files.createDirectories(directory.resolve("source"));
         Path file = Files.writeString(source.resolve("settings.json"), "1");

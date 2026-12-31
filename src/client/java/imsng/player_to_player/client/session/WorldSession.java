@@ -820,6 +820,7 @@ public final class WorldSession {
         hello.addProperty("commandRouting", Protocol.COMMAND_ROUTING);
         // 本进程可在计算服重载期间继续接收跨组公聊。旧中心忽略此能力位。
         hello.addProperty("directChat", true);
+        hello.addProperty("simulationLinks", Protocol.SIMULATION_LINKS_VERSION);
 
         // 算力：规范"玩家加入世界时向服务端给出算力能力"——未就绪则限时等待检测完成
         ComputeScore score = ctx.computeScore();

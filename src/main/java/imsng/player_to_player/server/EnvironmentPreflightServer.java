@@ -46,6 +46,8 @@ public final class EnvironmentPreflightServer {
     private final GlobalConfig config;
     /** 仅在组表锁内操作，和 ROLE_REQUEST 选择版本、发布首个组共用一个事务。 */
     private EnvironmentPreflightInfo admitted;
+    // 必须随准入快照固定。否则在线时发布下一版模组会让同一次分离同时看到两套规则。
+    private volatile boolean pinnedSingle;
     private volatile EnvironmentSnapshot cachedSnapshot;
     private volatile String cachedRuntimeHash = "";
 
@@ -126,6 +128,12 @@ public final class EnvironmentPreflightServer {
         });
     }
 
+    /** HELLO、选主与中心分离复核读取同一决定。显式单组始终优先，不改写服主配置。 */
+    static boolean singleComputeGroup(GlobalConfig config) {
+        var current = published;
+        return config.singleComputeGroup || current != null && current.config == config && current.pinnedSingle;
+    }
+
     public static EnvironmentPreflightInfo currentInfo() {
         EnvironmentPreflightServer service = published;
         return service == null || service.controlPort.getAsInt() < 1 ? null : service.forLogin();
@@ -156,6 +164,15 @@ public final class EnvironmentPreflightServer {
             if (candidate.ready() && (admitted == null || !admitted.snapshotId().equals(candidate.snapshotId()))) {
                 if (!snapshots.pinForAdmission(candidate.snapshotId()))
                     throw new IllegalStateException("登录环境快照已失效");
+                EnvironmentSnapshot selected = snapshots.find(candidate.snapshotId());
+                if (selected == null) throw new IllegalStateException("无法核验准入版本的计算角色");
+                String cause = selected.simulationRestriction(config.automaticCompatibility, config.sharedWorldDocuments);
+                pinnedSingle = !cause.isEmpty();
+                org.slf4j.LoggerFactory.getLogger("player_to_player/compatibility").info(
+                        "[P2P-DIAG] event=simulation_policy runtime={} automatic={} single={} reason={}",
+                        candidate.runtimeHash().substring(0, 12), config.automaticCompatibility,
+                        config.singleComputeGroup || pinnedSingle,
+                        config.singleComputeGroup ? "configured" : pinnedSingle ? cause : "distributed");
                 admitted = candidate;
             }
             return candidate;

@@ -351,6 +351,9 @@ public enum MessageType {
     /** v8：仅父子进程回环通道使用的就绪、退出与状态事件。 */
     WORKER_EVENT(121),
 
+    /** v15 可选能力 simulationLinks=1，计算端报告活跃依赖，中心只返回需要复核的异组端点。 */
+    SIMULATION_LINKS(122),
+
     /** v9：请求当前世界字段快照（首次加入、重连及无法补齐时使用）。 */
     METADATA_SNAPSHOT_REQUEST(130),
     /** v9：带世界身份、任期和版本的有类型 NBT 全量快照。 */

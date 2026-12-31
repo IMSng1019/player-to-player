@@ -45,7 +45,11 @@ public final class WorkerProcess {
     private static volatile JsonObject permissions;
     /** 把本次 HELLO 收到的服务端策略与控制连接一起发布。换服时不能混用前后两次协商结果。 */
     public record SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks,
-                                 boolean singleComputeGroup) {
+                                 boolean singleComputeGroup, boolean simulationLinks) {
+        public SessionOptions(boolean recover, boolean earlyCheckpoints, boolean durableTicks, boolean singleComputeGroup) {
+            this(recover, earlyCheckpoints, durableTicks, singleComputeGroup, false);
+        }
+
         private static final SessionOptions DEFAULT = new SessionOptions(false, false, false, false);
 
         public static SessionOptions negotiate(imsng.player_to_player.config.GlobalConfig local, JsonObject ack) {
@@ -53,7 +57,8 @@ public final class WorkerProcess {
                     local.automaticPrimaryRecovery && JsonUtil.getBoolean(ack, "automaticPrimaryRecovery", false),
                     local.prestageMergeCheckpoints && JsonUtil.getBoolean(ack, "prestageMergeCheckpoints", false),
                     JsonUtil.getBoolean(ack, "durableTickCommits", false),
-                    JsonUtil.getBoolean(ack, "singleComputeGroup", false));
+                    JsonUtil.getBoolean(ack, "singleComputeGroup", false),
+                    JsonUtil.getInt(ack, "simulationLinks", 0) == Protocol.SIMULATION_LINKS_VERSION);
         }
     }
 
@@ -513,6 +518,7 @@ public final class WorkerProcess {
             spec.addProperty("prestageMergeCheckpoints", options.earlyCheckpoints());
             spec.addProperty("durableTickCommits", options.durableTicks());
             spec.addProperty("singleComputeGroup", options.singleComputeGroup());
+            spec.addProperty("simulationLinks", options.simulationLinks());
             spec.addProperty("runtimeHash", runtimeHash);
             if (refreshed != null && refreshed.documentSession() != null)
                 spec.addProperty("worldDocuments", refreshed.documentSession().toString());
@@ -641,6 +647,9 @@ public final class WorkerProcess {
                 }
                 case "remote_request" -> {
                     ControlMessage nested = session.uploads.forCenter(message);
+                    if (nested.type() == MessageType.SIMULATION_LINKS && (session.retired || session.closing
+                            || current != session || !optionsFor(session.remote).simulationLinks()))
+                        throw new IOException("旧计算实例或未协商的连接不能报告计算依赖");
                     if (session.retired && (nested.type() == MessageType.PLAYER_DATA_UPLOAD
                             || nested.type() == MessageType.TICK_COMMIT))
                         throw new IOException("已交接的子进程不能继续上传玩家");

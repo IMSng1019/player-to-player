@@ -154,6 +154,9 @@ public final class HelloHandler implements MessageHandler {
         // 兼容离线模式仍可先标识连接，写入和在线表发布始终等上一代断连转换完成。
         // 严格模式在验证前必须保持未握手状态，连排队等待时也不能获得玩家权限。
         if (!requirePlay && !exiting) connection.setPeerId(clientId);
+        boolean single = EnvironmentPreflightServer.singleComputeGroup(config);
+        boolean simulationLinks = !single && !exiting && "client".equals(mode)
+                && JsonUtil.getInt(json, "simulationLinks", 0) == Protocol.SIMULATION_LINKS_VERSION;
         ControlConnection previous;
         synchronized (sessionLock(clientId)) {
             if (requirePlay) {
@@ -191,7 +194,7 @@ public final class HelloHandler implements MessageHandler {
             else if (playSession == null) playSession = UUID.randomUUID();
             ConnectionIdentity.declare(clientId, playerName,
                     JsonUtil.getInt(json, "commandRouting", 0),
-                    JsonUtil.getBoolean(json, "directChat", false), playSession);
+                    JsonUtil.getBoolean(json, "directChat", false), playSession, simulationLinks);
             // 玩家表只登记玩家客户端：proxy_server 的连接也走 HELLO（名字固定为
             // proxy_server），登记进去会让 /list 把中转端算成在线玩家、
             // 并让 /tp proxy_server 把玩家传到建行默认坐标 (0,0,0)
@@ -237,7 +240,9 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("liveCompute", true);
         ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
         ack.addProperty("durableTickCommits", config.durableTickCommits);
-        ack.addProperty("singleComputeGroup", config.singleComputeGroup);
+        ack.addProperty("singleComputeGroup", single);
+        // 只有两端都支持时才允许计算 JVM 发送依赖报告。旧版节点不会收到未知帧。
+        if (simulationLinks) ack.addProperty("simulationLinks", Protocol.SIMULATION_LINKS_VERSION);
         ack.addProperty("prestageMergeCheckpoints", config.prestageMergeCheckpoints);
         connection.send(message.reply(MessageType.HELLO_ACK, ack, null));
         if (requirePlay) {

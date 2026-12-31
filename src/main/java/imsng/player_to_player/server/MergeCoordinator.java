@@ -181,12 +181,12 @@ public final class MergeCoordinator {
     private final Map<String, MergeRetry> cooldowns = new ConcurrentHashMap<>();
 
     /** 按中心核验出的真实原因计数，不能采信客户端声明的 reason；由协调器锁保护。 */
-    private long staleRequests, directPlans, neighborPlans, endedBeforeStart, presyncStarts, commits;
-    record ContactStats(long staleRequests, long directPlans, long neighborPlans,
+    private long staleRequests, directPlans, neighborPlans, dependencyPlans, endedBeforeStart, presyncStarts, commits;
+    record ContactStats(long staleRequests, long directPlans, long neighborPlans, long dependencyPlans,
                         long endedBeforeStart, long presyncStarts, long commits) {}
 
     synchronized ContactStats contactStats() {
-        return new ContactStats(staleRequests, directPlans, neighborPlans, endedBeforeStart, presyncStarts, commits);
+        return new ContactStats(staleRequests, directPlans, neighborPlans, dependencyPlans, endedBeforeStart, presyncStarts, commits);
     }
 
     /**
@@ -434,8 +434,14 @@ public final class MergeCoordinator {
             LOGGER.debug("忽略过期合并申请，累计 {}", contactStats());
             return;
         }
-        session.recheckContact = request.blocker() != null && JsonUtil.getBoolean(msg.json(), "recheckContact", false);
-        if (session.initialContact.requested().equals(session.initialContact.blocker())) directPlans++;
+        // 计算依赖有有效期。必须询问源计算服是否仍在访问，不能仅凭一次历史观测开始冻结。
+        session.recheckContact = request.dependencyFrom() != null || request.blocker() != null
+                && JsonUtil.getBoolean(msg.json(), "recheckContact", false);
+        if (session.initialContact.dependencyFrom() != null) {
+            dependencyPlans++;
+            LOGGER.info("[P2P-DIAG] event=dependency_merge tx={} from={} to={}", session.mergeId,
+                    session.initialContact.dependencyFrom().asString(), session.initialContact.requested().asString());
+        } else if (session.initialContact.requested().equals(session.initialContact.blocker())) directPlans++;
         else neighborPlans++;
         sessions.put(session.mergeId, session);
 

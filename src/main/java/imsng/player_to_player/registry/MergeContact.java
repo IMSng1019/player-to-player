@@ -9,10 +9,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 一次真实加载冲突涉及两格。requested 是原版正在等的区块，blocker 是其本身或四邻。
- * 网络字段只作候选索引，中心还须在注册表内检查本次申请被拒的证据和当前持有者。
+ * 普通加载冲突中 requested 是原版正在等的区块，blocker 是其本身或四邻。
+ * 设备依赖中 dependencyFrom 是源列，另外两项都指向实际目标。两类证据独立复核，
+ * 不能靠填入远端坐标跳过真实申请或同组设备观察。
  */
-public record MergeContact(ChunkKey requested, ChunkKey blocker) {
+public record MergeContact(ChunkKey requested, ChunkKey blocker, ChunkKey dependencyFrom) {
+    public MergeContact(ChunkKey requested, ChunkKey blocker) {
+        this(requested, blocker, null);
+    }
+
     public static final int MAX_CONTACTS = 64;
     static final int MAX_KEY_LENGTH = 1024;
 
@@ -20,11 +25,20 @@ public record MergeContact(ChunkKey requested, ChunkKey blocker) {
         JsonObject result = new JsonObject();
         result.addProperty("requestedChunk", requested.asString());
         result.addProperty("blockingChunk", blocker.asString());
+        if (dependencyFrom != null) result.addProperty("dependencyFrom", dependencyFrom.asString());
         return result;
     }
 
     /** 早期 v11 客户端把申请格写在 blockingChunk 中，真正的阻塞格由中心拒绝记录补齐。 */
     public static MergeContact fromRequest(JsonObject request) {
+        if (request.has("dependencyFrom")) {
+            // 依赖只能指向确切的目标占用者，不能把相邻缓冲列当成远端机器。中心另查端点及组代次。
+            var edge = new SimulationLinks.Edge(SimulationLinks.key(request.get("dependencyFrom")),
+                    SimulationLinks.key(request.get("requestedChunk")));
+            if (!edge.target().equals(SimulationLinks.key(request.get("blockingChunk"))))
+                throw new IllegalArgumentException("计算依赖目标与持有列不一致");
+            return edge.contact();
+        }
         ChunkKey blocked = key(request, "blockingChunk");
         if (!request.has("requestedChunk")) return new MergeContact(blocked, null);
         ChunkKey requested = key(request, "requestedChunk");

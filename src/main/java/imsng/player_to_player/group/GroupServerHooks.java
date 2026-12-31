@@ -229,6 +229,8 @@ public final class GroupServerHooks {
             // 使用服务端接受的最终位置，包含副客户端和鞘翅飞行。没有预测包，不读取世界区块。
             MovementForecast forecast = claims.movement;
             if (GroupRuntime.canSimulate() && !GroupRuntime.isExitDraining()) {
+                // 仅演算推进时让观察到的计算依赖过期，报告不读取世界，也不消耗区块票。
+                claims.machines.tick();
                 int view = server.getPlayerList().getViewDistance();
                 // 玩家票据向外两层仍可到 FULL，继续传播至结构起点。探索新地形时，
                 // 最先向中心申请的恰是这些依赖；仅按渲染距离判断会漏掉整个前缘。
