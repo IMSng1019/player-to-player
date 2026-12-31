@@ -18,7 +18,12 @@ import static imsng.player_to_player.env.ModPrefixResolver.Target.*;
  * 不能证明一个专用服务端模组可在玩家电脑上使用。显式角色永远不会因缺库而自动扩张。
  */
 public final class PackPlan {
-    public record Artifact(String id, String version, String environment, String sha256, Set<Target> roles, String reason) { }
+    public record Artifact(String id, String version, String environment, String sha256, Set<Target> roles, String reason) {
+        public Artifact {
+            // Set.copyOf 的遍历次序不保证跨 JVM 一致。报告按角色声明顺序输出，便于逐次核对差异。
+            roles = roles.isEmpty() ? Set.of() : Collections.unmodifiableSet(EnumSet.copyOf(roles));
+        }
+    }
     public record Pin(String version, String sha256) { }
     private static final Set<Target> ALL = Set.copyOf(EnumSet.allOf(Target.class));
     private static final Set<Target> HOSTS = Set.of(SERVER, PROXY_SERVER);
@@ -31,6 +36,8 @@ public final class PackPlan {
     private final PackRules rules;
     private final EnvironmentPathPolicy policy;
     private final Map<String, Artifact> artifacts = new TreeMap<>();
+    /** 文件名前缀与纯图形包完全相斥时只记录候选，绝不在发布或安装计划中改变分端。 */
+    private final Map<String, String> clientOnlyConflicts = new TreeMap<>();
     private final Map<String, Set<Target>> owners = new HashMap<>();
     private final Map<String, Set<Target>> byId = new TreeMap<>();
     private final Map<Target, Map<String, Pin>> pins = new EnumMap<>(Target.class);
@@ -191,6 +198,9 @@ public final class PackPlan {
         if (explicit != null || ModPrefixResolver.hasPrefix(name)) {
             if (!selected.containsAll(requested)) {
                 String message = key + " (" + id + ") 角色 " + requested + " 与物理端 " + mod.side() + " 不一致";
+                if (selected.isEmpty() && explicit == null && mod.side().equals("client") && policy.includes(key)
+                        && !version.isBlank() && version.length() <= 128 && version.chars().noneMatch(Character::isISOControl))
+                    clientOnlyConflicts.put(key, id + "@" + version);
                 if (selected.isEmpty() || explicit != null) errors.add(message);
                 else warnings.add(message + "，按物理端收窄");
             }
@@ -313,6 +323,40 @@ public final class PackPlan {
     public Map<String, Pin> pins(Target role) { return pins.getOrDefault(role, Map.of()); }
     public List<String> errors() { return List.copyOf(errors); }
     public List<String> warnings() { return List.copyOf(warnings); }
+
+    /**
+     * 离线检查才执行第二轮解析。只给物理客户端唯一可选角色的、按文件名前缀误分端的构建
+     * 提供按版本限定的建议。服务端模组的实际运行节点不唯一，不能猜它应由哪台机器执行。
+     * 要一起检查所有候选，防止两件互相依赖的客户端模组被误判为缺库。规则、工件和原错误不改。
+     */
+    public Map<String, List<String>> suggestClientRoles(Path root, Set<Target> validate, String loaderVersion)
+            throws IOException {
+        if (clientOnlyConflicts.isEmpty() || !validate.contains(SERVER) || !validate.contains(SECONDARY_CLIENT))
+            return Map.of();
+        var names = new HashSet<String>();
+        var duplicates = new HashSet<String>();
+        for (var artifact : artifacts.values()) if (!names.add(artifact.id())) duplicates.add(artifact.id());
+        var proposed = new TreeMap<>(rules.modRoles());
+        var result = new TreeMap<String, List<String>>();
+        for (var entry : clientOnlyConflicts.entrySet()) {
+            if (duplicates.contains(artifacts.get(entry.getKey()).id())) return Map.of();
+            if (proposed.putIfAbsent(entry.getValue(), Set.of(SECONDARY_CLIENT)) != null) return Map.of();
+            result.put(entry.getValue(), List.of("client"));
+        }
+        var trial = new PackRules(Map.copyOf(proposed), rules.pathRoles(), rules.pathOwners(), rules.packOwners(),
+                rules.lockstepMods(), rules.shareUnknownConfigs(), rules.simulationScopes(), rules.simulationNetworks());
+        var next = inspect(root, trial, policy, Set.of(), validate, loaderVersion);
+        if (!next.errors.isEmpty() || !next.artifacts.keySet().equals(artifacts.keySet())) return Map.of();
+        for (var item : artifacts.entrySet()) {
+            var actual = next.artifacts.get(item.getKey());
+            var expected = item.getValue();
+            // 重新解析期间文件变化、路径限制或其他组件角色发生连带改变时，拒绝给出过期建议。
+            if (!actual.sha256().equals(expected.sha256()) || !actual.roles().equals(
+                    clientOnlyConflicts.containsKey(item.getKey()) ? Set.of(SECONDARY_CLIENT) : expected.roles()))
+                return Map.of();
+        }
+        return Collections.unmodifiableMap(result);
+    }
 
     public void requireValid() throws IOException {
         if (!errors.isEmpty()) throw new IOException("环境分端校验失败（" + errors.size() + " 项）" +

@@ -60,8 +60,15 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         var roles = allRoles ? EnumSet.allOf(Target.class) : role == SERVER
                 ? EnumSet.of(SERVER, PRIMARY_CLIENT, SECONDARY_CLIENT) : EnumSet.of(PROXY_SERVER);
         var plan = PackPlan.inspect(root, rules, policy, Set.of(), roles, loader);
-        writeReport(paths.environmentReport(), plan);
-        plan.requireValid();
+        var suggestions = plan.suggestClientRoles(root, roles, loader);
+        writeReport(paths.environmentReport(), plan, suggestions);
+        try {
+            plan.requireValid();
+        } catch (IOException invalid) {
+            if (suggestions.isEmpty()) throw invalid;
+            throw new IOException(invalid.getMessage() + "。已在 environment-report.json 的 suggestedRules 中生成"
+                    + "经依赖校验的分端建议。请先核对是否可向玩家分发，当前配置未改变。", invalid);
+        }
         String reason = single ? "configured" : plan.simulation() == null ? ""
                 : plan.simulation().restriction(automatic, shared);
         return new HostEnvironment(root, role, plan, policy, reason);
@@ -95,6 +102,10 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
     }
 
     static void writeReport(Path report, PackPlan plan) throws IOException {
+        writeReport(report, plan, Map.of());
+    }
+
+    private static void writeReport(Path report, PackPlan plan, Map<String, List<String>> suggestions) throws IOException {
         ManagedPath.check(report.getParent());
         ManagedPath.check(report);
         ManagedPath.check(report.resolveSibling(report.getFileName() + ".tmp"));
@@ -102,6 +113,7 @@ record HostEnvironment(Path root, Target role, PackPlan plan, EnvironmentPathPol
         result.put("artifacts", plan.artifacts());
         result.put("errors", plan.errors());
         result.put("warnings", plan.warnings());
+        if (!suggestions.isEmpty()) result.put("suggestedRules", Map.of("modRoles", suggestions));
         if (plan.simulation() != null) result.put("simulation", plan.simulation());
         if (!plan.networks().isEmpty()) result.put("simulationNetworks", plan.networks().definitions());
         JsonUtil.writeFileAtomic(report, result);

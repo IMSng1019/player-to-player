@@ -92,6 +92,76 @@ class HostEnvironmentTest {
         assertThrows(IOException.class, () -> fresh.verify(actual));
     }
 
+    @Test void rolesHaveStableDisplayOrderAndCannotFollowACallersMutableSet() {
+        var input = new LinkedHashSet<>(List.of(SECONDARY_CLIENT, SERVER, PROXY_SERVER, PRIMARY_CLIENT));
+        var artifact = new imsng.player_to_player.env.pack.PackPlan.Artifact("test", "1", "*", "", input, "");
+        assertEquals(List.of(SERVER, PROXY_SERVER, PRIMARY_CLIENT, SECONDARY_CLIENT), List.copyOf(artifact.roles()));
+        input.clear();
+        assertEquals(4, artifact.roles().size());
+        assertThrows(UnsupportedOperationException.class, artifact.roles()::clear);
+    }
+
+    @Test void physicalClientPrefixSuggestionsAreVerifiedTogetherAndNeverAppliedByTheCheck() throws Exception {
+        PackPlanTest.mod(root, "server-tools", "tools", "client", "");
+        PackPlanTest.mod(root, "proxy_server-server_client-overlay", "overlay", "client",
+                ",\"depends\":{\"tools\":\"*\"}");
+        var failure = assertThrows(IOException.class, () -> HostEnvironment.inspect(root, "0.19.3", false));
+        var report = JsonUtil.parseObject(Files.readString(paths.environmentReport()));
+        assertEquals(2, report.getAsJsonArray("errors").size());
+        assertTrue(failure.getMessage().contains("suggestedRules"));
+        var patch = report.getAsJsonObject("suggestedRules");
+        assertEquals(Set.of("tools@1.0.0", "overlay@1.0.0"), patch.getAsJsonObject("modRoles").keySet());
+        assertFalse(Files.exists(paths.environmentRules()));
+        assertFalse(Files.exists(paths.globalConfig()));
+        assertTrue(report.getAsJsonObject("artifacts").getAsJsonObject("mods/server-tools.jar")
+                .getAsJsonArray("roles").isEmpty());
+        Files.writeString(paths.environmentRules(), patch.toString());
+        var verified = HostEnvironment.inspect(root, "0.19.3", false);
+        assertEquals(Set.of(SECONDARY_CLIENT), verified.plan().roles("mods/server-tools.jar"));
+        assertEquals(Set.of(SECONDARY_CLIENT), verified.plan().roles("mods/proxy_server-server_client-overlay.jar"));
+        assertFalse(JsonUtil.parseObject(Files.readString(paths.environmentReport())).has("suggestedRules"));
+    }
+
+    @Test void privateExcludedIncompleteOrAmbiguousRolesNeverProduceAPublicationSuggestion() throws Exception {
+        PackPlanTest.mod(root, "server-tool", "tool", "client", "");
+        for (var raw : List.of("""
+                {"modRoles":{"tool":["server"]}}
+                """, """
+                {"modRoles":{"tool@0.5":["server"]}}
+                """, """
+                {"pathRoles":{"mods/server-tool.jar":["server"]}}
+                """)) {
+            Files.writeString(paths.environmentRules(), raw);
+            noSuggestion();
+            assertEquals(raw, Files.readString(paths.environmentRules()));
+        }
+        Files.writeString(paths.environmentRules(), "{}");
+        Files.writeString(paths.globalConfig(), """
+                {"mode":"server","nonEnvironmentPaths":["mods/server-tool.jar"]}
+                """);
+        noSuggestion();
+        Files.writeString(paths.globalConfig(), "{\"mode\":\"server\"}");
+        PackPlanTest.mod(root, "server-tool", "tool", "client", ",\"depends\":{\"missing\":\"*\"}");
+        noSuggestion();
+        PackPlanTest.mod(root, "server-tool", "tool", "client", "");
+        PackPlanTest.mod(root, "client-private", "private", "server", "");
+        noSuggestion();
+    }
+
+    @Test void duplicateVersionsAreNeverResolvedByGuessingOnePrefix() throws Exception {
+        PackPlanTest.mod(root, "server-map", "minimap", "client", "");
+        PackPlanTest.mod(root, "client-map", "minimap", "client", "");
+        noSuggestion();
+    }
+
+    private void noSuggestion() {
+        assertThrows(IOException.class, () -> HostEnvironment.inspect(root, "0.19.3", false));
+        assertDoesNotThrow(() -> {
+            var report = JsonUtil.parseObject(Files.readString(paths.environmentReport()));
+            assertFalse(report.has("suggestedRules"), report.toString());
+        });
+    }
+
     @Test void offlineReportListsMissingDependenciesBeforeAnyInstallation() throws Exception {
         PackPlanTest.mod(root,"server_client-machine","machine","server",",\"depends\":{\"panel\":\"*\"}");
         assertThrows(IOException.class,() -> HostEnvironment.inspect(root,"0.19.3",false));
