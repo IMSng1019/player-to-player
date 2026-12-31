@@ -43,12 +43,13 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIfSystemProperty(named = "p2p.worker.developmentSpec", matches = ".+")
 class SplitMonitorProcessSmokeTest {
     private enum Scene {
-        NORMAL, SINGLE_GROUP, MACHINE_LINK, MACHINE_NETWORK, MACHINE_SOURCES, END_ISLAND, RESPAWN, REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN,
+        NORMAL, SINGLE_GROUP, MACHINE_LINK, MACHINE_NETWORK, MACHINE_SOURCES, END_ISLAND, RESPAWN,
+        REDSTONE, REDSTONE_RECEIVE, REDSTONE_LIVE, TURN, SECTION_ENCODING,
         MATERIAL_CONTROL, MATERIAL_SOURCE, MATERIAL_TARGET, MATERIAL_COLD, END_HOT, END_COLD, END_REOPEN;
 
-        boolean redstone() {
+        boolean standalone() {
             return this == REDSTONE || this == REDSTONE_RECEIVE || this == REDSTONE_LIVE || this == TURN
-                    || machine() || endMachine();
+                    || this == SECTION_ENCODING || machine() || endMachine();
         }
 
         boolean observesMachines() {
@@ -90,6 +91,11 @@ class SplitMonitorProcessSmokeTest {
     @Test
     void singleGroupKeepsDistantPlayersTogetherInARealWorker() throws Exception {
         runProbe(false, false, new Scenario(2, 2, 0, 0, 400, 0, false, 45, false, Scene.SINGLE_GROUP));
+    }
+
+    @Test
+    void sectionEncodingMatchesVanillaAcrossWorldsAndDifferentTicks() throws Exception {
+        runProbe(true, false, new Scenario(2, 2, 0, 0, 0, 0, false, 90, false, Scene.SECTION_ENCODING));
     }
 
     @Test
@@ -458,16 +464,16 @@ class SplitMonitorProcessSmokeTest {
                             "simulation-distance", Integer.toString(scenario.simulationDistance())),
                     manifest, manifest.globalHash());
             JsonObject fullReadiness = null;
-            if (scenario.scene().redstone()) {
+            if (scenario.scene().standalone()) {
                 Path report = WorkerProcess.currentDirectory().resolve("redstone-result.txt");
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(scenario.observationSeconds());
                 while (!Files.isRegularFile(report) && WorkerProcess.isRunning() && System.nanoTime() < deadline)
                     Thread.sleep(50);
-                assertTrue(Files.isRegularFile(report), "红石对照探针未完成，见 " + folder);
+                assertTrue(Files.isRegularFile(report), "独立对照探针未完成，见 " + folder);
                 String result = Files.readString(report);
                 Files.writeString(root.resolve("redstone-result.txt"), result);
                 assertTrue(result.startsWith("OK "), result);
-                if (scenario.scene() == Scene.TURN) return;
+                if (scenario.scene() == Scene.TURN || scenario.scene() == Scene.SECTION_ENCODING) return;
                 if (scenario.scene().endMachine()) {
                     if (scenario.scene() != Scene.END_HOT) assertTrue(boundaryClaimHeld.get(), "没有延迟末地中心列");
                     if (scenario.scene() == Scene.END_REOPEN) assertTrue(loadCounts[0][1] > 0, "没有重新读回正在进门的实体");
@@ -848,9 +854,10 @@ class SplitMonitorProcessSmokeTest {
     }
 
     private static void createProbe(Path root, Path jar, boolean realChunks, Scenario scenario) throws Exception {
-        if (scenario.scene().redstone()) {
-            // 红石探针单独运行，不借用玩家移动、预热或分离计时来猜测机器处于哪个阶段。
-            Class<?> probe = scenario.scene() == Scene.TURN ? TurnBoundaryProbe.class
+        if (scenario.scene().standalone()) {
+            // 直接按探针结果判断，不借用玩家移动、预热或分离计时来猜测机器处于哪个阶段。
+            Class<?> probe = scenario.scene() == Scene.SECTION_ENCODING ? imsng.player_to_player.group.SectionEncodingProbe.class
+                    : scenario.scene() == Scene.TURN ? TurnBoundaryProbe.class
                     : scenario.scene().endMachine() ? EndMachineProbe.class
                     : scenario.scene().machine() ? MachineEntityProbe.class : RedstoneProbe.class;
             String entry = probe.getName();

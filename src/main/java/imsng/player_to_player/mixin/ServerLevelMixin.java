@@ -9,6 +9,7 @@ import imsng.player_to_player.group.EndPortalTransit;
 import imsng.player_to_player.group.NetherPortalGate;
 import imsng.player_to_player.group.GroupRuntime;
 import imsng.player_to_player.group.RedstoneActivation;
+import imsng.player_to_player.group.PendingLights;
 import imsng.player_to_player.world.SpawnChunkPolicy;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -75,7 +76,13 @@ import java.util.function.BooleanSupplier;
  * </ul>
  */
 @Mixin(ServerLevel.class)
-public abstract class ServerLevelMixin implements RedstoneActivation.Owner {
+public abstract class ServerLevelMixin implements RedstoneActivation.Owner, PendingLights.Owner {
+
+    @Unique private final PendingLights player_to_player$lights = new PendingLights();
+
+    @Override public PendingLights player_to_player$pendingLights() {
+        return player_to_player$lights;
+    }
 
     @Unique private final RedstoneActivation player_to_player$machines = new RedstoneActivation();
     @Unique private boolean player_to_player$dispatching;

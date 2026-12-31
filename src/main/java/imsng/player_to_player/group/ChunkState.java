@@ -196,7 +196,10 @@ public final class ChunkState {
         RedstoneOrder.attach(level, pos, terrain, state, order.stream().mapToInt(Integer::intValue).toArray(),
                 continuous && IdleTicketClient.continues(level, pos));
         terrain.put(KEY, state);
-        if (GroupRuntime.isManagedLevel(level)) ChunkTimestamps.shift(terrain, MetadataClient.centerTimeOffset());
+        if (GroupRuntime.isManagedLevel(level)) {
+            PendingLights.of(level).protect(pos, terrain);
+            ChunkTimestamps.shift(terrain, MetadataClient.centerTimeOffset());
+        }
         return terrain;
     }
 

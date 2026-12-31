@@ -165,9 +165,11 @@ public final class GroupServerHooks {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             IdleTicketClient.tick(server);
             imsng.player_to_player.metadata.MetadataEvents.tickWorker(server);
-            if (GroupRuntime.isManagedServer(server))
+            if (GroupRuntime.isManagedServer(server)) {
+                for (var level : server.getAllLevels()) PendingLights.tick(level);
                 imsng.player_to_player.saveddata.WorldDataClient.tick(server, GroupRuntime.conn(),
                         imsng.player_to_player.metadata.MetadataClient.snapshot());
+            }
             LocalPermissions.onServerTick(server);
             reportPositions(server);
             DurableTicks.end(server);
