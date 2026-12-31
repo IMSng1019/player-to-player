@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -75,6 +76,8 @@ public final class ChunkUploadService {
 
     /** 待上行：key → 最新 NBT（LinkedHashMap 保序 + 同键覆盖；以自身为锁）。 */
     private final LinkedHashMap<ChunkKey, CompoundTag> queue = new LinkedHashMap<>();
+    /** 正在交还的列只允许最终释放或隔离存档保留，直到原占用收到正回执。由 queue 锁保护。 */
+    private final Set<ChunkKey> releasing = new java.util.HashSet<>();
 
     /**
      * 服务端尚未物理确认的每区块最新快照。
@@ -116,6 +119,8 @@ public final class ChunkUploadService {
     /** 合并尾部建立独立检查点。保留普通队列供 ABORT 恢复，但禁止其穿过冻结边界。 */
     private boolean transferPaused;
     private CompletableFuture<ControlMessage> lastRequest;
+    /** lastRequest 是单列时记录坐标，批量请求的成员由 inFlightBatch 管理。 */
+    private ChunkKey lastSingleKey;
 
     private volatile boolean shutdown;
 
@@ -175,7 +180,7 @@ public final class ChunkUploadService {
         PresyncTaps.offer(key, tag);
         synchronized (queue) {
             // 与 shutdown() 竞争时以锁内状态为准，避免关停清空后又留下孤立快照。
-            if (shutdown) {
+            if (shutdown || (!exitFrozen && releasing.contains(key))) {
                 return;
             }
             CompoundTag snapshot = tag.copy();
@@ -358,6 +363,7 @@ public final class ChunkUploadService {
             markSent(candidate);
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_UPLOAD, json, candidate.gzip()));
+            lastSingleKey = candidate.key();
             lastRequest = responseFuture;
         }
         ControlMessage response = responseFuture
@@ -442,10 +448,17 @@ public final class ChunkUploadService {
             if (shutdown || exitFrozen || transferPaused || inFlightBatch != pending) {
                 return;
             }
+            // 已经发送过的批次可能因丢失 ACK 停在重试队列。只要有一列进入最终释放，
+            // 就不能重放旧帧。其他列的当前快照仍在 queue，下一轮按新序号重新组批。
+            if (pending.candidates().stream().anyMatch(candidate -> releasing.contains(candidate.key()))) {
+                abandonBatch();
+                return;
+            }
             pending.candidates().forEach(this::markSent);
             responseFuture = conn.request(ControlMessage.of(
                     MessageType.CHUNK_DATA_BATCH, json, pending.encoded()));
             inFlightBatchRequest = responseFuture;
+            lastSingleKey = null;
             lastRequest = responseFuture;
         }
         ControlMessage response;
@@ -625,6 +638,39 @@ public final class ChunkUploadService {
     }
 
     /**
+     * 最终释放和实时上行在中心使用不同的 IO 队列。只在释放 ACK 后 forget 太晚，
+     * 旧存盘可能先被编入另一个批次，等中心执行时已经交权，导致整批被拒绝。
+     * 在实际发包锁内摘掉普通待发项，保留未确认快照供预卸载、迁移或断线隔离使用。
+     * 已发出的同列请求只异步等待一次，不阻塞主线程，也不阻挡无关坐标。
+     * 失败或超时不代表写入成功，最终态仍须由携带 NBT 的释放请求独立获得确认。
+     */
+    CompletableFuture<Void> prepareRelease(ChunkKey key) {
+        synchronized (queue) {
+            releasing.add(key);
+            queue.remove(key);
+            var pending = key.equals(lastSingleKey) ? lastRequest
+                    : batchContains(key) ? inFlightBatchRequest : null;
+            if (pending == null || pending.isDone()) return CompletableFuture.completedFuture(null);
+            // 只限制派生等待的时长。原始请求归发送线程及迁移屏障所有，不能取消或代填 ACK。
+            return pending.<Void>handle((response, failure) -> null)
+                    .completeOnTimeout(null, Protocol.REQUEST_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /** 以下两个批次操作都只在 queue 锁内调用。 */
+    private boolean batchContains(ChunkKey key) {
+        return inFlightBatch != null && inFlightBatch.candidates().stream()
+                .anyMatch(candidate -> candidate.key().equals(key));
+    }
+
+    private void abandonBatch() {
+        // 中心可能已经落盘，只是 ACK 丢失。载荷变化后不能复用原幂等键。
+        nextBatchSequence = Math.max(nextBatchSequence, Math.addExact(inFlightBatch.batch().sequence(), 1));
+        inFlightBatch = null;
+        inFlightBatchRequest = null;
+    }
+
+    /**
      * 原子遗忘一个区块的实时待发项与未确认快照。
      * <p>
      * 已安排的重试任务只会重新检查当前 queue，因此本方法返回后它不能复活这个 key；若请求
@@ -633,16 +679,11 @@ public final class ChunkUploadService {
     public void forget(ChunkKey key) {
         CompletableFuture<ControlMessage> requestToCancel = null;
         synchronized (queue) {
-            if (inFlightBatch != null && inFlightBatch.candidates().stream()
-                    .anyMatch(candidate -> candidate.key().equals(key))) {
-                // 服务端可能已经 force 了旧批次，只是 ACK 丢失。载荷发生变化后
-                // 绝不能复用原 sequence；留下空洞比把新内容绑定到旧幂等键安全。
-                nextBatchSequence = Math.max(nextBatchSequence,
-                        Math.addExact(inFlightBatch.batch().sequence(), 1));
-                inFlightBatch = null;
+            if (batchContains(key)) {
                 requestToCancel = inFlightBatchRequest;
-                inFlightBatchRequest = null;
+                abandonBatch();
             }
+            releasing.remove(key);
             queue.remove(key);
             unacknowledgedSnapshots.remove(key);
             durableHashes.remove(key);
@@ -709,6 +750,7 @@ public final class ChunkUploadService {
         synchronized (queue) {
             inFlightBatch = null;
             queue.clear();
+            releasing.clear();
             unacknowledgedSnapshots.clear();
             durableHashes.clear();
             sentVersions.clear();

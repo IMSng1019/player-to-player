@@ -227,6 +227,35 @@ class ChunkPreUnloadServiceTest {
     }
 
     @Test
+    void delayedRealtimeResponseCannotReleaseAfterRetirementOrLocalIsolation() {
+        for (boolean retire : new boolean[]{true, false}) {
+            var pending = new CompletableFuture<Void>();
+            var releases = new AtomicInteger();
+            var forgotten = new AtomicInteger();
+            var service = new ChunkPreUnloadService(
+                    key -> true, key -> true, key -> false, key -> pending,
+                    (key, payload) -> {
+                        releases.incrementAndGet();
+                        return CompletableFuture.completedFuture(null);
+                    },
+                    key -> forgotten.incrementAndGet(), ignored -> new byte[]{1}, Runnable::run,
+                    ignored -> { throw new AssertionError("已交权的旧服务不能发起重试"); });
+            var unloading = service.begin(KEY, false, this::snapshotFuture);
+            assertFalse(unloading.isDone());
+            assertEquals(0, releases.get(), "最终释放应该排在旧实时请求之后");
+            assertEquals(snapshot(), service.snapshotForTransfer(KEY), "等待时应允许预同步取得最后一帧");
+            var local = new java.util.HashMap<ChunkKey, CompoundTag>();
+            if (retire) service.retireAfterTransfer();
+            else service.sealForLocalExit(local::put);
+            assertTrue(unloading.isDone());
+            pending.complete(null);
+            assertEquals(0, releases.get());
+            assertEquals(retire ? 1 : 0, forgotten.get());
+            assertEquals(retire ? null : snapshot(), local.get(KEY));
+        }
+    }
+
+    @Test
     void localSnapshotFailureKeepsBarrierAndRetriesWithFreshSnapshot() {
         AtomicInteger snapshots = new AtomicInteger();
         AtomicInteger releases = new AtomicInteger();
@@ -235,6 +264,7 @@ class ChunkPreUnloadServiceTest {
                 ignored -> true,
                 ignored -> false,
                 ignored -> true,
+                ignored -> CompletableFuture.completedFuture(null),
                 (key, payload) -> {
                     releases.incrementAndGet();
                     return CompletableFuture.completedFuture(null);

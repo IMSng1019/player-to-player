@@ -5,6 +5,7 @@ import imsng.player_to_player.netproto.ControlConnection;
 import imsng.player_to_player.netproto.ControlMessage;
 import imsng.player_to_player.netproto.MessageType;
 import imsng.player_to_player.registry.ChunkKey;
+import net.minecraft.nbt.CompoundTag;
 import org.junit.jupiter.api.Test;
 
 import java.net.SocketAddress;
@@ -80,6 +81,55 @@ class ChunkClaimClientReleaseTest {
             UUID.fromString("9207ce8d-2b04-4fd8-a9f7-a437ce1211a0");
     private static final ChunkKey KEY =
             new ChunkKey("minecraft:overworld", -7, 0);
+
+    @Test
+    void pendingReleaseCannotPutOldSavesIntoAnotherColumnsBatch() throws Exception {
+        // 模拟卸载先被中心执行，正回执还在路上，IO 线程此时才从普通存盘队列取数。
+        var releaseAck = new CompletableFuture<ControlMessage>();
+        var claimsConnection = new FakeConnection();
+        claimsConnection.responses.add(claimResponse(true));
+        claimsConnection.responses.add(releaseAck);
+        var claims = new ChunkClaimClient(claimsConnection, GROUP_ID, 1);
+        claims.claimWithRetry(KEY).join();
+
+        var other = new ChunkKey(KEY.dimension(), KEY.x() + 1, KEY.z());
+        var sends = new ArrayList<ControlMessage>();
+        var realtime = new FakeConnection() {
+            @Override public CompletableFuture<ControlMessage> request(ControlMessage message) {
+                sends.add(message);
+                var reply = new JsonObject();
+                reply.addProperty("written", true);
+                return CompletableFuture.completedFuture(ControlMessage.of(message.type(), reply));
+            }
+        };
+        var work = new ArrayDeque<Runnable>();
+        var uploads = new ChunkUploadService(realtime, GROUP_ID, work::add, work::add, key -> true);
+        var unloads = new ChunkPreUnloadService(claims, uploads);
+        var old = new CompoundTag();
+        old.putInt("stock", 12);
+        var last = old.copy();
+        last.putInt("stock", 21);
+        uploads.enqueue(KEY, old);
+        uploads.enqueue(other, old);
+        var barrier = unloads.begin(KEY, false, () -> CompletableFuture.completedFuture(last));
+        assertTrue(claimsConnection.awaitRequests(2));
+        assertEquals(MessageType.CHUNK_RELEASE, claimsConnection.requests.get(1).type());
+        assertTrue(claimsConnection.requests.get(1).binary().length > 0);
+        work.remove().run();
+        assertEquals(1, sends.size());
+        assertEquals(MessageType.CHUNK_DATA_UPLOAD, sends.get(0).type(),
+                "释放已发出，不能再混入同坐标旧快照导致其他列也被拒绝");
+        assertEquals(other.x(), sends.get(0).json().get("x").getAsInt());
+        assertFalse(barrier.isDone());
+        assertEquals(last, unloads.snapshotForTransfer(KEY));
+        assertTrue(uploads.hasUnacknowledged(KEY), "正式释放确认前仍要保留本地依据");
+
+        releaseAck.complete(releaseAck(true, true).join());
+        barrier.get(5, TimeUnit.SECONDS);
+        assertFalse(uploads.hasUnacknowledged(KEY));
+        assertFalse(claims.isClaimed(KEY));
+        assertTrue(work.isEmpty());
+    }
 
     @Test
     void claimWithoutServerDataRequiresInitialWriteUntilServerDataIsKnown() {

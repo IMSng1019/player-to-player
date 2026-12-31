@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -169,6 +170,73 @@ class ChunkUploadServiceTest {
         assertNull(service.latestUnacknowledged(KEY));
         assertNull(service.latestUnacknowledged(second));
         assertNull(service.latestUnacknowledged(third));
+    }
+
+    @Test
+    void releaseWaitsOnlyForTheAffectedRequestAndRetainsUncertainData() throws Exception {
+        for (boolean batch : new boolean[]{false, true}) {
+            var other = new ChunkKey(KEY.dimension(), KEY.x() + 1, KEY.z());
+            var untouched = new ChunkKey(KEY.dimension(), KEY.x() + 2, KEY.z());
+            var pending = new CompletableFuture<ControlMessage>();
+            var connection = new FakeConnection();
+            connection.responses.add(pending);
+            var work = new ArrayDeque<Runnable>();
+            var uploads = new ChunkUploadService(connection, GROUP_ID, work::add, ignored -> { }, key -> true);
+            uploads.enqueue(KEY, chunkAt(12));
+            if (batch) uploads.enqueue(other, chunkAt(other, 7));
+            var running = CompletableFuture.runAsync(work.remove());
+            try {
+                assertTrue(connection.awaitRequests(1));
+                var drained = uploads.prepareRelease(KEY);
+                assertFalse(drained.isDone(), "同列的最终释放不能越过正在处理的实时请求");
+                assertTrue(uploads.prepareRelease(untouched).isDone(), "其他列仍可并行卸载");
+                if (batch) assertFalse(uploads.prepareRelease(other).isDone());
+                pending.completeExceptionally(new java.io.IOException("ack lost"));
+                drained.get(5, TimeUnit.SECONDS);
+                running.get(5, TimeUnit.SECONDS);
+                assertEquals(chunkAt(12), uploads.latestUnacknowledged(KEY));
+                // 正常路径的晚到存盘不能取代释放帧，离线退出仍需保留最后一次快照。
+                uploads.enqueue(KEY, chunkAt(14));
+                assertTrue(work.isEmpty());
+                uploads.freezeForExit();
+                uploads.enqueue(KEY, chunkAt(21));
+                assertEquals(chunkAt(21), uploads.latestUnacknowledged(KEY));
+            } finally {
+                pending.cancel(false);
+                uploads.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void releaseStopsLostBatchReplayBeforeFinalAckAndAllowsLaterReclaim() {
+        var other = new ChunkKey(KEY.dimension(), KEY.x() + 1, KEY.z());
+        var third = new ChunkKey(KEY.dimension(), KEY.x() + 2, KEY.z());
+        var connection = new FakeConnection();
+        connection.responses.add(CompletableFuture.failedFuture(new java.io.IOException("ack lost")));
+        connection.responses.add(batchSuccess());
+        connection.responses.add(success());
+        var work = new ArrayDeque<Runnable>();
+        var uploads = new ChunkUploadService(connection, GROUP_ID, work::add, work::add, key -> true);
+        uploads.enqueue(KEY, chunkAt(12));
+        uploads.enqueue(other, chunkAt(other, 2));
+        uploads.enqueue(third, chunkAt(third, 3));
+        work.remove().run();
+        assertTrue(uploads.prepareRelease(KEY).isDone());
+        work.remove().run();
+        work.remove().run();
+        var first = connection.messages.remove();
+        var retry = connection.messages.remove();
+        assertEquals(first.json().get("sequence").getAsInt() + 1, retry.json().get("sequence").getAsInt());
+        assertEquals(Set.of(other, third), ChunkDeltaBatch.decode(retry.binary()).deltas().stream()
+                .map(ChunkDelta::key).collect(java.util.stream.Collectors.toSet()));
+        assertEquals(chunkAt(12), uploads.latestUnacknowledged(KEY));
+        assertNull(uploads.latestUnacknowledged(other));
+        uploads.forget(KEY);
+        uploads.enqueue(KEY, chunkAt(21));
+        work.remove().run();
+        assertNull(uploads.latestUnacknowledged(KEY));
+        assertEquals(3, connection.requests.get());
     }
 
     @Test

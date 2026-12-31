@@ -37,6 +37,7 @@ public final class ChunkPreUnloadService {
     private final Predicate<ChunkKey> claimedPredicate;
     private final Predicate<ChunkKey> unacknowledgedPredicate;
     private final Predicate<ChunkKey> initialWritePredicate;
+    private final Function<ChunkKey, CompletableFuture<Void>> drainUploads;
     private final BiFunction<ChunkKey, byte[], CompletableFuture<Void>> releaser;
     private final Consumer<ChunkKey> uploadForgetter;
     private final Function<CompoundTag, byte[]> compressor;
@@ -70,6 +71,7 @@ public final class ChunkPreUnloadService {
         this(claims::isClaimed,
                 uploads::hasUnacknowledged,
                 claims::requiresInitialWrite,
+                uploads::prepareRelease,
                 (key, bytes) -> DurableTicks.drained().thenCompose(ignored -> claims.releaseWhenConfirmed(key, bytes)),
                 uploads::forget,
                 ChunkUploadService::compress,
@@ -89,6 +91,7 @@ public final class ChunkPreUnloadService {
             Function<CompoundTag, byte[]> compressor,
             Executor compressionExecutor) {
         this(claimedPredicate, unacknowledgedPredicate, initialWritePredicate,
+                ignored -> CompletableFuture.completedFuture(null),
                 releaser, uploadForgetter, compressor, compressionExecutor,
                 task -> ThreadPools.scheduler().schedule(task, 1, TimeUnit.SECONDS));
     }
@@ -97,6 +100,7 @@ public final class ChunkPreUnloadService {
             Predicate<ChunkKey> claimedPredicate,
             Predicate<ChunkKey> unacknowledgedPredicate,
             Predicate<ChunkKey> initialWritePredicate,
+            Function<ChunkKey, CompletableFuture<Void>> drainUploads,
             BiFunction<ChunkKey, byte[], CompletableFuture<Void>> releaser,
             Consumer<ChunkKey> uploadForgetter,
             Function<CompoundTag, byte[]> compressor,
@@ -107,6 +111,7 @@ public final class ChunkPreUnloadService {
                 unacknowledgedPredicate, "unacknowledgedPredicate");
         this.initialWritePredicate = Objects.requireNonNull(
                 initialWritePredicate, "initialWritePredicate");
+        this.drainUploads = Objects.requireNonNull(drainUploads, "drainUploads");
         this.releaser = Objects.requireNonNull(releaser, "releaser");
         this.uploadForgetter = Objects.requireNonNull(uploadForgetter, "uploadForgetter");
         this.compressor = Objects.requireNonNull(compressor, "compressor");
@@ -130,6 +135,7 @@ public final class ChunkPreUnloadService {
         Objects.requireNonNull(snapshotSupplier, "snapshotSupplier");
 
         CompletableFuture<Void> barrier;
+        CompletableFuture<Void> uploadsDone;
         synchronized (lock) {
             if (shutdown) {
                 return CompletableFuture.failedFuture(
@@ -146,16 +152,19 @@ public final class ChunkPreUnloadService {
             }
             barrier = new CompletableFuture<>();
             barriers.put(key, barrier);
+            // 只在建立新屏障时封住普通发包。最终快照与压缩可以同时进行，本地失败
+            // 后重试也共用这次等待，不能重开实时上行或提前遗忘最后一个未确认版本。
+            uploadsDone = drainUploads.apply(key);
         }
 
-        attempt(key, unsaved, snapshotSupplier, barrier);
+        attempt(key, unsaved, snapshotSupplier, barrier, uploadsDone);
         return barrier;
     }
 
     /** 执行一次本地快照/压缩，再交给 ChunkClaimClient 的可靠释放循环。 */
     private void attempt(ChunkKey key, boolean unsaved,
                          Supplier<CompletableFuture<CompoundTag>> snapshotSupplier,
-                         CompletableFuture<Void> barrier) {
+                         CompletableFuture<Void> barrier, CompletableFuture<Void> uploadsDone) {
         synchronized (lock) {
             if (barriers.get(key) != barrier || shutdown) {
                 return;
@@ -197,7 +206,7 @@ public final class ChunkPreUnloadService {
                 payloadFuture = CompletableFuture.completedFuture(null);
             }
 
-            payloadFuture.thenCompose(payload -> {
+            payloadFuture.thenCombine(uploadsDone, (payload, ignored) -> payload).thenCompose(payload -> {
                 synchronized (lock) {
                     // 已提交的迁移会主动结束旧屏障；迟到的快照/压缩结果只能被丢弃，
                     // 不能再对新主拥有的区块发送旧 release。
@@ -212,10 +221,10 @@ public final class ChunkPreUnloadService {
                     completeSuccessfully(key, barrier);
                     return;
                 }
-                retryAfterLocalFailure(key, unsaved, snapshotSupplier, barrier, error);
+                retryAfterLocalFailure(key, unsaved, snapshotSupplier, barrier, uploadsDone, error);
             });
         } catch (Throwable error) {
-            retryAfterLocalFailure(key, unsaved, snapshotSupplier, barrier, error);
+            retryAfterLocalFailure(key, unsaved, snapshotSupplier, barrier, uploadsDone, error);
         }
     }
 
@@ -226,7 +235,7 @@ public final class ChunkPreUnloadService {
     private void retryAfterLocalFailure(
             ChunkKey key, boolean unsaved,
             Supplier<CompletableFuture<CompoundTag>> snapshotSupplier,
-            CompletableFuture<Void> barrier, Throwable error) {
+            CompletableFuture<Void> barrier, CompletableFuture<Void> uploadsDone, Throwable error) {
         int retryCount;
         synchronized (lock) {
             if (barriers.get(key) != barrier || shutdown) {
@@ -245,12 +254,12 @@ public final class ChunkPreUnloadService {
                     retryCount, key.asString(), error);
         }
         try {
-            retryScheduler.accept(() -> attempt(key, unsaved, snapshotSupplier, barrier));
+            retryScheduler.accept(() -> attempt(key, unsaved, snapshotSupplier, barrier, uploadsDone));
         } catch (RuntimeException schedulingError) {
             // scheduler 短暂拒绝时保持屏障未完成；使用公共 scheduler 再做一次兜底，避免
             // 因单次 RejectedExecutionException 永久失去重试任务。
             ThreadPools.scheduler().schedule(
-                    () -> attempt(key, unsaved, snapshotSupplier, barrier),
+                    () -> attempt(key, unsaved, snapshotSupplier, barrier, uploadsDone),
                     1, TimeUnit.SECONDS);
         }
     }
