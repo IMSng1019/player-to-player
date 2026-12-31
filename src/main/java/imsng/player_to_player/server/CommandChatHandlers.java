@@ -37,6 +37,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -234,9 +235,8 @@ public final class CommandChatHandlers {
         if (normalized.startsWith("/")) {
             normalized = normalized.substring(1);
         }
-        if ("list".equals(normalized)) {
-            return CompletableFuture.completedFuture(buildPlayerList());
-        }
+        String online = playerListResponse(normalized, players);
+        if (online != null) return CompletableFuture.completedFuture(online);
         if (normalized.startsWith("forceload ") || normalized.startsWith("minecraft:forceload ")) {
             var parsed = server.getCommands().getDispatcher().parse(normalized, source);
             var query = ForcedLoadQuery.parse(normalized, parsed, source.getLevel().dimension().location().toString());
@@ -381,10 +381,10 @@ public final class CommandChatHandlers {
         LOGGER.info("指令上链: 玩家 {} (组 {}) /{} perm={}",
                 playerName, originGroup, command, realPermission);
 
-        String[] tokens = command.split("\\s+");
         // ---- 特例一：/list —— 玩家表直接应答（规范：玩家表如同原版统计玩家）----
-        if (tokens.length == 1 && "list".equalsIgnoreCase(tokens[0])) {
-            replyMessage(conn, msg, buildPlayerList());
+        String online = playerListResponse(command, players);
+        if (online != null) {
+            replyMessage(conn, msg, online);
             return;
         }
         var query = ForcedLoadQuery.parse(command, parse, source.getLevel().dimension().location().toString());
@@ -401,12 +401,14 @@ public final class CommandChatHandlers {
             if (teleport.rejection() != null) {
                 replyMessage(conn, msg, teleport.rejection());
             } else {
+                ControlConnection author = HelloHandler.connectionOf(playerUuid);
                 forwardTeleport(teleport, playerName, realPermission, conn)
-                        .thenAccept(text -> replyMessage(conn, msg, text));
+                        .thenAccept(text -> replyAfterTeleport(conn, msg, author, groups, originGroup, text));
             }
             return;
         }
         // ---- 特例三：/msg|/tell|/w <玩家名> <内容> —— 跨组私聊投递 ----
+        String[] tokens = command.split("\\s+");
         if (tokens.length >= 3 && ("msg".equalsIgnoreCase(tokens[0])
                 || "tell".equalsIgnoreCase(tokens[0]) || "w".equalsIgnoreCase(tokens[0]))) {
             PlayerTable.PlayerEntry target = players.byName(tokens[1]);
@@ -638,12 +640,21 @@ public final class CommandChatHandlers {
     private record Target(ControlConnection conn, boolean origin) {
     }
 
-    /** 在线玩家清单（/list 应答文本；玩家表由 HELLO 声明建立，断连即移除）。 */
-    private String buildPlayerList() {
-        Map<UUID, PlayerTable.PlayerEntry> snapshot = players.snapshot();
+    /**
+     * 玩家、控制台和 RCON 共用同一份中心名单。若把 list uuids 广播给计算服，
+     * 首个成功回执只能列出那个组的成员。其他子命令仍交回原来的权限和路由流程。
+     */
+    static String playerListResponse(String command, PlayerTable players) {
+        if (!command.startsWith("list")) return null;
+        String[] parts = command.strip().split(" +", 3);
+        boolean uuids = parts.length == 2 && parts[1].equals("uuids");
+        if (!parts[0].equals("list") || (parts.length != 1 && !uuids)) return null;
+        var snapshot = players.snapshot().values().stream()
+                .sorted(Comparator.comparing(PlayerTable.PlayerEntry::playerName, String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(PlayerTable.PlayerEntry::playerId)).toList();
         StringJoiner names = new StringJoiner(", ");
-        for (PlayerTable.PlayerEntry entry : snapshot.values()) {
-            names.add(entry.playerName());
+        for (var entry : snapshot) {
+            names.add(uuids ? entry.playerName() + " (" + entry.playerId() + ")" : entry.playerName());
         }
         return "当前共有 " + snapshot.size() + " 名玩家在线: " + names;
     }
@@ -774,6 +785,29 @@ public final class CommandChatHandlers {
         } catch (Exception e) {
             return null; // 入站不可信
         }
+    }
+
+    /**
+     * TP 可能恰好触发合并或分离。发起者在旧组的游戏连接已拆除时，回给旧计算服的文本
+     * 会丢失，或在以后回到该组时才出现。只把文本投给发令时那条仍有效的玩家控制连接，
+     * 另用空文本结束主端原来的请求。接替者、同名玩家和本次传送的其他目标都无权接收。
+     */
+    static void replyAfterTeleport(ControlConnection conn, ControlMessage msg, ControlConnection author,
+                                   GroupTable groups, UUID originalGroup, String message) {
+        if (author != null) {
+            UUID id = author.peerId();
+            UUID currentGroup = id == null ? null : groups.groupOf(id);
+            if (currentGroup == null || !author.isOpen() || author != HelloHandler.connectionOf(id)) {
+                message = "";
+            } else if (!currentGroup.equals(originalGroup) && ConnectionIdentity.supportsCommandFeedback(id)) {
+                JsonObject feedback = new JsonObject();
+                feedback.addProperty("feedbackTo", id.toString());
+                feedback.addProperty("message", message);
+                author.send(ControlMessage.of(MessageType.COMMAND_RELAY, feedback));
+                message = "";
+            }
+        }
+        replyMessage(conn, msg, message);
     }
 
     private static void replyMessage(ControlConnection conn, ControlMessage msg, String message) {

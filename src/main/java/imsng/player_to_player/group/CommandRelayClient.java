@@ -387,50 +387,59 @@ public final class CommandRelayClient {
 
     /** 注册入站 COMMAND_RELAY 处理器（世界会话建立时挂到控制连接上）。 */
     public static void register(HandlerRegistry reg) {
-        reg.on(MessageType.COMMAND_RELAY, (conn, msg) -> {
-            if (!JsonUtil.getBoolean(msg.json(), "execute", false)) {
-                return; // 上送应答经 _rid 直达 future，不会进 handler；防御性忽略
-            }
-            MinecraftServer server = GroupRuntime.server();
-            String command = JsonUtil.getString(msg.json(), "command", "").trim();
-            if (command.isEmpty() || command.length() > MAX_COMMAND_LENGTH) {
-                reply(conn, msg, false, "指令不可执行");
+        reg.on(MessageType.COMMAND_RELAY, (conn, msg) -> receive(conn, msg, GroupRuntime.server()));
+    }
+
+    /**
+     * 父进程确认尚未向任何计算服转交这次请求。复用计算服尚未启动时的参数检查和应答，
+     * 不把客户端本地世界当成执行目标。单向通知和已超时请求的迟到回执均不需要回应。
+     */
+    public static void replyWhileSwitching(ControlConnection conn, ControlMessage msg) {
+        if (msg.hasRid()) receive(conn, msg, null);
+    }
+
+    private static void receive(ControlConnection conn, ControlMessage msg, MinecraftServer server) {
+        if (!JsonUtil.getBoolean(msg.json(), "execute", false)) {
+            return; // 上送应答经 _rid 直达 future，不会进 handler；防御性忽略
+        }
+        String command = JsonUtil.getString(msg.json(), "command", "").trim();
+        if (command.isEmpty() || command.length() > MAX_COMMAND_LENGTH) {
+            reply(conn, msg, false, "指令不可执行");
+            return;
+        }
+        TeleportTarget target;
+        try {
+            target = TeleportTarget.parse(msg.json());
+        } catch (IllegalArgumentException malformed) {
+            reply(conn, msg, false, "传送玩家或目标区块无效");
+            return;
+        }
+        if (server == null) {
+            if (target != null) conn.send(pendingTeleport(msg));
+            else reply(conn, msg, false, "组世界正在切换，指令未执行");
+            return;
+        }
+        boolean origin = JsonUtil.getBoolean(msg.json(), "origin", false);
+        String sourceName = JsonUtil.getString(msg.json(), "sourceName", "?");
+        UUID sourceUuid = parseUuid(JsonUtil.getString(msg.json(), "sourceUuid", ""));
+        String dimension = JsonUtil.getString(msg.json(), "dimension", "minecraft:overworld");
+        // 权限：信任服务端下发值（物理服务端 ops 名单是权威），本地再钳制一次
+        int permission = Math.max(0, Math.min(FORWARD_PERMISSION_CAP,
+                JsonUtil.getInt(msg.json(), "permissionLevel", 0)));
+        if (!DurableTicks.enabled()) {
+            server.execute(() -> execute(server, conn, msg, command, origin,
+                    sourceUuid, sourceName, dimension, permission, target));
+            return;
+        }
+        // 中心请求有时限。积压的旧指令不能在调用方超时、重试或完成交接后才落地。
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        server.execute(() -> DurableTicks.input(server, () -> {
+            if (System.nanoTime() - deadline >= 0 || GroupRuntime.server() != server || !conn.isOpen()) {
+                if (conn.isOpen()) reply(conn, msg, false, "原组已切换或等待提交超时，未执行指令");
                 return;
             }
-            TeleportTarget target;
-            try {
-                target = TeleportTarget.parse(msg.json());
-            } catch (IllegalArgumentException malformed) {
-                reply(conn, msg, false, "传送玩家或目标区块无效");
-                return;
-            }
-            if (server == null) {
-                if (target != null) conn.send(pendingTeleport(msg));
-                else reply(conn, msg, false, "指令不可执行");
-                return;
-            }
-            boolean origin = JsonUtil.getBoolean(msg.json(), "origin", false);
-            String sourceName = JsonUtil.getString(msg.json(), "sourceName", "?");
-            UUID sourceUuid = parseUuid(JsonUtil.getString(msg.json(), "sourceUuid", ""));
-            String dimension = JsonUtil.getString(msg.json(), "dimension", "minecraft:overworld");
-            // 权限：信任服务端下发值（物理服务端 ops 名单是权威），本地再钳制一次
-            int permission = Math.max(0, Math.min(FORWARD_PERMISSION_CAP,
-                    JsonUtil.getInt(msg.json(), "permissionLevel", 0)));
-            if (!DurableTicks.enabled()) {
-                server.execute(() -> execute(server, conn, msg, command, origin,
-                        sourceUuid, sourceName, dimension, permission, target));
-                return;
-            }
-            // 中心请求有时限。积压的旧指令不能在调用方超时、重试或完成交接后才落地。
-            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-            server.execute(() -> DurableTicks.input(server, () -> {
-                if (System.nanoTime() - deadline >= 0 || GroupRuntime.server() != server || !conn.isOpen()) {
-                    if (conn.isOpen()) reply(conn, msg, false, "原组已切换或等待提交超时，未执行指令");
-                    return;
-                }
-                execute(server, conn, msg, command, origin, sourceUuid, sourceName, dimension, permission, target);
-            }));
-        });
+            execute(server, conn, msg, command, origin, sourceUuid, sourceName, dimension, permission, target);
+        }));
     }
 
     /** 转发执行实现（集成服务端主线程）。 */
@@ -445,7 +454,12 @@ public final class CommandRelayClient {
                 reply(conn, msg, false, "目标维度不存在，未执行传送");
                 return;
             }
-            boolean present = server.getPlayerList().getPlayer(target.player()) != null;
+            // 玩家表出现早于实际落地。VMP 等异步登录实现会暂时置 wonGame，并在区块就绪后
+            // 补做原登录位置的传送和入世。若抢先执行 TP，回执会报成功，但落点又被旧坐标覆盖。
+            // 核对的是玩家当前所在维度（可能不同于目标维度），只读实体索引，不加载区块。
+            ServerPlayer player = server.getPlayerList().getPlayer(target.player());
+            boolean present = player != null && !player.wonGame && !player.isRemoved()
+                    && player.serverLevel().getEntity(target.player()) == player;
             if (!prepareDestination(server, level, key, present)) {
                 var claims = GroupRuntime.claims();
                 // 仅报告等待类别，保留原请求编号。中心只在明确未执行时重试，绝不信任远端提供的提示文本。

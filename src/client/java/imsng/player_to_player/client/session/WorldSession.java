@@ -814,7 +814,7 @@ public final class WorldSession {
         hello.addProperty("runtimeHash", EnvironmentPreflightClient.activeRuntimeHash());
         // 指令路由能力位：服务端据此决定是否按"全量上链"语义处理上送
         //（缺省 0 = 老客户端语义；新服务端会忽略未声明的上送，避免重复执行）
-        hello.addProperty("commandRouting", 1);
+        hello.addProperty("commandRouting", Protocol.COMMAND_ROUTING);
         // 本进程可在计算服重载期间继续接收跨组公聊。旧中心忽略此能力位。
         hello.addProperty("directChat", true);
 

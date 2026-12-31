@@ -87,6 +87,65 @@ class CommandRoutingTest {
     }
 
     @Test
+    @DisplayName("选择器的空间条件不因空白而改变，也不能把名称和分数项误读成坐标")
+    void spatialSelectorsFollowVanillaParsing() {
+        for (String selector : List.of("@a[distance = ..16]", "@a[ x = 20 ]", "@e[dx = 5]",
+                "@a[sort = nearest]", "@e[sort = furthest]")) {
+            assertTrue(analyze("tag " + selector + " add nearby", 4).contextBound(), selector);
+        }
+        // 这些文本过去分别误中 x= 和 y=，远端满足条件的实体会被漏掉。
+        assertFalse(analyze("tag @a[scores={box=1}] add ranked", 4).contextBound());
+        assertFalse(analyze("tag @a[name=\"key=value\"] add named", 4).contextBound());
+        assertFalse(analyze("tag @e[name=\"foo,sort=nearest,bar\"] add named", 4).contextBound());
+        assertFalse(analyze("tag @e[nbt={Tags:[\"foo,sort=furthest,bar\"]}] add named", 4).contextBound());
+        assertTrue(analyze("tag @e[name=\"foo,sort=nearest,bar\",sort = nearest] add named", 4).contextBound());
+    }
+
+    @Test
+    @DisplayName("选择器数量上限只能应用一次，具名玩家和 UUID 仍可由各组查找")
+    void boundedSelectionNeverMultipliesItsLimitAcrossGroups() {
+        assertTrue(analyze("tag @a[limit=1] add one", 4).contextBound());
+        assertTrue(analyze("tag @e[sort=random,limit = 3] add sample", 4).contextBound());
+        assertFalse(analyze("tag Alice add named", 4).contextBound());
+        assertFalse(analyze("tag 4deb259a-7fb8-4a3d-8142-21cc72a9e993 add named", 4).contextBound());
+    }
+
+    @Test
+    @DisplayName("execute as 已重新指定实体，后续 @s 指代各组匹配的执行者")
+    void executeAsRebindsSelfForTheRestOfTheCommand() {
+        for (String command : List.of("execute as @a run tag @s add field",
+                "execute as Alice run give @s diamond",
+                "execute as @a[tag=online] at @s run give @s bread 3",
+                "execute anchored feet as @a run give @s bread 3",
+                "execute as @a run execute as @s run experience query @s levels",
+                "execute as @e[type=minecraft:cow] run tag @s[tag=!done] add done")) {
+            assertFalse(analyze(command, 4).contextBound(), command);
+        }
+    }
+
+    @Test
+    @DisplayName("更新执行实体不能取消发起者、位置、维度或函数体的限制")
+    void executeAsCannotOverrideOtherDependencies() {
+        for (String command : List.of("execute as @s run tag @s add own",
+                "execute at @a run tag @s add own",
+                "execute positioned as @a run give @s bread",
+                "execute rotated as @a run give @s bread",
+                "execute as @p run tag @s add nearby",
+                "execute as @a[distance = ..4] run tag @s add nearby",
+                "execute as @a[limit=1] run tag @s add one",
+                "execute at @s as @a run tag @s add near",
+                "execute as @a run tag @s[distance=..8] add near",
+                "execute as @a run give @p diamond",
+                "execute as @a run setblock ~ ~ ~ stone",
+                "execute as @a at @s run setblock 1 64 2 stone",
+                "execute as @a run spawnpoint @s",
+                "execute as @a run function mypack:test",
+                "execute as @a in minecraft:the_nether run tag @s add test")) {
+            assertTrue(analyze(command, 4).contextBound(), command);
+        }
+    }
+
+    @Test
     @DisplayName("缺省位置/缺省目标：目标或落点默认就是执行者本人，只落发起组")
     void defaultedContextArgumentsAreContext() {
         assertTrue(analyze("summon zombie", 4).contextBound(), "/summon zombie 落在执行者位置");

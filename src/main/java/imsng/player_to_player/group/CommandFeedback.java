@@ -3,9 +3,6 @@ package imsng.player_to_player.group;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.network.chat.Component;
 
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-
 /**
  * 收集指令反馈文本的 {@link CommandSource}（双侧共用）。
  *
@@ -22,23 +19,31 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * <p>行数与总长有上限：回执是给玩家看的一句话，不做控制台级全量转储；
  * {@code shouldInformAdmins=false} 保证别的组的指令不会打扰本组管理员的控制台。</p>
  *
- * <p>线程模型：{@link CopyOnWriteArrayList} 写（指令执行线程）读（回包线程）安全，无锁。</p>
+ * <p>指令线程写入、回包线程读取。文本和截断状态在同一把锁下发布。</p>
  */
 public final class CommandFeedback implements CommandSource {
 
     /** 回传的最大行数。 */
     private static final int MAX_LINES = 8;
 
-    /** 回传文本的总长上限（字符）。 */
-    private static final int MAX_CHARS = 512;
+    /** 容纳普通背包的 /data 输出。大型模组 NBT 仍有总长和行数限制。 */
+    static final int MAX_CHARS = 4096;
+    private static final String TRUNCATED = "…（输出已截断）";
 
-    private final List<String> lines = new CopyOnWriteArrayList<>();
+    private final StringBuilder text = new StringBuilder();
+    private int lines;
+    private boolean truncated;
 
     @Override
-    public void sendSystemMessage(Component component) {
-        if (lines.size() < MAX_LINES) {
-            lines.add(component.getString());
+    public synchronized void sendSystemMessage(Component component) {
+        if (truncated || lines == MAX_LINES) {
+            truncated = true;
+            return;
         }
+        if (lines++ > 0) text.append('\n');
+        // 多读一个字符就能判断是否超长，避免先展开、持有整份超大 NBT 文本。
+        text.append(component.getString(MAX_CHARS + 1 - text.length()));
+        truncated = text.length() > MAX_CHARS;
     }
 
     @Override
@@ -57,8 +62,11 @@ public final class CommandFeedback implements CommandSource {
     }
 
     /** 已收集文本（换行连接，截断到上限）；无输出返回空串。 */
-    public String joined() {
-        String joined = String.join("\n", lines);
-        return joined.length() > MAX_CHARS ? joined.substring(0, MAX_CHARS) : joined;
+    public synchronized String joined() {
+        if (!truncated) return text.toString();
+        int end = Math.min(text.length(), MAX_CHARS - TRUNCATED.length());
+        // 若截断点正好在 UTF-16 代理对中间，整对留在省略部分，避免回包编码成问号。
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) --end;
+        return text.substring(0, end) + TRUNCATED;
     }
 }

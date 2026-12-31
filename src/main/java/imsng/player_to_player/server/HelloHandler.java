@@ -190,7 +190,7 @@ public final class HelloHandler implements MessageHandler {
             if (exiting || !"client".equals(mode)) playSession = null;
             else if (playSession == null) playSession = UUID.randomUUID();
             ConnectionIdentity.declare(clientId, playerName,
-                    JsonUtil.getInt(json, "commandRouting", 0) >= 1,
+                    JsonUtil.getInt(json, "commandRouting", 0),
                     JsonUtil.getBoolean(json, "directChat", false), playSession);
             // 玩家表只登记玩家客户端：proxy_server 的连接也走 HELLO（名字固定为
             // proxy_server），登记进去会让 /list 把中转端算成在线玩家、
@@ -233,7 +233,7 @@ public final class HelloHandler implements MessageHandler {
         ack.addProperty("minFreeMemoryBytes", config.minFreeMemoryBytes);
         // 指令路由能力位（加性字段）：客户端只有在 ACK 里看到它才启用"全量上链"，
         // 否则保持老行为（本地执行 + 失败才上送）—— 混版本时双向都有安全网
-        ack.addProperty("commandRouting", 1);
+        ack.addProperty("commandRouting", Protocol.COMMAND_ROUTING);
         ack.addProperty("liveCompute", true);
         ack.addProperty("automaticPrimaryRecovery", config.automaticPrimaryRecovery);
         ack.addProperty("durableTickCommits", config.durableTickCommits);

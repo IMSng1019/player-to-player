@@ -157,7 +157,7 @@ public enum MessageType {
     // ------------------------------------------------ 指令与聊天路由 70-79（Phase 4）
     /**
      * 指令逐级传递（规范"服务器的指令处理"：副→主→中转→服务端→其他主→其他副）。
-     * 三种用法靠 JSON 字段区分，应答一律 reply 同类型（_rid 关联）：
+     * 各种用法靠 JSON 字段区分，请求一律 reply 同类型（_rid 关联）：
      * <ul>
      *   <li><b>上送</b> C→S（json: playerUuid, playerName, command, dimension, x, y, z）：
      *       玩家在聊天栏敲的<a>每一条</a>指令都由主客户端的集成服务端无条件上送
@@ -175,6 +175,9 @@ public enum MessageType {
      *       监视接管）。
      *       <b>handled 字段已废弃</b>（保留仅为向后兼容的读出方无感）：服务端一律置 true，
      *       客户端按 message/messageJson/action 决定显示与行为。</li>
+     *   <li><b>跨组传送反馈</b> S→C 单向通知（json: feedbackTo, message，无 _rid）：
+     *       仅发给声明 commandRouting &gt;= 2 且仍在线的原发令人。旧组的请求另回空文本，
+     *       此通知不允许携带执行指令，也不交给计算服执行。</li>
      * </ul>
      */
     COMMAND_RELAY(70),

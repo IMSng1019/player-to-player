@@ -6,6 +6,7 @@ import com.mojang.brigadier.context.ParsedArgument;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.arguments.DimensionArgument;
 import net.minecraft.commands.arguments.EntityArgument;
@@ -20,15 +21,15 @@ import net.minecraft.core.BlockPos;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * 指令分类（主/副客户端与物理服务端<b>共用</b>）：一条指令是否引用"执行上下文"，
  * 以及它引用了哪些方块坐标。这是 2026-10-15 定稿口径里两条守则的判定核心。
  *
  * <h2>形状规则（决策 2）</h2>
- * 凡引用执行上下文的指令 —— {@code @s}/{@code @p}/{@code @r}、相对/局部坐标
+ * 凡引用原始执行上下文的指令 —— 未经重新绑定的 {@code @s}、{@code @p}/{@code @r}、相对/局部坐标
  * （{@code ~}/{@code ^}）、以及<b>缺省位置或缺省目标</b>（如 {@code /summon zombie}、
  * {@code /gamemode creative}、裸 {@code /kill} —— 目标默认就是执行者本人）——
  * <b>只在发起组执行</b>，且指令源用发起玩家实体，原版语义（谁执行、以谁为中心）完整保留。
@@ -48,10 +49,9 @@ import java.util.Map;
  * <ul>
  *   <li>坐标参数：{@code Coordinates} 的 {@code isXRelative/isYRelative/isZRelative}
  *       （{@code ~} 与 {@code ^} 两种形式都为 true，已用 javap 核实）→ 上下文；</li>
- *   <li>选择器参数：{@code @s}（{@code EntitySelector.isSelfSelector()}）与
- *       {@code @p}/{@code @r}/带距离或坐标过滤的选择器（按实参原文判定，
- *       {@code EntitySelector} 的位置字段是私有的）→ 上下文；
- *       具名玩家与 {@code @a}/{@code @e}（无位置过滤）不依赖源，可全网各执行一次；</li>
+ *   <li>选择器参数：按原版解析结果判定空间约束、结果上限与执行实体。
+ *       {@code execute as} 改变后续的实体，{@code at} 只改变位置、朝向和维度。
+ *       具名玩家与不依赖源、无数量限制的 {@code @a}/{@code @e} 可交各组分别解析；</li>
  *   <li>缺省参数：解析路径的末节点挂着<b>未被消费</b>的位置类/实体类参数
  *       ⇒ 该指令会用执行者自己的位置或实体（如 {@code /summon zombie}、
  *       {@code /gamemode creative}）→ 上下文；</li>
@@ -74,6 +74,10 @@ public final class CommandRouting {
 
     /** /particle 的偏移量参数名（不是世界坐标）。 */
     private static final String DELTA_NODE = "delta";
+
+    /** 原版不公开排序器。仅位置排序还需要读选择器原文，选项等号两侧允许空白。 */
+    private static final Pattern POSITION_ORDER = Pattern.compile(
+            "(?:\\[|,)\\s*sort\\s*=\\s*(?:nearest|furthest)\\s*(?=,|\\])");
 
     /** 分类结果：是否引用执行上下文；引用的绝对方块坐标（可能为空）。 */
     public record Analysis(boolean contextBound, List<BlockPos> blockPositions) {
@@ -193,6 +197,8 @@ public final class CommandRouting {
             return Analysis.BROADCAST;
         }
         boolean contextBound = false;
+        boolean selfRebound = false;
+        boolean usesReboundSelf = false;
         List<BlockPos> positions = new ArrayList<>(2);
         try {
             String input = parse.getReader() != null ? parse.getReader().getString() : "";
@@ -246,12 +252,17 @@ public final class CommandRouting {
                         }
                         // 其余（旋转类：RotationArgument 的朝向、绝对旋转）与位置无关，忽略
                     } else if (value instanceof EntitySelector selector) {
-                        if (isContextSelector(selector, rangeText(input, argument))) {
+                        if (selector.isSelfSelector() && selfRebound && !selector.isWorldLimited()) {
+                            // 只消除这个 @s 对发起者身份的依赖。前面的 @p、距离条件等仍有效，
+                            // 尤其不能把 as @s 自己的目标当成已经由本次 as 选出的实体。
+                            usesReboundSelf = true;
+                        } else if (isContextSelector(selector, rangeText(input, argument))) {
                             contextBound = true;
                         }
                     }
                 }
                 contextBound |= hasDefaultedContextArgument(builder);
+                selfRebound |= rebindsSelf(builder);
             }
         } catch (RuntimeException e) {
             // 分类失败绝不能影响指令本身的执行：保守按"上下文指令"处理（只落发起组）。
@@ -261,7 +272,9 @@ public final class CommandRouting {
                     parse.getReader() != null ? parse.getReader().getString() : "?", e);
             return new Analysis(true, List.of());
         }
-        return new Analysis(contextBound, List.copyOf(positions));
+        // 带坐标的命令仍沿用原来的归属预检。执行实体与区块持有者可能不同，
+        // 不能因为 @s 已重新绑定就把执行交给没有该实体的组，或跨维度写入。
+        return new Analysis(contextBound || (usesReboundSelf && !positions.isEmpty()), List.copyOf(positions));
     }
 
     /**
@@ -296,32 +309,42 @@ public final class CommandRouting {
                 || type instanceof ColumnPosArgument || type instanceof Vec2Argument;
     }
 
-    /**
-     * 选择器是否引用执行上下文。
-     * <p>
-     * {@code @s} 用原版 API 判定；{@code @p}/{@code @r}（"最近/随机"必须知道源位置）
-     * 与带距离/坐标过滤的选择器按实参原文判定；具名玩家与 {@code @a}/{@code @e}
-     * 不依赖源，交给所有组各解析一次（既是用户口径，也复现"目标不在该组的那些组
-     * 报错、什么也不做"的兜底）。
-     */
+    /** 只识别 execute 的直接 as 分支。positioned as 和 rotated as 都不改变执行者。 */
+    private static boolean rebindsSelf(CommandContextBuilder<CommandSourceStack> builder) {
+        var nodes = builder.getNodes();
+        // 第一个分支有 [execute, as, targets] 三个节点，重定向回 execute 后只剩 [as, targets]。
+        int offset = "execute".equals(builder.getRootNode().getName()) ? 0 : 1;
+        return nodes.size() == offset + 2 && (offset == 0 || "execute".equals(nodes.get(0).getNode().getName()))
+                && nodes.get(offset).getNode() instanceof LiteralCommandNode<?> literal
+                && "as".equals(literal.getLiteral())
+                && nodes.get(offset + 1).getNode() instanceof ArgumentCommandNode<?, ?> targets
+                && targets.getType() instanceof EntityArgument;
+    }
+
+    /** 空间条件和有限结果集只能留在发起组，避免以各组出生点为中心，或重复应用 limit。 */
     private static boolean isContextSelector(EntitySelector selector, String text) {
-        if (selector.isSelfSelector()) {
-            return true; // @s
+        if (selector.isSelfSelector() || selector.isWorldLimited()) return true;
+        // 名字和 UUID 也至多返回一个实体，但同一目标只会在所属组匹配，不是选择器限额。
+        if (!selector.usesSelector()) return false;
+        if (selector.getMaxResults() != EntitySelector.INFINITE || text == null) return true;
+        if (text.startsWith("@p") || text.startsWith("@r")) return true;
+        if (!text.contains("sort")) return false;
+        // 名字和 NBT 字符串同样可以包含逗号、方括号或 sort=nearest。只在引号外匹配
+        // 排序选项，跳过转义引号，避免二次运行原版或第三方选择器的解析回调。
+        var order = POSITION_ORDER.matcher(text);
+        char quote = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if ((c == '[' || c == ',') && order.region(i, text.length()).lookingAt()) {
+                return true;
+            }
         }
-        if (text == null) {
-            return false;
-        }
-        String lower = text.toLowerCase(Locale.ROOT);
-        if (!lower.startsWith("@")) {
-            return false; // 具名玩家：绝对目标
-        }
-        if (lower.startsWith("@p") || lower.startsWith("@r")) {
-            return true; // 最近/随机：以源位置排序
-        }
-        return lower.contains("distance=") || lower.contains("x=") || lower.contains("y=")
-                || lower.contains("z=") || lower.contains("dx=") || lower.contains("dy=")
-                || lower.contains("dz=") || lower.contains("sort=nearest")
-                || lower.contains("sort=furthest");
+        return false;
     }
 
     /**

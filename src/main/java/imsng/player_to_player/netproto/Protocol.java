@@ -33,6 +33,9 @@ public final class Protocol {
     // 子服预同步采用 PSF1 有界帧，元数据屏障结束后再移交通道。
     public static final int VERSION = 15;
 
+    /** HELLO 的独立指令能力等级。1 支持集中路由，2 还能在换组后接收本次传送的单人回执。 */
+    public static final int COMMAND_ROUTING = 2;
+
     /** 单帧最大长度（16 MB）：超限视为恶意/损坏连接，立即断开。环境文件按块传输不会超过它。 */
     public static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
 

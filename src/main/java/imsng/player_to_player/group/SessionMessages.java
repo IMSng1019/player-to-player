@@ -64,6 +64,13 @@ public final class SessionMessages {
         enqueue(new Line(null, entry.name() + " " + action));
     }
 
+    /** 与组切换提示一起等到游戏连接就绪。只显示纯文本，不解析点击事件或执行任何指令。 */
+    public synchronized void commandFeedback(JsonObject json, UUID viewer) {
+        if (viewer == null || !viewer.toString().equals(JsonUtil.getString(json, "feedbackTo", ""))) return;
+        String text = JsonUtil.getString(json, "message", "");
+        if (!text.isBlank() && text.length() <= CommandFeedback.MAX_CHARS) enqueue(new Line(null, text));
+    }
+
     public synchronized void chat(JsonObject json) {
         String text = JsonUtil.getString(json, "text", "");
         String name = JsonUtil.getString(json, "playerName", "");

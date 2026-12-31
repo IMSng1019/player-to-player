@@ -165,6 +165,16 @@ public final class WorkerProcess {
         for (MessageType type : PUSH_TYPES) client.on(type, (connection, message) -> {
             if (registration.remote() != remote) return;
             if (type == MessageType.PERMISSION_RELAY && !cachePermissions(remote, message.json())) return;
+            if (type == MessageType.COMMAND_RELAY && message.json().has("feedbackTo")) {
+                // 换组后旧子服可能已退出。单人回执只进当前控制会话的显示队列，
+                // 不能与有号 RPC 或转发执行混用，尤其不能落入新主的命令执行入口。
+                synchronized (MEMBER_LOCK) {
+                    if (connection == remote && registration.remote() == remote && !message.hasRid()
+                            && !message.json().has("execute") && !message.json().has("command"))
+                        SessionMessages.SESSION.commandFeedback(message.json(), NodeContext.get().clientId());
+                }
+                return;
+            }
             if (type == MessageType.CHAT_RELAY && JsonUtil.getBoolean(message.json(), "directChat", false)) {
                 // 直达本玩家的公聊不能再转给子服。与控制会话切换共用锁，防旧世界迟到的消息串服。
                 synchronized (MEMBER_LOCK) {
@@ -175,7 +185,15 @@ public final class WorkerProcess {
                 return;
             }
             Session session = current;
-            if (session != null && session.remote == remote && !session.retired && session.rpc.connection() != null) {
+            var ipc = session != null && session.remote == remote && !session.retired ? session.rpc.connection() : null;
+            if (type == MessageType.COMMAND_RELAY && (ipc == null || !ipc.isOpen()
+                    || session.closing || session.cancelled || session.stopped.isDone())) {
+                // 中心可能刚公布分离/接替结果，而新主还在启动。只有确定没有下发给子进程时，
+                // 才能告知中心“尚未执行”。一旦进入 IPC，即使回执丢失也不能据此重发传送。
+                CommandRelayClient.replyWhileSwitching(connection, message);
+                return;
+            }
+            if (ipc != null) {
                 session.rpc.request(WorkerEnvelope.wrap("remote_push", message))
                         .exceptionally(error -> { LOGGER.error("子服控制消息执行失败: {}", type, error); return null; });
             }

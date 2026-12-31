@@ -37,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ConnectionIdentity {
 
     /** playSession 标识连续登录期间的临时游戏状态，不是认证凭证，不复用登录配对或退出令牌。 */
-    private record Declaration(String playerName, boolean commandRouting, boolean directChat, UUID playSession) {
+    private record Declaration(String playerName, int commandRouting, boolean directChat, UUID playSession) {
     }
 
     /** clientId → HELLO 声明（断连即清）。 */
@@ -56,13 +56,13 @@ public final class ConnectionIdentity {
     }
 
     static void declare(UUID clientId, String playerName, boolean commandRouting, boolean directChat) {
-        declare(clientId, playerName, commandRouting, directChat, UUID.randomUUID());
+        declare(clientId, playerName, commandRouting ? 1 : 0, directChat, UUID.randomUUID());
     }
 
-    static void declare(UUID clientId, String playerName, boolean commandRouting, boolean directChat, UUID playSession) {
+    static void declare(UUID clientId, String playerName, int commandRouting, boolean directChat, UUID playSession) {
         if (clientId == null) return;
         if (playerName == null || playerName.isBlank()) {
-            if (!commandRouting) {
+            if (commandRouting < 1) {
                 DECLARATIONS.remove(clientId);
                 return;
             }
@@ -111,7 +111,13 @@ public final class ConnectionIdentity {
      */
     public static boolean supportsCommandRouting(UUID clientId) {
         Declaration declaration = clientId == null ? null : DECLARATIONS.get(clientId);
-        return declaration != null && declaration.commandRouting();
+        return declaration != null && declaration.commandRouting() >= 1;
+    }
+
+    /** 旧渲染端不能识别独立文本通知，退出专线也不再代表登录中的玩家。 */
+    static boolean supportsCommandFeedback(UUID clientId) {
+        Declaration declaration = DECLARATIONS.get(clientId);
+        return declaration != null && declaration.playSession() != null && declaration.commandRouting() >= 2;
     }
 
     /**
