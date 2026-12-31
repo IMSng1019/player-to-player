@@ -1,6 +1,7 @@
 package imsng.player_to_player.env;
 
 import com.google.gson.JsonObject;
+import imsng.player_to_player.config.P2PPaths;
 import imsng.player_to_player.env.restart.RestartTask.ProcessIdentity;
 import imsng.player_to_player.env.restart.RestartTaskStore;
 import imsng.player_to_player.util.JsonUtil;
@@ -82,7 +83,7 @@ public final class ClientRuntimeCache {
                                            EnvironmentManifest manifest, Map<String, Path> sources,
                                            Set<String> localMods, Function<Path, String> guide) throws IOException {
         Path world = worldFolder.toAbsolutePath().normalize();
-        Path root = world.resolve("client-runtime");
+        Path root = P2PPaths.clientRuntimes(world);
         if (!hash.matches("[0-9a-f]{64}")) throw new IOException("渲染环境版本无效");
         EnvironmentDirectoryTransaction.validateRoot(root);
         Files.createDirectories(root);
@@ -163,7 +164,7 @@ public final class ClientRuntimeCache {
     private static Path reuse(Path world, Path current, String hash, EnvironmentManifest wanted,
                               Set<String> localMods) throws IOException {
         Set<Path> reserved = new RestartTaskStore(world.getParent()).protectedDirectories();
-        try (var paths = Files.newDirectoryStream(world.resolve("client-runtime"), hash.substring(0, 16) + "-*")) {
+        try (var paths = Files.newDirectoryStream(P2PPaths.clientRuntimes(world), hash.substring(0, 16) + "-*")) {
             for (Path instance : paths) {
                 Path game = instance.resolve("game");
                 Path record = instance.resolve(ClientRuntimeStartup.MANIFEST_FILE);
@@ -226,7 +227,7 @@ public final class ClientRuntimeCache {
         Path world = worldFolder.toAbsolutePath().normalize();
         Path current = currentGame.toAbsolutePath().normalize();
         if (!ClientLocalSettings.belongsToWorld(world, current)) return;
-        Path root = world.resolve("client-runtime");
+        Path root = P2PPaths.clientRuntimes(world);
         EnvironmentDirectoryTransaction.validateRoot(root);
         try (var channel = openLock(root); var held = channel.lock();
              var paths = Files.newDirectoryStream(root)) {

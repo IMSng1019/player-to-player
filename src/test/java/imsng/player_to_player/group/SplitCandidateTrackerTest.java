@@ -11,6 +11,18 @@ class SplitCandidateTrackerTest {
     private final SplitCandidateTracker tracker = new SplitCandidateTracker(10_000, 2_000);
 
     @Test
+    void manySpecialTicketsOnlyLogABoundedSample() {
+        var area = new imsng.player_to_player.registry.SplitRegion("minecraft:overworld", -8, 8, -8, 8);
+        var few = java.util.List.of(area);
+        assertEquals(few.toString(), SplitMonitor.describeRegions(few));
+        // 视距六的两人各自持有 13 × 13 张票。完整打印一次仅这一个字段就超过两万字。
+        String summary = SplitMonitor.describeRegions(java.util.Collections.nCopies(338, area));
+        assertTrue(summary.contains("338"));
+        assertTrue(summary.contains(area.toString()));
+        assertTrue(summary.length() < 1024);
+    }
+
+    @Test
     void temporaryPreparationFailureRetriesWithoutRepeatingTheTenSecondHold() {
         assertFalse(tracker.tryBegin("a|b", 0));
         assertFalse(tracker.tryBegin("a|b", 9_999));

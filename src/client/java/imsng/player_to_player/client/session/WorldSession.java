@@ -328,10 +328,11 @@ public final class WorldSession {
         client.setScreen(screen);
     }
 
-    /** 仅供原组已失去写权且已降级的合并成员使用，清理时再次检查会话和角色。 */
-    public static void committedRedirectFailed(ControlConnection conn) {
-        if (!isCurrentConnection(conn) || WorkerProcess.isManagedWorld()
-                || NodeContext.get().clientRole() != ClientRole.SECONDARY) return;
+    /** 已交权旧主的停服失败可能发生在切换角色之前。只清理属于本次提交的会话，不恢复旧写权。 */
+    public static void committedRedirectFailed(ControlConnection conn, UUID transaction) {
+        if (!isCurrentConnection(conn) || WorkerProcess.isManagedWorld()) return;
+        boolean failedStop = WorkerProcess.retirementFailed(conn, transaction);
+        if (!failedStop && NodeContext.get().clientRole() != ClientRole.SECONDARY) return;
         Minecraft client = Minecraft.getInstance();
         teardownSession(conn);
         if (client.level != null) {
@@ -341,7 +342,9 @@ public final class WorldSession {
         client.setScreen(new net.minecraft.client.gui.screens.DisconnectedScreen(
                 new net.minecraft.client.gui.screens.TitleScreen(),
                 net.minecraft.network.chat.Component.literal("无法进入新主客户端"),
-                net.minecraft.network.chat.Component.literal("组已完成交接，但连接新主客户端失败，请重新加入。")));
+                net.minecraft.network.chat.Component.literal(failedStop
+                        ? "组已完成交接，但旧计算服未能正常停止。请等待回收完成后重新加入。"
+                        : "组已完成交接，但连接新主客户端失败，请重新加入。")));
     }
 
     public static void transitionFailed(ControlConnection conn, String reason) {

@@ -256,7 +256,8 @@ public final class MergeClient {
             LOGGER.error("合并 {} 让出流程失败（已提交={}）", merge.id, merge.commitReceived, error);
             // 提交后不恢复旧写者；提交前若已报告 switched，也等权威 ABORT 再解冻。
             if (!merge.commitReceived) progress(conn, merge, "failed", false);
-            else if (!WorkerProcess.isRunning()) failRedirect(conn, merge);
+            else if (!WorkerProcess.isRunning() || WorkerProcess.retirementFailed(conn, merge.id))
+                failRedirect(conn, merge);
         } finally {
             if (merge.sync != null) merge.sync.close();
         }
@@ -487,7 +488,7 @@ public final class MergeClient {
             if (active != merge || !WorldSession.isCurrentConnection(conn)) return;
             SwitchTelemetry.finish("redirect_failed");
             // 权威交接已提交，旧组场景即便还可见也必须退出，不能继续停留或回滚。
-            WorldSession.committedRedirectFailed(conn);
+            WorldSession.committedRedirectFailed(conn, merge.id);
         });
     }
 

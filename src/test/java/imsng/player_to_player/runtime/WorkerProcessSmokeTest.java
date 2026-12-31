@@ -78,22 +78,25 @@ class WorkerProcessSmokeTest {
     }
 
     @Test void expiredRecoveryStopsOfflineWithoutAdoptingOrSendingMetadata() throws Exception {
-        exerciseWorker(false, false, true);
+        exerciseWorker(false, false, ExitMode.ISOLATED, false);
+    }
+
+    @Test void stoppedBeforeManifestCannotPromiseALocalBundle() throws Exception {
+        exerciseWorker(false, false, ExitMode.STOPPED_EARLY, false);
     }
 
     private void exerciseWorker(boolean warm, boolean invalidate) throws Exception {
-        exerciseWorker(warm, invalidate, false);
+        exerciseWorker(warm, invalidate, ExitMode.NORMAL, false);
     }
 
     @Test void parkedWorkerWithStaleCustomRootDataMustRestartBeforeTakingOver() throws Exception {
-        exerciseWorker(true, false, false, true);
+        exerciseWorker(true, false, ExitMode.NORMAL, true);
     }
 
-    private void exerciseWorker(boolean warm, boolean invalidate, boolean isolate) throws Exception {
-        exerciseWorker(warm, invalidate, isolate, false);
-    }
+    private enum ExitMode { NORMAL, ISOLATED, STOPPED_EARLY }
 
-    private void exerciseWorker(boolean warm, boolean invalidate, boolean isolate, boolean customRoot) throws Exception {
+    private void exerciseWorker(boolean warm, boolean invalidate, ExitMode exitMode, boolean customRoot) throws Exception {
+        boolean isolate = exitMode == ExitMode.ISOLATED;
         Path environment = temporary.resolve("environment");
         Files.createDirectories(environment.resolve("mods"));
         Files.createDirectories(environment.resolve("config"));
@@ -102,11 +105,14 @@ class WorkerProcessSmokeTest {
         createServerOnlyFixture(environment.resolve("mods/worker-fixture.jar"));
         var synthetic = SyntheticModPack.requested();
         synthetic.generate(temporary, environment);
-        Path folder = temporary.resolve("world-session");
-        Files.createDirectories(folder);
         NodeContext context = NodeContext.get();
         P2PPaths paths = new P2PPaths(temporary.resolve("game"));
         paths.ensureBaseDirs();
+        // 沿用真实的世界目录分隔符。两种启动都必须从转义后的目录加载 JAR，
+        // 而会话、退出包、进程锁和实际存档要继续归属原世界。
+        Path folder = paths.worldFolder("realm", "town+east");
+        Path installation = P2PPaths.workerInstallation(folder);
+        Files.createDirectories(folder);
         context.setPaths(paths);
         context.setConfig(GlobalConfig.loadOrCreate(paths.globalConfig(), NodeMode.CLIENT));
         context.setMode(NodeMode.CLIENT);
@@ -124,6 +130,14 @@ class WorkerProcessSmokeTest {
         // 成功预热后实际晋升的用例走正式准备入口，模拟中心还在维持旧版静态环境，
         // 但另一主端已经交付了更新后的模组数据。子服启动前应只替换动态文件。
         boolean promotion = warm && !invalidate;
+        // 新建的测试配置只模拟两种启动时的重写。指定真实整合包时只检查整合包自身的文件。
+        boolean generatedConfigs = promotion && !customRoot && System.getProperty("p2p.worker.fixture", "").isBlank();
+        String vmp = "#Configuration file for VMP\n#Wed Dec 30 02:53:25 CST 2026\nuse_async_chunks_on_login=true\n";
+        String c2me = "version = 3\n[ioSystem]\n# (Default: false)\nreplaceImpl = \"default\"\nasync = false\n";
+        if (generatedConfigs) {
+            Files.writeString(environment.resolve("config/vmp.properties"), vmp);
+            Files.writeString(environment.resolve("config/c2me.toml"), c2me);
+        }
         String savedPath = "world/data/worker-fixture.dat";
         byte[] latestBytes = "current-data".getBytes(StandardCharsets.UTF_8);
         String customPath = "ExampleMod/progress.json";
@@ -243,8 +257,14 @@ class WorkerProcessSmokeTest {
                 assertFalse(Files.exists(folder.resolve("data/world")));
                 assertEquals(0, claims.get());
                 assertEquals(0, metadataAcks.get());
-                if (invalidate) Files.writeString(folder.resolve("runtime/primary/config/worker-fixture.txt"),
+                if (invalidate) Files.writeString(installation.resolve("config/worker-fixture.txt"),
                         "changed-before-activation");
+                if (generatedConfigs) {
+                    var config = installation.resolve("config");
+                    Files.writeString(config.resolve("vmp.properties"), vmp.replace("02:53:25", "03:04:25"));
+                    Files.writeString(config.resolve("c2me.toml"),
+                            "version = 3\n[ioSystem]\nasync = false\n# (Default: true)\nreplaceImpl = \"default\"\n");
+                }
                 context.setClientRole(ClientRole.PRIMARY);
             }
             if (promotion) {
@@ -256,6 +276,17 @@ class WorkerProcessSmokeTest {
                     "world", metadata.worldId(), promotion ? lineage : null, context.groupId(), remote,
                     settings, manifest, manifest.globalHash(), phase -> { });
             assertTrue(port > 0);
+            assertEquals(folder, WorkerProcess.currentWorldFolder());
+            assertEquals(installation, WorkerProcess.currentDirectory());
+            assertTrue(Files.isRegularFile(installation.resolve(RuntimeInstallation.CACHE_IDENTITY)),
+                    "不能因实际安装目录与会话目录分开而漏发 Loader 缓存标记");
+            if (generatedConfigs) {
+                var config = WorkerProcess.currentDirectory().resolve("config");
+                assertEquals(vmp, Files.readString(config.resolve("vmp.properties")));
+                assertEquals(c2me, Files.readString(config.resolve("c2me.toml")));
+                assertTrue(Files.readString(folder.resolve("runtime/worker-console.log"), StandardCharsets.ISO_8859_1)
+                        .contains("event=worker_unparked"), "仅格式变化的预热服不应退回冷启动");
+            }
             if (promotion) {
                 assertArrayEquals(latestBytes, Files.readAllBytes(WorkerProcess.currentSaveDirectory()
                         .resolve("data/worker-fixture.dat")));
@@ -274,6 +305,16 @@ class WorkerProcessSmokeTest {
             assertEquals(metadata.term(), WorkerProcess.metadataTerm());
             assertEquals("SERVER|authority-config-17", Files.readString(
                     WorkerProcess.currentDirectory().resolve("worker-fixture-result.txt"), StandardCharsets.UTF_8));
+            if (exitMode == ExitMode.STOPPED_EARLY) {
+                // 复现计算服崩溃之后的事件顺序，不故意破坏原版世界。SERVER_STOPPED 已到，
+                // 但 detach 时没有清单，图形端随后开启的退出事务不可能等到任何最终包。
+                WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
+                UUID shutdown = UUID.randomUUID();
+                assertThrows(ExecutionException.class, () -> WorkerProcess.beginExitDrain(shutdown).get(5, TimeUnit.SECONDS));
+                assertThrows(ExecutionException.class, () -> WorkerProcess.stopForLocalExit(shutdown).get(5, TimeUnit.SECONDS),
+                        "仅凭计算服已停止不能让图形端继续等待不会生成的退出包");
+                return;
+            }
             // 直接接子服即使伪造正确玩家名也必须拒绝；走父进程授权桥时，服务端返回
             // 的UUID必须为权威会话UUID，不能信任客户端hello里自报的UUID或离线算法。
             try (Socket unauthorized = new Socket("127.0.0.1", port)) {
@@ -369,7 +410,9 @@ class WorkerProcessSmokeTest {
                 WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
                 assertEquals(2, exitReads.get());
             }
-            var finalBundle = bundle.get(30, TimeUnit.SECONDS);
+            assertThrows(ExecutionException.class, () -> WorkerProcess.awaitExitBundle(UUID.randomUUID(), bundle)
+                    .get(3, TimeUnit.SECONDS), "其他退出编号不能消费本次计算进程的包");
+            var finalBundle = WorkerProcess.awaitExitBundle(exit.shutdownId(), bundle).get(30, TimeUnit.SECONDS);
             assertEquals(exit, finalBundle.manifest());
             assertEquals(170024L, imsng.player_to_player.group.PlayerStateNbt.decodeValidated(
                     finalBundle.playerData(context.clientId())).getLong("ProbeValue"));
@@ -394,7 +437,14 @@ class WorkerProcessSmokeTest {
                 assertEquals(context.clientId(), WorkerExitBundleStore.read(saved.next()).manifest().clientId());
             }
         }
-        // 只匹配 ASCII 诊断字段，不依赖 Windows 控制台、游戏和测试 JVM 采用相同中文编码。
+        // 正式启动器的控制台重定向和日志上行使用不同文件。两处都要按 UTF-8 严格解码，
+        // 检查实际中文，避免只对比 ASCII 标记时漏掉 Windows 本地编码的回归。
+        if (!System.getProperty("p2p.worker.productionEnvironment", "").isBlank()) {
+            for (Path file : List.of(folder.resolve("runtime/worker-console.log"), installation.resolve("logs/latest.log"))) {
+                assertTrue(Files.readString(file, StandardCharsets.UTF_8).contains("日志上传已启动"), file.toString());
+            }
+        }
+        // Loom 仍使用开发环境自身的编码，公共断言只读取 ASCII 诊断字段。
         String console = new String(Files.readAllBytes(folder.resolve("runtime/worker-console.log")),
                 StandardCharsets.ISO_8859_1);
         assertTrue(console.contains("[P2P-DIAG] event=startup mode=worker"));

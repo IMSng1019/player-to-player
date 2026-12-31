@@ -46,6 +46,10 @@ public final class RuntimeLaunchCommand {
             command.add(spec.mainClass());
         } else {
             Path launcher = findServerLauncher(runtime);
+            // 正式计算服独立启动，图形端的 JVM 参数不会自动继承，重启助手也会清理环境注入。
+            // Java 17 在中文 Windows 上可能默认使用 GBK。原版 latest.log 按字节增量上传，
+            // 因此在生成日志时统一编码，避免中心误读中文或在网络分片之间截断多字节字符。
+            command.add("-Dfile.encoding=UTF-8");
             command.add("-Dp2p.worker.session=" + session.toAbsolutePath());
             command.add("-jar");
             command.add(launcher.toString());

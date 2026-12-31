@@ -20,6 +20,7 @@ import java.nio.file.Path;
  *     primary/data/            # 主客户端角色数据文件
  *     secondary/environment/   # 副端独有的环境文件，公共项从主端下载缓存读取
  *     secondary/data/          # 副客户端角色数据文件
+ *   instances/&lt;转义后的世界目录名&gt;/ # 仅放可重建的渲染和计算实例
  * </pre>
  *
  * 所有路径解析集中在本类，其他子系统一律不得自行拼接目录字符串。
@@ -164,6 +165,42 @@ public final class P2PPaths {
      */
     public Path worldFolder(String serverIp, String worldName) {
         return root.resolve(sanitize(serverIp) + "+" + sanitize(worldName));
+    }
+
+    /**
+     * 个别模组（如 Yuushya）对自身 JAR 的 file URL 使用表单解码，把路径里的 + 读成空格。
+     * Fabric 此时仍能发现模组，但从 JAR 读取的方块和物品注册数据会整批消失。
+     * 仅将可重建的运行实例放入独立子树。下载源、存档、个人设置、计算锁和退出事务
+     * 仍以原世界目录为准。先转义 ~，使本来就含 ~2B 的名称也能无歧义地往返。
+     */
+    private static Path instanceBase(Path world) {
+        String name = world.getFileName().toString();
+        if (!name.contains("+")) return world;
+        return world.resolveSibling("instances").resolve(name.replace("~", "~7E").replace("+", "~2B"));
+    }
+
+    public static Path clientRuntimes(Path world) {
+        return instanceBase(world).resolve("client-runtime");
+    }
+
+    /** 冷启动和预热必须安装到同一处；目录租约仍由原世界的 runtime 负责。 */
+    public static Path workerInstallation(Path world) {
+        return instanceBase(world).resolve("runtime").resolve("primary");
+    }
+
+    /**
+     * 已有启动记录的渲染实例在正常退出时需要反查个人设置的归属。只解码一个目录名内
+     * 的两种转义，禁止用 URLDecoder 解析任意路径。老实例仍能将偏好写回自己的原世界。
+     */
+    public static Path worldOfClientRuntimes(Path runtimes) throws IOException {
+        Path base = runtimes.getParent();
+        Path container = base.getParent();
+        if (container == null || !container.endsWith("instances")) return base;
+        String name = base.getFileName().toString().replace("~2B", "+").replace("~7E", "~");
+        if (!name.contains("+") || !sanitize(name).equals(name)) throw new IOException("渲染实例的世界目录名无效");
+        Path world = container.resolveSibling(name);
+        if (!clientRuntimes(world).equals(runtimes)) throw new IOException("渲染实例的世界目录不匹配");
+        return world;
     }
 
     /** 世界配置文件。 */

@@ -1,5 +1,7 @@
 package imsng.player_to_player.env;
 
+import imsng.player_to_player.config.P2PPaths;
+
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -41,7 +43,10 @@ public final class ClientLocalSettings {
      * 否则应重新启动并加载目标服务器的个人选项，退出时也才会归档到正确的世界。
      */
     public static boolean belongsToWorld(Path worldFolder, Path gameDir) throws IOException {
-        return worldFolder.toAbsolutePath().normalize().equals(runtimeWorld(gameDir.toAbsolutePath().normalize()));
+        Path world = worldFolder.toAbsolutePath().normalize();
+        Path game = gameDir.toAbsolutePath().normalize();
+        // 老目录只作为个人设置的来源。下次进服重新安装，避免继续使用缺少注册项的实例。
+        return world.equals(runtimeWorld(game)) && game.getParent().getParent().equals(P2PPaths.clientRuntimes(world));
     }
 
     /**
@@ -58,7 +63,7 @@ public final class ClientLocalSettings {
         requireNoLinks(current);
         requireNoLinks(target);
         // 只能写入本安装器的生成目录，不能误将启动器本身作为新实例覆盖。
-        if (!isRuntimeLayout(target) || !target.getParent().getParent().equals(world.resolve("client-runtime"))
+        if (!isRuntimeLayout(target) || !target.getParent().getParent().equals(P2PPaths.clientRuntimes(world))
                 || current.equals(target)) {
             throw new IOException("个人设置的安装目标不是新的客户端运行目录");
         }
@@ -103,7 +108,7 @@ public final class ClientLocalSettings {
         if (!isRuntimeLayout(game)) return null;
         requireNoLinks(game);
         Path record = game.getParent().resolve(ClientRuntimeStartup.MANIFEST_FILE);
-        return regularFile(record) ? game.getParent().getParent().getParent() : null;
+        return regularFile(record) ? P2PPaths.worldOfClientRuntimes(game.getParent().getParent()) : null;
     }
 
     static boolean isRuntimeLayout(Path game) {

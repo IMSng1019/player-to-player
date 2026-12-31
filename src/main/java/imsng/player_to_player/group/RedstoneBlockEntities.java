@@ -31,7 +31,7 @@ final class RedstoneBlockEntities {
     static final String ORDER_TICK = "orderTick";
 
     private record Restored(RedstoneOrder.Cycle cycle, int rank, BlockEntity entity) { }
-    private record Entry(int slot, int rank, TickingBlockEntity ticker) { }
+    private record Entry(int slot, int rank, BlockPos pos, TickingBlockEntity ticker) { }
 
     private final Map<Long, Map<BlockPos, Restored>> incoming = new HashMap<>();
     private boolean changed;
@@ -57,7 +57,7 @@ final class RedstoneBlockEntities {
         index(pending, active.size(), next);
         // 连续两次交接之间可能没有任何模拟。只计算原版下一次会看到的顺序，
         // 保存本身不能重排当前正在遍历的队列，更不能提前执行漏斗或活塞。
-        if (changed) arrange(active, pending, (slot, ticker) -> next.put(ticker.getPos(), slot));
+        if (changed) arrange(active, pending, (slot, entry) -> next.put(entry.pos(), slot));
         if (!indices.equals(next)) {
             indices = next;
             orderTick = tick;
@@ -69,9 +69,19 @@ final class RedstoneBlockEntities {
 
     private static void index(List<TickingBlockEntity> list, int offset, Map<BlockPos, Integer> indices) {
         for (var ticker : list) {
-            if (!ticker.isRemoved()) indices.put(ticker.getPos(), offset);
+            BlockPos pos = tickingPosition(ticker);
+            if (pos != null) indices.put(pos, offset);
             ++offset;
         }
+    }
+
+    /**
+     * Lithium 等模组会把休眠实体换成 isRemoved() 仍为 false、getPos() 返回 null 的占位项。
+     * 它仍占用原版队列槽位，但没有可归属到区块的坐标。存盘和首刻重排必须采用同一判据，
+     * 跳过该项时也要递增槽号，不移除、不唤醒，更不能拿原点代替而误配另一台机器。
+     */
+    private static BlockPos tickingPosition(TickingBlockEntity ticker) {
+        return ticker.isRemoved() ? null : ticker.getPos();
     }
 
     private static BlockPos position(CompoundTag tag) {
@@ -191,14 +201,14 @@ final class RedstoneBlockEntities {
         var access = (LevelClockAccess) level;
         var active = access.player_to_player$tickers();
         var pending = access.player_to_player$pendingTickers();
-        arrange(active, pending, (slot, item) -> {
-            if (slot < active.size()) active.set(slot, item);
-            else pending.set(slot - active.size(), item);
+        arrange(active, pending, (slot, entry) -> {
+            if (slot < active.size()) active.set(slot, entry.ticker());
+            else pending.set(slot - active.size(), entry.ticker());
         });
     }
 
     private void arrange(List<TickingBlockEntity> active, List<TickingBlockEntity> pending,
-                         BiConsumer<Integer, TickingBlockEntity> apply) {
+                         BiConsumer<Integer, Entry> apply) {
         Map<RedstoneOrder.Cycle, List<Entry>> groups = new HashMap<>();
         collect(active, 0, groups);
         collect(pending, active.size(), groups);
@@ -208,19 +218,20 @@ final class RedstoneBlockEntities {
             sorted.sort(Comparator.comparingInt(Entry::rank));
             for (int i = 0; i < group.size(); ++i) {
                 if (group.get(i).ticker() != sorted.get(i).ticker())
-                    apply.accept(group.get(i).slot(), sorted.get(i).ticker());
+                    apply.accept(group.get(i).slot(), sorted.get(i));
             }
         }
     }
 
     private void collect(List<TickingBlockEntity> list, int offset, Map<RedstoneOrder.Cycle, List<Entry>> groups) {
         for (var ticker : list) {
-            if (!ticker.isRemoved()) {
-                var column = incoming.get(ChunkPos.asLong(ticker.getPos()));
-                var restored = column == null ? null : column.get(ticker.getPos());
+            BlockPos pos = tickingPosition(ticker);
+            if (pos != null) {
+                var column = incoming.get(ChunkPos.asLong(pos));
+                var restored = column == null ? null : column.get(pos);
                 if (restored != null && !restored.entity().isRemoved())
                     groups.computeIfAbsent(restored.cycle(), ignored -> new ArrayList<>())
-                        .add(new Entry(offset, restored.rank(), ticker));
+                        .add(new Entry(offset, restored.rank(), pos, ticker));
             }
             ++offset;
         }

@@ -1,5 +1,6 @@
 package imsng.player_to_player.runtime;
 
+import imsng.player_to_player.config.P2PPaths;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,13 +24,16 @@ final class WorkerRuntimeLease implements AutoCloseable {
     private final FileChannel channel;
     private CompletableFuture<Void> cleanup;
     private final Path pid;
+    private final Path installation;
 
-    private WorkerRuntimeLease(FileChannel channel, Path pid) {
+    private WorkerRuntimeLease(FileChannel channel, Path pid, Path installation) {
         this.channel = channel;
         this.pid = pid;
+        this.installation = installation;
     }
 
     static WorkerRuntimeLease acquire(Path root) throws IOException {
+        root = root.toAbsolutePath().normalize();
         RuntimeInstallation.requireNoLinks(root);
         Files.createDirectories(root);
         FileChannel channel = FileChannel.open(root.resolve(".worker.lock"),
@@ -44,8 +48,16 @@ final class WorkerRuntimeLease implements AutoCloseable {
                     throw new IOException("旧计算进程尚未退出，禁止复用运行目录");
                 Files.delete(pid);
             }
+            // 锁、进程标记及会话仍在原世界下。安装路径在取得锁时固定，预热、冷启动、
+            // READY 和清理只接受这一处，不能借其他世界的锁发布或回收本实例。
+            Path installation = root.endsWith("runtime") && root.getParent() != null
+                    ? P2PPaths.workerInstallation(root.getParent()) : root.resolve("primary");
+            RuntimeInstallation.requireNoLinks(installation);
             WorkerInstallationFiles.cleanupInterrupted(root);
-            return new WorkerRuntimeLease(channel, pid);
+            Path staging = installation.getParent();
+            if (!root.equals(staging) && Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS))
+                WorkerInstallationFiles.cleanupInterrupted(staging);
+            return new WorkerRuntimeLease(channel, pid, installation);
         } catch (IOException | RuntimeException error) {
             channel.close();
             if (error instanceof OverlappingFileLockException)
@@ -54,6 +66,10 @@ final class WorkerRuntimeLease implements AutoCloseable {
                 throw new IOException("计算进程标记无效，无法确认旧进程已退出", error);
             throw error;
         }
+    }
+
+    Path installation() {
+        return installation;
     }
 
     void register(Process process) throws IOException {
@@ -75,7 +91,7 @@ final class WorkerRuntimeLease implements AutoCloseable {
      */
     synchronized void markReady(Path runtime, String runtimeHash, Executor executor) throws IOException {
         Path target = runtime.toAbsolutePath().normalize();
-        if (!channel.isOpen() || cleanup != null || !target.equals(pid.resolveSibling("primary").toAbsolutePath().normalize()))
+        if (!channel.isOpen() || cleanup != null || !target.equals(installation))
             throw new IOException("运行目录已释放、已发布或与持有的锁不一致");
         if (!RuntimeInstallation.writeReadyMarker(target, runtimeHash)) return;
         try {

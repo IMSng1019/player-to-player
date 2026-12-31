@@ -226,7 +226,7 @@ public final class ClientExitCoordinator {
             // 子服通常已在停服确认前交付最终包。save_ms 是整个保存阶段耗时，
             // stop_ms 含停服重试和环境刷新，bundle_wait_ms 只计其后额外等待。
             long stopped = System.nanoTime();
-            ExitBundle bundle = finalBundle.get(60, TimeUnit.SECONDS);
+            ExitBundle bundle = WorkerProcess.awaitExitBundle(shutdownId, finalBundle).get(60, TimeUnit.SECONDS);
             long saved = System.nanoTime();
             LOGGER.info("[P2P-DIAG] event=client_exit_saved shutdownId={} ownedChunks={} "
                             + "writtenChunks={} compressedBytes={} exit.save_ms={} exit.stop_ms={} exit.bundle_wait_ms={}",
@@ -257,9 +257,7 @@ public final class ClientExitCoordinator {
             String notice;
             try {
                 WorkerProcess.stopForLocalExit(shutdownId).get(90, TimeUnit.SECONDS);
-                ExitBundle saved = finalBundle.get(60, TimeUnit.SECONDS);
-                if (!saved.manifest().shutdownId().equals(shutdownId))
-                    throw new IllegalStateException("本机退出包事务不符");
+                ExitBundle saved = WorkerProcess.awaitExitBundle(shutdownId, finalBundle).get(60, TimeUnit.SECONDS);
                 LOGGER.warn("[P2P-DIAG] event=exit_local_saved tx={} chunks={} players={} 不向中心重放",
                         shutdownId, saved.writtenChunks().size(), saved.playerIds().size());
                 notice = "中心服未确认本次保存。已保留本地退出包，请联系管理员核对，避免用旧数据覆盖新进度。";

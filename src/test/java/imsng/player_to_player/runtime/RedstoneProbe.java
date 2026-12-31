@@ -3,7 +3,9 @@ package imsng.player_to_player.runtime;
 import imsng.player_to_player.group.ChunkState;
 import imsng.player_to_player.group.ChunkTickets;
 import imsng.player_to_player.group.GroupRuntime;
+import imsng.player_to_player.group.RedstoneActivation;
 import imsng.player_to_player.metadata.MetadataClient;
+import imsng.player_to_player.mixin.LevelClockAccess;
 import imsng.player_to_player.mixin.LevelStateAccess;
 import imsng.player_to_player.registry.ChunkKey;
 import net.fabricmc.api.ModInitializer;
@@ -20,6 +22,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.ImposterProtoChunk;
@@ -42,7 +45,7 @@ import java.util.Optional;
  * 冻结、释放、通过中心回读再继续。最后另做一次不冻结的真实卸载，检验原版解包规则。
  * 探针只打入测试专用的 Fabric 模组，不在生产路径内添加测试开关。
  */
-public final class RedstoneProbe implements ModInitializer {
+public final class RedstoneProbe implements ModInitializer, TickingBlockEntity {
     private static final BlockPos CONTROL = new BlockPos(15, 220, 8);
     private static final BlockPos MOVING = CONTROL.west(32 * 16);
     private static final BlockPos TORCH = MOVING.north(4);
@@ -58,6 +61,35 @@ public final class RedstoneProbe implements ModInitializer {
     private boolean forwarded;
     private CompoundTag stable;
     private long firstMotion = Long.MIN_VALUE;
+
+    // 模拟 Lithium 的休眠占位项。它继续占着队列位置，但不提供坐标，也不参与演算。
+    // 仅在冻结中的同一次同步调用里插入和移除，测试服无需依赖某个版本的第三方模组。
+    @Override public boolean isRemoved() { return false; }
+    @Override public BlockPos getPos() { return null; }
+    @Override public String getType() { return "<sleeping>"; }
+    @Override public void tick() { throw new AssertionError("不应唤醒休眠占位项"); }
+
+    private void checkSleepingTickers(ServerLevel level) {
+        var queues = (LevelClockAccess) level;
+        var active = queues.player_to_player$tickers();
+        var pending = queues.player_to_player$pendingTickers();
+        active.add(0, this);
+        pending.add(this);
+        try {
+            // 第一次在尚未首次演算时按原版保存入口取序号，第二次实际重排，覆盖两条故障栈。
+            if (!forwarded) {
+                var chunk = level.getChunkSource().getChunkNow(MOVING.getX() >> 4, MOVING.getZ() >> 4);
+                ChunkSerializer.write(level, chunk);
+            } else {
+                ((RedstoneActivation.Owner) level).player_to_player$redstone().beforeBlockEntities(level);
+            }
+            if (active.get(0) != this || pending.get(pending.size() - 1) != this)
+                throw new IllegalStateException("休眠占位项被调换");
+        } finally {
+            active.remove(this);
+            pending.remove(this);
+        }
+    }
 
     @Override public void onInitialize() {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -119,6 +151,7 @@ public final class RedstoneProbe implements ModInitializer {
             }
             case 4 -> {
                 if (!ready(level, MOVING)) return;
+                checkSleepingTickers(level);
                 if (level.getGameTime() != frozenAt) throw new IllegalStateException("冻结时推进了世界时钟");
                 checkPortal(level, 300);
                 compare(level);

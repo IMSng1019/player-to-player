@@ -9,6 +9,26 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class RetirementFenceTest {
+    @Test void stuckRetiredWorkerMustNotHoldTheGameScreenOrUnlockTheWorld() throws Exception {
+        var fence = new RetirementFence(50);
+        var tx = UUID.randomUUID();
+        var worker = new CompletableFuture<Void>();
+        assertFalse(fence.failed(tx));
+        fence.confirm(tx);
+        assertFalse(fence.failed(tx));
+        var done = fence.stop(tx, () -> CompletableFuture.completedFuture(null), () -> worker);
+        var error = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> done.get(3, java.util.concurrent.TimeUnit.SECONDS));
+        assertInstanceOf(java.util.concurrent.TimeoutException.class, error.getCause());
+        assertTrue(fence.failed(tx), "只有已确认交权的原事务可走退出提示");
+        assertFalse(fence.failed(UUID.randomUUID()));
+        assertFalse(worker.isDone(), "界面退出不能伪造计算服停服确认");
+        worker.complete(null);
+        assertTrue(fence.failed(tx), "迟到的停服信号不能重新开放已经失败的切换");
+        assertThrows(IllegalStateException.class, () -> fence.directoryFence(tx,
+                CompletableFuture.completedFuture(null), CompletableFuture.completedFuture(null)));
+    }
+
     @Test void onlyConfirmedTransactionMayStartBothOperationsAndBothMustFinish() {
         for (boolean renderFirst : new boolean[]{true,false}) {
             var fence = new RetirementFence();
@@ -75,6 +95,7 @@ class RetirementFenceTest {
         assertFalse(result.isDone());
         stop.complete(null);
         assertTrue(result.isCompletedExceptionally());
+        assertTrue(fence.failed(tx));
         assertThrows(IllegalStateException.class, () -> fence.directoryFence(tx,
                 CompletableFuture.completedFuture(null), CompletableFuture.completedFuture(null)));
     }

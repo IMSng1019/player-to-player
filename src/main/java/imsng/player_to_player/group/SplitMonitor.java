@@ -438,8 +438,8 @@ public final class SplitMonitor {
             // 把实际规划输入留在计算进程日志中；只写“区域相连”无法区分生成依赖边缘、
             // 旧占用尚未释放和传送门等特殊票据，容易把不同延期原因误认为距离计时失效。
             logDeferred(signature, "完整加载岛尚不可交接", "tracked=" + tracked.size()
-                    + " departing=" + departingDemand + " remaining=" + remainingDemand
-                    + " specialTickets=" + specialTickets);
+                    + " departing=" + describeRegions(departingDemand) + " remaining=" + describeRegions(remainingDemand)
+                    + " specialTickets=" + describeRegions(specialTickets));
             return;
         }
         SplitOperation operation = new SplitOperation(server, conn, claims, groupId,
@@ -887,6 +887,12 @@ public final class SplitMonitor {
             operation.nextRequestAt = System.currentTimeMillis() + 2_000;
             logDeferred(operation.signature, "等待源组恢复确认", failure.toString());
         }
+    }
+
+    /** 只截短诊断输出，不改变交接判定。特殊票据可能逐列登记，避免在主线程拼接数万字日志。 */
+    static String describeRegions(List<SplitRegion> regions) {
+        if (regions.size() <= 4) return regions.toString();
+        return "{count=" + regions.size() + ", sample=" + regions.subList(0, 4) + "}";
     }
 
     private static void logDeferred(String signature, String reason) {

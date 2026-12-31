@@ -1,5 +1,6 @@
 package imsng.player_to_player.runtime;
 
+import imsng.player_to_player.config.P2PPaths;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,6 +19,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerRuntimeLeaseTest {
     @TempDir Path temp;
+
+    @Test void originalWorldLockCoversOnlyItsOwnEscapedInstallation() throws Exception {
+        var paths = new P2PPaths(temp);
+        var world = paths.worldFolder("realm", "main+world");
+        var root = world.resolve("runtime");
+        var working = Files.createDirectories(P2PPaths.workerInstallation(world));
+        try (var lease = WorkerRuntimeLease.acquire(root)) {
+            assertThrows(IOException.class, () -> WorkerRuntimeLease.acquire(root));
+            assertThrows(IOException.class, () -> lease.markReady(root.resolve("primary"), "old", Runnable::run));
+            assertThrows(IOException.class, () -> lease.markReady(
+                    P2PPaths.workerInstallation(paths.worldFolder("realm", "other")), "other", Runnable::run));
+            lease.markReady(working, "new", Runnable::run);
+            assertTrue(Files.readString(working.resolve(RuntimeInstallation.CACHE_IDENTITY)).startsWith("new\n"));
+        }
+        assertFalse(Files.exists(root.resolve("primary")));
+    }
 
     @Test void publicationDoesNotWaitForReclaimButTheNextGenerationMustWaitForIt() throws Exception {
         Path root = temp.resolve("runtime");

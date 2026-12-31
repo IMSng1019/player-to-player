@@ -50,7 +50,7 @@ final class WorkerWarmup {
                 if (cancelled || !remote.isOpen()) return;
                 Path root = key.folder.resolve("runtime");
                 lease = WorkerRuntimeLease.acquire(root);
-                working = RuntimeInstallation.install(key.environment, root.resolve("primary"),
+                working = RuntimeInstallation.install(key.environment, lease.installation(),
                         key.worldPath, key.properties, key.runtimeHash, manifest);
                 WorkerEnvironmentProof.verifyRuntime(working, key.worldPath, manifest);
                 if (cancelled || !remote.isOpen()) return;

@@ -14,7 +14,14 @@
 	"custom": {
 		"lithium:options": {
 			"mixin.world.tick_scheduler": false
-		}
+		},
+		"c2me:incompatibleConfig": [
+			"ioSystem.async",
+			"ioSystem.gcFreeChunkSerializer",
+			"noTickViewDistance.enabled",
+			"fixes.disableLoggingShutdownHook",
+			"threadedWorldGen.enabled"
+		]
 	},
 	"entrypoints": {
 		"preLaunch": [

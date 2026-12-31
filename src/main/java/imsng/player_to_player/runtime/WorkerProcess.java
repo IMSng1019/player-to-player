@@ -294,6 +294,13 @@ public final class WorkerProcess {
     }
     public static boolean isRunning() { return current != null; }
 
+    /** current 在进程回收完毕前仍存在。只有这次控制连接已确认退休且本次停服失败才可走失败清场。 */
+    public static boolean retirementFailed(ControlConnection connection, UUID transaction) {
+        var session = current;
+        return session != null && session.remote == connection && session.retired
+                && session.retirement.failed(transaction);
+    }
+
     /** 只供改写本机玩家文件或存档元数据前等待。副端接入远程游戏无需访问本地旧世界。 */
     public static synchronized CompletableFuture<Void> directoryReady() {
         if (current != null)
@@ -467,6 +474,7 @@ public final class WorkerProcess {
                     if (refreshed != null && refreshed.changed()) throw new IOException("动态文件更新，需要重新启动");
                     // 预热时还没有最新的游戏模式与难度。子服放行前以中心快照重写启动属性。
                     RuntimeInstallation.writeSettings(working, localProperties);
+                    WorkerStartupConfigs.restoreFormatting(environment, working, effective);
                     WorkerEnvironmentProof.verifyInstalled(working, session.saveDirectory, worldPath, effective);
                     if (!session.process.isAlive()) throw new IOException("预热进程已退出");
                 } catch (IOException invalid) {
@@ -482,7 +490,7 @@ public final class WorkerProcess {
                 }
             }
             if (working == null) {
-                working = RuntimeInstallation.install(environment, runtimeRoot.resolve("primary"), worldPath,
+                working = RuntimeInstallation.install(environment, session.lease.installation(), worldPath,
                         localProperties, runtimeHash, primaryManifest, refreshed);
             }
             requireStarting(session);
@@ -544,6 +552,8 @@ public final class WorkerProcess {
             int port = session.ready.get(180, TimeUnit.SECONDS);
             requireStarting(session);
             if (port <= 0 || port > 65535) throw new IOException("计算进程报告了无效的游戏端口");
+            // 冷启动和较早唤醒的候选都可能在加载 Mixin 时改写说明。只在开始监测回传前处理一次。
+            WorkerStartupConfigs.restoreFormatting(environment, working, effective);
             startupPhase(startup, progress, "worker_server_ready");
             JsonObject cached = permissions;
             if (cached != null) session.rpc.request(WorkerEnvelope.wrap("remote_push",
@@ -779,7 +789,16 @@ public final class WorkerProcess {
         if (!session.exiting || session.retired)
             return CompletableFuture.failedFuture(new IOException("计算实例不能转入本地退出"));
         session.localExit = true;
-        if (session.stopped.isDone()) return session.stopped;
+        if (session.stopped.isDone()) {
+            // 原版崩溃也会触发 SERVER_STOPPED。detach 时尚无清单就没有后台发布者，
+            // 此时返回成功会让图形端再等满一分钟，仍拿不到本地包。已有本次清单时则
+            // 必须保留对异步发布的等待，停服事件本身不能替代最终包的身份和内容核验。
+            var manifest = session.exitManifest;
+            if (!session.stopped.isCompletedExceptionally()
+                    && (manifest == null || !manifest.shutdownId().equals(shutdown)))
+                return CompletableFuture.failedFuture(new IOException("计算服已停止，缺少本次退出清单，无法确认本地退出包"));
+            return session.stopped;
+        }
         JsonObject payload = new JsonObject();
         payload.addProperty("shutdownId", shutdown.toString());
         return session.rpc.request("exit_local", payload).thenCompose(reply -> {
@@ -790,6 +809,16 @@ public final class WorkerProcess {
             session.exitManifest = manifest;
             return session.rpc.request("exit_local_stop", payload).thenCompose(ignored -> session.stopped);
         });
+    }
+
+    /** 绑定本次退出所属的进程、文件和清单。迟到的旧进程通知不能结束新会话的存档等待。 */
+    public static CompletableFuture<ExitBundle> awaitExitBundle(UUID shutdown, CompletableFuture<ExitBundle> announced) {
+        Session session = requireSession();
+        ExitManifest expected = session.exitManifest;
+        if (!session.exiting || expected == null || !expected.shutdownId().equals(shutdown)
+                || session.process == null || !session.group.equals(expected.groupId()))
+            return CompletableFuture.failedFuture(new IOException("缺少当前计算实例的退出清单"));
+        return WorkerExitBundleStore.publication(session.bundleFile, expected, announced, session.process.onExit());
     }
 
     public static CompletableFuture<Void> stopForExit() {

@@ -44,6 +44,16 @@ class RuntimeLaunchCommandTest {
     }
 
     @Test
+    void productionWorkerUsesUtf8ForBothConsoleAndUploadedLog() throws Exception {
+        launcher("fabric-server-launch.jar", "net.fabricmc.installer.ServerLauncher");
+        List<String> command = RuntimeLaunchCommand.build(Path.of("java"), temp, temp.resolve("保存"),
+                "world", temp.resolve("session.json"));
+        // 重启助手会清理环境变量，计算服不能依赖图形端或系统本地代码页决定中文日志的编码。
+        assertEquals(List.of("-Dfile.encoding=UTF-8"), command.subList(1, command.indexOf("-jar")).stream()
+                .filter(argument -> argument.startsWith("-Dfile.encoding=")).toList());
+    }
+
+    @Test
     void missingServerLauncherFailsBeforeProcessStart() {
         assertThrows(java.io.IOException.class, () -> RuntimeLaunchCommand.build(
                 Path.of("java"), temp, temp.resolve("saves"), "world", temp.resolve("session.json")));

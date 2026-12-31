@@ -13,6 +13,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -52,6 +53,32 @@ final class WorkerExitBundleStore {
     private static ExitManifest readManifest(DataInputStream in) throws IOException {
         if (in.readInt() != 1) throw new IOException("未知退出尾部格式");
         return ExitManifest.fromJson(JsonUtil.parseObject(new String(bytes(in), StandardCharsets.UTF_8)));
+    }
+
+    /**
+     * 原版停服后仍有后台线程组装退出包，只有子进程真正结束才可判定不会再产生新文件。
+     * 有些模组会在这里直接结束 JVM（甚至返回 0）。若 IPC 没有先交付，最后核对一次原子
+     * 发布的文件。缺失、写了一半或属于其他清单都按未确认处理，不能据此删除或重放旧包。
+     */
+    static CompletableFuture<ExitBundle> publication(Path file, ExitManifest expected,
+                                                     CompletableFuture<ExitBundle> announced,
+                                                     CompletableFuture<?> processExit) {
+        var result = announced.copy();
+        if (!result.isDone()) {
+            processExit.thenRunAsync(() -> {
+                if (result.isDone()) return;
+                try {
+                    result.complete(read(file));
+                } catch (IOException | RuntimeException failure) {
+                    result.completeExceptionally(new IOException("计算进程已退出，无法读取完整的本机退出包", failure));
+                }
+            }, imsng.player_to_player.util.ThreadPools.io());
+        }
+        return result.thenApply(bundle -> {
+            if (!expected.equals(bundle.manifest()))
+                throw new IllegalStateException("最终退出包与本次清单不一致");
+            return bundle;
+        });
     }
 
     /** 只读文件头，避免扫描历史退出包时再次将所有区块解压或载入内存。 */

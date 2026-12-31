@@ -719,7 +719,7 @@ class SplitMonitorProcessSmokeTest {
             assertEquals(java.util.Set.of(playerId), manifest.playerIds());
             WorkerProcess.adoptExitManifest(manifest);
             WorkerProcess.stopForExit().get(45, TimeUnit.SECONDS);
-            var bundle = delivered.get(20, TimeUnit.SECONDS);
+            var bundle = WorkerProcess.awaitExitBundle(manifest.shutdownId(), delivered).get(20, TimeUnit.SECONDS);
             for (int x : new int[]{-32, -31}) {
                 var key = new ChunkKey("minecraft:overworld", x, 0);
                 // 交接所需的临时序号只能进入中心附加列，不能出现在计算服原版 MCA 备份。

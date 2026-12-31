@@ -12,6 +12,9 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerExitBundleStoreTest {
@@ -26,6 +29,38 @@ class WorkerExitBundleStoreTest {
         Path file = temp.resolve("exit-" + UUID.randomUUID() + ".bin");
         WorkerExitBundleStore.write(file, new ExitBundle(manifest, Map.of(id, new byte[]{1}), Map.of()));
         return file;
+    }
+
+    @Test void stoppingTheServerAloneDoesNotFinishPublication() throws Exception {
+        var manifest = manifest();
+        var file = save(manifest);
+        var announced = new CompletableFuture<ExitBundle>();
+        var process = new CompletableFuture<Void>();
+        var result = WorkerExitBundleStore.publication(file, manifest, announced, process);
+        assertFalse(result.isDone(), "原版停服和文件存在都不能替代交付回执");
+        var bundle = WorkerExitBundleStore.read(file);
+        announced.complete(bundle);
+        assertSame(bundle, result.get(3, TimeUnit.SECONDS));
+        process.complete(null);
+        assertSame(bundle, result.join(), "进程结束不能覆盖已收到的结果");
+    }
+
+    @Test void processExitWithoutIpcReceiptRecoversOnlyTheMatchingCompleteFile() throws Exception {
+        var expected = manifest();
+        var file = save(expected);
+        var stopped = CompletableFuture.completedFuture(0);
+        var recovered = WorkerExitBundleStore.publication(file, expected, new CompletableFuture<>(), stopped);
+        assertArrayEquals(new byte[]{1}, recovered.get(3, TimeUnit.SECONDS).playerData(id));
+        assertTrue(Files.exists(file), "完成本地核对不代表中心确认，不能删除退出包");
+
+        // 进程退出码为 0 也可能没有发布完毕。无文件、错误事务和写到一半的文件都必须立即报告。
+        Path broken = save(expected);
+        Files.write(broken, new byte[]{0, 0});
+        for (Path invalid : java.util.List.of(temp.resolve("missing.bin"), save(manifest()), broken)) {
+            var failed = WorkerExitBundleStore.publication(invalid, expected, new CompletableFuture<>(), stopped);
+            assertThrows(ExecutionException.class, () -> failed.get(3, TimeUnit.SECONDS));
+        }
+        assertTrue(Files.exists(broken));
     }
 
     @Test void exactManifestIsRequiredEvenIfSameFilenameWasReplaced() throws Exception {

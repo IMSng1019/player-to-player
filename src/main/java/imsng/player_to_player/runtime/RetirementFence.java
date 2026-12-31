@@ -3,6 +3,7 @@ package imsng.player_to_player.runtime;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
@@ -12,6 +13,22 @@ import java.util.function.Supplier;
 final class RetirementFence {
     private UUID confirmed;
     private CompletableFuture<Void> completion;
+    private final long timeoutMillis;
+
+    RetirementFence() {
+        // 与中心在发出排空许可后等待全员落地的时间一致。只约束已交权旧服的界面等待，
+        // 不能把等待超时当作原版已保存，也不能让尚未收到提交决定的旧主解冻。
+        this(TimeUnit.SECONDS.toMillis(60));
+    }
+
+    RetirementFence(long timeoutMillis) {
+        this.timeoutMillis = timeoutMillis;
+    }
+
+    synchronized boolean failed(UUID transaction) {
+        return confirmed != null && confirmed.equals(transaction)
+                && completion != null && completion.isCompletedExceptionally();
+    }
 
     synchronized void confirm(UUID transaction) {
         if (confirmed != null && !confirmed.equals(transaction))
@@ -33,7 +50,7 @@ final class RetirementFence {
             if (error != null) result.completeExceptionally(error);
             else result.complete(null);
         });
-        return result;
+        return result.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
     /**

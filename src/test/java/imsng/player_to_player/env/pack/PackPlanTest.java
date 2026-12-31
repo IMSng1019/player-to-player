@@ -49,6 +49,23 @@ public class PackPlanTest {
         }
     }
 
+    @Test void distributedWorldDeclaresOnlyConflictingC2meOverrides() throws Exception {
+        // C2ME 在加载 Mixin 时从各模组描述中读取字符串数组。一个选项覆盖区块读入，
+        // 另一个覆盖保存。无刻视距的独立票据会阻止分离，强制结束 JVM 会打断退出包发布。
+        // 旧主已交权时，线程化世代的取消钩子会不断重试已退休的加载，导致旧服无法排空。
+        // 其他优化仍由服主和 C2ME 自行管理。
+        try (var input = getClass().getResourceAsStream("/fabric.mod.json")) {
+            assertNotNull(input);
+            var json = imsng.player_to_player.util.JsonUtil.parseObject(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            var conflicts = json.getAsJsonObject("custom").getAsJsonArray("c2me:incompatibleConfig");
+            assertNotNull(conflicts);
+            var names = new HashSet<String>();
+            for (var entry : conflicts) names.add(entry.getAsString());
+            assertEquals(Set.of("ioSystem.async", "ioSystem.gcFreeChunkSerializer",
+                    "noTickViewDistance.enabled", "fixes.disableLoggingShutdownHook", "threadedWorldGen.enabled"), names);
+        }
+    }
+
     public static byte[] jar(String id, String version, String side, String extra, byte[] nested) throws IOException {
         var data = new ByteArrayOutputStream();
         try (var out = new JarOutputStream(data)) {
