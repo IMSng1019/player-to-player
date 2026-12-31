@@ -9,11 +9,11 @@
 | 位置 | 要保留的文件 |
 | --- | --- |
 | 中心服、独立中转服、每个玩家最初启动的游戏目录 | 各自的 `logs/latest.log` |
-| 经环境预检重启的客户端 | 对应世界目录下 `client-runtime/<实例>/game/logs/latest.log`，保留故障前后两次启动的记录 |
-| 本轮当过主端的每台电脑 | 对应世界目录下 `runtime/worker-console.log` 和 `runtime/primary/logs/latest.log` |
+| 经环境预检重启的客户端 | 安装目录下 `client-runtime/<实例>/game/logs/latest.log`，保留故障前后两次启动的记录 |
+| 本轮当过主端的每台电脑 | 世界目录下 `runtime/worker-console.log` 和安装目录下 `runtime/primary/logs/latest.log` |
 | 中心服收到的计算进程日志副本 | `player-to-player/logs/<玩家名>-latest.log`，可辅助补缺 |
 
-世界目录默认在最初游戏目录的 `player-to-player/<服务器地址>+<世界名>/`。控制台文件会追加多次启动记录，可按 `worker_spawn` 中的 `pid` 和 `runtime` 找到对应的子进程。中心服副本首次约 10 秒后上传，此后约每 30 秒更新，短会话和退出尾部可能缺失。
+世界目录默认在最初游戏目录的 `player-to-player/<服务器地址>+<世界名>/`。[安装目录](ENVIRONMENT_RUNTIME.md#运行实例位置)在 `player-to-player/instances/<转义后的世界目录名>/`。旧版两处目录相同。控制台文件会追加多次启动记录，可按 `worker_spawn` 中的 `pid` 和 `runtime` 找到对应的子进程。中心服副本首次约 10 秒后上传，此后约每 30 秒更新，短会话和退出尾部可能缺失。
 
 只分享排查需要的文件。原版、其他模组和异常堆栈可能包含地址、本机路径、聊天内容或账号信息。对外发送前请脱敏，保留同一标识在不同日志中的对应关系。请勿打包整个运行目录、配置文件、存档或 `session-*.json`。
 
